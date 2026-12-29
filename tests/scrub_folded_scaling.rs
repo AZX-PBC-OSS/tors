@@ -784,3 +784,88 @@ fn large_custom_charset_scans_allocate_like_small_and_named_charsets() {
         &delimited_texts,
     );
 }
+
+/// `rule_count` identical stage-0 `log:all` builtins amplify the raw stage
+/// scan cost so a duplicated raw scan exceeds the bounded allocation ceiling,
+/// while the populated stage-3 rule keeps divergence tracking active.
+fn repeated_log_all_stage_redactor(rule_count: usize, max_rounds: usize) -> CompiledRedactor {
+    let mut rules: Vec<RuleSpec> = (0..rule_count)
+        .map(|index| RuleSpec {
+            name: format!("dup{index}"),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            allow_case_insensitive: false,
+            replace: None,
+            kind: RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:all").expect("log:all parses"),
+            },
+        })
+        .collect();
+    // A populated later stage keeps divergence tracking active for stage 0.
+    rules.push(RuleSpec {
+        name: "later".to_owned(),
+        label: None,
+        priority: 0,
+        stage: 3,
+        validator: None,
+        allow_prefixes: Vec::new(),
+        allow_exact: Vec::new(),
+        allow_case_insensitive: false,
+        replace: None,
+        kind: RuleSpecKind::Builtin {
+            builtin: BuiltinRule::parse("log:jwt_tokens").expect("log:jwt_tokens parses"),
+        },
+    });
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = max_rounds;
+    CompiledRedactor::compile_with_options(rules, options).expect("the repeated log rules compile")
+}
+
+#[test]
+fn folded_divergence_reuses_raw_stage_scan_within_bounded_allocations() {
+    let sizes = [25usize, 100, 400];
+    let unit = "Authori\u{200b}zation: Bearer abcdef1234567890\n";
+    let expected_line = "Authori\u{200b}zation: Bearer ***";
+    let texts: Vec<String> = sizes.iter().map(|&count| unit.repeat(count)).collect();
+    for max_rounds in [1usize, 2] {
+        let redactor = repeated_log_all_stage_redactor(16, max_rounds);
+        let _ = redactor.scrub_folded(&texts[0], Mode::NfkcRenderless, false, None);
+        let mut stats_by_size = Vec::with_capacity(sizes.len());
+        for (&count, text) in sizes.iter().zip(&texts) {
+            let expected = vec![expected_line; count].join("\n");
+            let (out, stats) = measure_allocations(|| {
+                redactor.scrub_folded(text, Mode::NfkcRenderless, false, None)
+            });
+            let out = out.expect("the folded scrub succeeds");
+            assert_eq!(
+                out.as_ref(),
+                expected.as_str(),
+                "folded divergence output mismatch at {count} lines (max_rounds={max_rounds})"
+            );
+            // Reusing the stage-0 raw lane measures ~696-743 bytes per input
+            // byte including the 64 KiB base allowance, while a duplicated raw
+            // stage scan measured ~836-910 bytes per input byte. The ceiling
+            // rejects a rescanned raw lane while retaining headroom above the
+            // single-scan path.
+            let ceiling = 750 * text.len() + 64 * 1024;
+            assert!(
+                stats.bytes <= ceiling,
+                "folded divergence allocated {} bytes over the {ceiling}-byte ceiling for {} input bytes at {count} lines (max_rounds={max_rounds})",
+                stats.bytes,
+                text.len()
+            );
+            stats_by_size.push(stats);
+        }
+        let allocated_bytes: Vec<usize> = stats_by_size.iter().map(|stats| stats.bytes).collect();
+        for pair in stats_by_size.windows(2) {
+            assert!(
+                pair[1].bytes <= pair[0].bytes.saturating_mul(5).saturating_add(64 * 1024),
+                "folded divergence allocations grew faster than linearly: {allocated_bytes:?}"
+            );
+        }
+    }
+}

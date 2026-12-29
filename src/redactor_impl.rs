@@ -3340,6 +3340,18 @@ fn map_sorted_folded_anchor_value_frames(
     }
 }
 
+/// One stage's merged survivors plus, when divergence tracking is active, the
+/// independent raw-lane survivor list the raw/folded comparison resolves.
+struct StageCandidates {
+    /// Folded and raw lane survivors merged, reconciled, and suppressed.
+    surviving: Vec<Candidate>,
+    /// Whether this stage's folded and raw resolution can differ.
+    may_diverge: bool,
+    /// Raw-lane-only survivors matching an independent raw stage scan, or
+    /// `None` when divergence tracking is disabled.
+    raw_divergence: Option<Vec<Candidate>>,
+}
+
 /// Request-scoped lazy folded-lane projection and anchor state, shared across
 /// unchanged stages of one round and reset whenever a stage splices and
 /// refolds.
@@ -3351,6 +3363,10 @@ struct FoldedCache {
     /// Strict candidate frames in original stage coordinates, collected from
     /// the same builtin scans that produced the candidates being suppressed.
     strict_candidate_frames: Vec<(usize, usize)>,
+    /// Raw-lane-only strict candidate frames for the divergence snapshot, kept
+    /// apart from the merged folded+raw frames so a folded-only strict frame
+    /// cannot suppress a raw-lane companion in the raw comparison.
+    raw_strict_candidate_frames: Vec<(usize, usize)>,
     /// Per-rule original-coordinate intervals preserved by a prefix-exempt
     /// list split in either lane. Empty unless an allowlisted builtin produced
     /// a splittable list exemption on a mutated fold.
@@ -3358,50 +3374,12 @@ struct FoldedCache {
 }
 
 impl FoldedCache {
-    fn record_strict_candidate_frames(&mut self, frames: Vec<(usize, usize)>) {
-        if frames.is_empty() {
-            return;
-        }
-        if frames.windows(2).all(|pair| pair[0].1 <= pair[1].0)
-            && self
-                .strict_candidate_frames
-                .last()
-                .is_none_or(|&(_, end)| end <= frames[0].0)
-        {
-            self.strict_candidate_frames.extend(frames);
-            return;
-        }
-        self.strict_candidate_frames.extend(frames);
-        self.strict_candidate_frames.sort_unstable();
-        self.strict_candidate_frames.dedup();
-        // Raw and folded projections of one logical header can have different
-        // start offsets after a deleted separator. Nested strict frames also
-        // overlap by construction. Canonicalize those overlapping projections
-        // to their shared owner so exact frame comparisons remain meaningful;
-        // adjacent headers stay distinct.
-        let mut merged: Vec<(usize, usize)> =
-            Vec::with_capacity(self.strict_candidate_frames.len());
-        for (start, end) in self.strict_candidate_frames.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && start < last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-        self.strict_candidate_frames = merged;
+    fn record_strict_candidate_frames(&mut self, frames: &[(usize, usize)]) {
+        merge_strict_candidate_frames(&mut self.strict_candidate_frames, frames);
     }
 
-    fn strict_candidate_frame_index(&self, candidate: &Candidate) -> Option<usize> {
-        let index = self
-            .strict_candidate_frames
-            .partition_point(|&(start, _)| start <= candidate.start)
-            .checked_sub(1)?;
-        self.strict_candidate_frames
-            .get(index)
-            .is_some_and(|&(start, end)| start <= candidate.start && candidate.end <= end)
-            .then_some(index)
+    fn record_raw_strict_candidate_frames(&mut self, frames: &[(usize, usize)]) {
+        merge_strict_candidate_frames(&mut self.raw_strict_candidate_frames, frames);
     }
 
     fn record_exempt_regions(&mut self, rule: usize, regions: Vec<(usize, usize)>) {
@@ -3430,6 +3408,47 @@ impl FoldedCache {
             .get(rule)
             .is_some_and(|regions| is_inside_exempt_region((start, end), regions))
     }
+}
+
+fn merge_strict_candidate_frames(dst: &mut Vec<(usize, usize)>, frames: &[(usize, usize)]) {
+    if frames.is_empty() {
+        return;
+    }
+    if frames.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+        && dst.last().is_none_or(|&(_, end)| end <= frames[0].0)
+    {
+        dst.extend_from_slice(frames);
+        return;
+    }
+    dst.extend_from_slice(frames);
+    dst.sort_unstable();
+    dst.dedup();
+    // Raw and folded projections of one logical header can have different
+    // start offsets after a deleted separator. Nested strict frames also
+    // overlap by construction. Canonicalize those overlapping projections
+    // to their shared owner so exact frame comparisons remain meaningful;
+    // adjacent headers stay distinct.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(dst.len());
+    for &(start, end) in dst.iter() {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    *dst = merged;
+}
+
+fn strict_candidate_frame_index(frames: &[(usize, usize)], candidate: &Candidate) -> Option<usize> {
+    let index = frames
+        .partition_point(|&(start, _)| start <= candidate.start)
+        .checked_sub(1)?;
+    frames
+        .get(index)
+        .is_some_and(|&(start, end)| start <= candidate.start && candidate.end <= end)
+        .then_some(index)
 }
 
 /// Concrete candidate-projection dispatch shared by every lane walk so
@@ -4731,9 +4750,10 @@ impl CompiledRedactor {
                         text,
                         &mut scan,
                         &mut SurvivorSink::Candidates(&mut candidates),
+                        None,
                     );
                 }
-                self.suppress_strict_subsumed_auth(&mut candidates, &cache);
+                self.suppress_strict_subsumed_auth(&mut candidates, &cache.strict_candidate_frames);
                 self.suppress_subsumed_api_key_query(&mut candidates);
                 for candidate in candidates {
                     report.keep(candidate);
@@ -4752,6 +4772,7 @@ impl CompiledRedactor {
                         text,
                         &mut scan,
                         &mut SurvivorSink::Unresolved(&mut report),
+                        None,
                     );
                     if report.overflow.is_some() {
                         break;
@@ -5104,6 +5125,7 @@ impl CompiledRedactor {
                         text,
                         &mut folded_scan,
                         &mut SurvivorSink::Candidates(&mut candidates),
+                        None,
                     );
                 }
                 self.collect_lane_survivors(
@@ -5115,6 +5137,7 @@ impl CompiledRedactor {
                     text,
                     &mut raw_scan,
                     &mut SurvivorSink::Candidates(&mut candidates),
+                    None,
                 );
             }
             if reconcile_active {
@@ -5122,7 +5145,7 @@ impl CompiledRedactor {
                 self.contain_stage_candidates(&mut candidates);
             }
             self.retain_cross_lane_exempt_candidates(&mut candidates, &cache);
-            self.suppress_strict_subsumed_auth(&mut candidates, &cache);
+            self.suppress_strict_subsumed_auth(&mut candidates, &cache.strict_candidate_frames);
             self.suppress_subsumed_api_key_query(&mut candidates);
             for candidate in candidates {
                 report.keep(candidate);
@@ -5142,6 +5165,7 @@ impl CompiledRedactor {
                         text,
                         &mut folded_scan,
                         &mut SurvivorSink::Unresolved(&mut report),
+                        None,
                     );
                 }
                 if report.overflow.is_none() {
@@ -5154,6 +5178,7 @@ impl CompiledRedactor {
                         text,
                         &mut raw_scan,
                         &mut SurvivorSink::Unresolved(&mut report),
+                        None,
                     );
                 }
                 if report.overflow.is_some() {
@@ -5346,7 +5371,11 @@ impl CompiledRedactor {
             let divergence_possible = matches!(shadow, RawShadow::Synchronized)
                 && fold.is_some()
                 && (self.has_later_stage(stage) || has_later_round);
-            let (mut surviving, may_diverge) = self.stage_candidates_with_meta(
+            let StageCandidates {
+                mut surviving,
+                may_diverge,
+                mut raw_divergence,
+            } = self.stage_candidates_with_meta(
                 source,
                 stage,
                 fold.as_ref(),
@@ -5386,7 +5415,11 @@ impl CompiledRedactor {
 
             let mut just_diverged = false;
             if divergence_possible && may_diverge {
-                let mut raw_cands = self.candidates(stage, source);
+                // The raw lane was already scanned once for this stage; its
+                // independent raw-only survivors come from that same scan.
+                let mut raw_cands = raw_divergence
+                    .take()
+                    .expect("divergence tracking collects the raw-lane survivors");
                 if deferred {
                     suppress_api_key_fallbacks_over_claims(&mut raw_cands, &folded_claims);
                 }
@@ -5638,7 +5671,7 @@ impl CompiledRedactor {
             if !self.has_stage(stage) {
                 continue;
             }
-            let (mut surviving, _) =
+            let StageCandidates { mut surviving, .. } =
                 self.stage_candidates_with_meta(text, stage, fold, false, &mut cache);
             if let Some(resolved_r) = self.diverged_raw_stage(
                 stage,
@@ -5676,7 +5709,9 @@ impl CompiledRedactor {
     /// the union of the folded lane and the raw lane, plus whether a folded
     /// lane survivor or exemption could make this stage's resolution differ
     /// from the raw pipeline. `track_divergence` is false when no transition
-    /// is possible, avoiding an extra survivor scan on the disabled fast path.
+    /// is possible, avoiding an extra survivor buffer on the disabled fast
+    /// path; when true, the raw lane is collected once and its separate
+    /// divergence survivors are derived from that same scan.
     ///
     /// A mutated fold is lossy — it drops whitespace, controls, and invisible
     /// scalars and expands NFKC sequences — so it can destroy the token
@@ -5693,7 +5728,7 @@ impl CompiledRedactor {
         folded: Option<&MutatedFold>,
         track_divergence: bool,
         cache: &mut FoldedCache,
-    ) -> (Vec<Candidate>, bool) {
+    ) -> StageCandidates {
         // Each lane validates against its own bytes. Projection and anchor
         // state live in `cache` and are built lazily only when needed, then
         // reused across unchanged stages of the same round.
@@ -5701,6 +5736,10 @@ impl CompiledRedactor {
             ValidatorScan::new(folded.map_or(text, |folded| folded.text.as_str()));
         let mut raw_scan = ValidatorScan::new(text);
         let mut surviving = Vec::new();
+        let mut raw_divergence = track_divergence.then(Vec::new);
+        // Raw-only strict frames track this stage alone, matching the fresh
+        // cache an independent raw stage scan starts from.
+        cache.raw_strict_candidate_frames.clear();
         let reconcile_active = self.folded_anchor_reconciliation_active(folded);
         for (index, rule) in self.rules.iter().enumerate() {
             if rule.stage != stage {
@@ -5716,6 +5755,7 @@ impl CompiledRedactor {
                     text,
                     &mut folded_scan,
                     &mut SurvivorSink::Candidates(&mut surviving),
+                    None,
                 );
             }
             // Raw lane with its own contained-candidate cursor: a later-offset
@@ -5731,6 +5771,7 @@ impl CompiledRedactor {
                 text,
                 &mut raw_scan,
                 &mut SurvivorSink::Candidates(&mut surviving),
+                raw_divergence.as_mut(),
             );
         }
         if reconcile_active {
@@ -5738,15 +5779,23 @@ impl CompiledRedactor {
             self.contain_stage_candidates(&mut surviving);
         }
         self.retain_cross_lane_exempt_candidates(&mut surviving, cache);
-        self.suppress_strict_subsumed_auth(&mut surviving, cache);
+        self.suppress_strict_subsumed_auth(&mut surviving, &cache.strict_candidate_frames);
         self.suppress_subsumed_api_key_query(&mut surviving);
+        if let Some(raw) = raw_divergence.as_mut() {
+            self.suppress_strict_subsumed_auth(raw, &cache.raw_strict_candidate_frames);
+            self.suppress_subsumed_api_key_query(raw);
+        }
         let may_diverge = track_divergence
             && (surviving
                 .iter()
                 .any(|candidate| candidate.lane == Lane::Folded)
                 || reconcile_active
                 || !cache.exempt_regions.is_empty());
-        (surviving, may_diverge)
+        StageCandidates {
+            surviving,
+            may_diverge,
+            raw_divergence,
+        }
     }
 
     /// Reconcile every builtin candidate in `candidates` against its lane's
@@ -5927,7 +5976,11 @@ impl CompiledRedactor {
     /// indexed frame lookups keep suppression O(N log N); only the mark pass
     /// reorders indices, leaving the candidate vector's resolution and
     /// reporting order unchanged.
-    fn suppress_strict_subsumed_auth(&self, candidates: &mut Vec<Candidate>, cache: &FoldedCache) {
+    fn suppress_strict_subsumed_auth(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        frames: &[(usize, usize)],
+    ) {
         if !self.has_strict_subsumed_auth_composition()
             || !candidates.iter().any(|candidate| candidate.strict_auth)
         {
@@ -5948,10 +6001,10 @@ impl CompiledRedactor {
             if companions[stage].is_empty() || strict[stage].is_empty() {
                 continue;
             }
-            let mut active_frames = vec![false; cache.strict_candidate_frames.len()];
+            let mut active_frames = vec![false; frames.len()];
             for &strict_index in &strict[stage] {
                 if let Some(frame_index) =
-                    cache.strict_candidate_frame_index(&candidates[strict_index])
+                    strict_candidate_frame_index(frames, &candidates[strict_index])
                 {
                     active_frames[frame_index] = true;
                 }
@@ -5982,8 +6035,7 @@ impl CompiledRedactor {
                     max_strict_end = max_strict_end.max(strict.end);
                     strict_cursor += 1;
                 }
-                let active_frame_owner = cache
-                    .strict_candidate_frame_index(&companion)
+                let active_frame_owner = strict_candidate_frame_index(frames, &companion)
                     .is_some_and(|frame_index| active_frames[frame_index]);
                 suppressed[companion_index] = active_frame_owner || max_strict_end >= companion.end;
             }
@@ -6057,8 +6109,11 @@ impl CompiledRedactor {
     /// `CandidateWalk::All` survivors (while `CandidateWalk::FirstSurvivor`
     /// passes the unprojected candidate to `survivor` when no anchor
     /// reconciliation applies, so fire predicates without an allowlist skip
-    /// projection). Both `LaneMapper` and `SurvivorSink` are concrete enums so
-    /// this walk compiles once across every caller.
+    /// projection). When `raw_divergence` is supplied for a raw-lane walk, the
+    /// same filtered matches are also collected with inline raw containment
+    /// for the independent raw divergence comparison. Both `LaneMapper` and
+    /// `SurvivorSink` are concrete enums so this walk compiles once across
+    /// every caller.
     #[expect(
         clippy::too_many_arguments,
         reason = "single concrete walk collapses 12 WASM monomorphizations into 1"
@@ -6073,6 +6128,7 @@ impl CompiledRedactor {
         text: &str,
         scan: &mut ValidatorScan<'_>,
         survivor: &mut SurvivorSink<'_, '_>,
+        mut raw_divergence: Option<&mut Vec<Candidate>>,
     ) {
         let rule = &self.rules[index];
         let source = scan.text;
@@ -6142,7 +6198,7 @@ impl CompiledRedactor {
         if self.has_strict_subsumed_auth_composition()
             && !builtin_spans.strict_candidate_frames.is_empty()
         {
-            let frames = {
+            let frames: Vec<(usize, usize)> = {
                 let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
                 builtin_spans
                     .strict_candidate_frames
@@ -6150,7 +6206,10 @@ impl CompiledRedactor {
                     .map(|&(start, end)| map.map_span(start, end))
                     .collect()
             };
-            cache.record_strict_candidate_frames(frames);
+            cache.record_strict_candidate_frames(&frames);
+            if lane == Lane::Raw && raw_divergence.is_some() {
+                cache.record_raw_strict_candidate_frames(&frames);
+            }
         }
         let anchor_spans: &[AnchorFrame] = if is_builtin
             && !builtin_spans.spans.is_empty()
@@ -6177,6 +6236,8 @@ impl CompiledRedactor {
         let mut anchor_cursor = AnchorCursor::new(anchor_spans);
         let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
         let mut covered: Option<Candidate> = None;
+        let mut raw_covered: Option<Candidate> = None;
+        debug_assert!(raw_divergence.is_none() || walk == CandidateWalk::All);
         let mut keep = |candidate: &Candidate| match self.filter(candidate, scan, text, &mut map) {
             Verdict::Keep => {
                 if walk == CandidateWalk::FirstSurvivor {
@@ -6205,6 +6266,25 @@ impl CompiledRedactor {
                 // so an inner pattern ending earlier (`e1 < e2`, `s2 < s1`) can
                 // reach the same match end before the enclosing match arrives.
                 let mapped = map.map(candidate);
+                if let Some(raw_out) = raw_divergence.as_deref_mut() {
+                    // The independent raw scan has no folded-lane projection,
+                    // anchor partner, or deferred containment: it keeps raw
+                    // containment inline and never consults folded frames or
+                    // cross-lane exemption regions.
+                    let redundant = raw_covered.is_some_and(|covering| {
+                        !(covering.auth_companion && !mapped.auth_companion)
+                            && self.contained_by_covered(rule, mapped, covering)
+                    });
+                    if !redundant {
+                        if raw_covered.is_none_or(|current| {
+                            mapped.end > current.end
+                                || (mapped.end == current.end && mapped.start < current.start)
+                        }) {
+                            raw_covered = Some(mapped);
+                        }
+                        raw_out.push(mapped);
+                    }
+                }
                 if defer_containment {
                     return survivor.push(mapped);
                 }
@@ -6723,9 +6803,10 @@ impl CompiledRedactor {
                 text,
                 &mut scan,
                 &mut SurvivorSink::Candidates(&mut out),
+                None,
             );
         }
-        self.suppress_strict_subsumed_auth(&mut out, &cache);
+        self.suppress_strict_subsumed_auth(&mut out, &cache.strict_candidate_frames);
         self.suppress_subsumed_api_key_query(&mut out);
         out
     }
@@ -6864,6 +6945,7 @@ impl CompiledRedactor {
                     text,
                     scan,
                     &mut SurvivorSink::Candidates(&mut candidates),
+                    None,
                 );
             }
         }
@@ -6872,7 +6954,7 @@ impl CompiledRedactor {
             self.contain_stage_candidates(&mut candidates);
         }
         self.retain_cross_lane_exempt_candidates(&mut candidates, &cache);
-        self.suppress_strict_subsumed_auth(&mut candidates, &cache);
+        self.suppress_strict_subsumed_auth(&mut candidates, &cache.strict_candidate_frames);
         self.suppress_subsumed_api_key_query(&mut candidates);
         for candidate in candidates {
             fired.insert(self.rules[candidate.rule].label_id.into());
@@ -6906,6 +6988,7 @@ impl CompiledRedactor {
             text,
             scan,
             &mut SurvivorSink::FirstHit(&mut fired),
+            None,
         );
         fired
     }

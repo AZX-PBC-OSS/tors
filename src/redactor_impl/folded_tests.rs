@@ -1988,3 +1988,275 @@ fn folded_round_reuses_fold_on_raw_only_round_and_defers_last_stage_refold() {
         "***"
     );
 }
+
+#[test]
+fn folded_only_strict_auth_frames_do_not_suppress_raw_companions_in_divergence() {
+    let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+    let mut late = prefix("late", &["zzz-"], 4);
+    late.stage = 1;
+    let redactor = with_rounds(
+        vec![
+            builtin_spec("strict", "log:auth_headers_strict"),
+            builtin_spec("companion", "log:auth_headers"),
+            late,
+        ],
+        2,
+    );
+    let text = "Authori\u{200b}zation: Bearer abcdef1234567890";
+    let folded_want = "Authori\u{200b}zation: Bearer ***";
+    assert_eq!(
+        redactor
+            .scrub_folded(text, mode, true, None)
+            .expect("folded scrub runs"),
+        folded_want
+    );
+    assert_eq!(scrub(&redactor, text), folded_want);
+    assert_eq!(
+        redactor
+            .find_spans_folded(text, mode, true, None, true)
+            .expect("folded spans run"),
+        vec![SpanInfo {
+            start: 23,
+            end: 39,
+            rule: "strict".to_owned(),
+            label: "strict".to_owned(),
+        }]
+    );
+    assert_eq!(
+        redactor.find_spans(text, true).expect("raw spans run"),
+        vec![SpanInfo {
+            start: 23,
+            end: 39,
+            rule: "companion".to_owned(),
+            label: "companion".to_owned(),
+        }]
+    );
+
+    // The raw-lane divergence snapshot must keep the raw companion splice even
+    // though the folded lane's strict frame covers it.
+    let fold_args = FoldArgs {
+        mode,
+        fullstop: true,
+        max_chars: None,
+    };
+    let fold = redactor.detach_prepared_fold(
+        text,
+        fold_args.apply(text, &[]).expect("initial fold succeeds"),
+    );
+    let mut ledger = RoundLedger::new::<false>(text.len());
+    let mut shadow = RawShadow::Synchronized;
+    let outcome = redactor
+        .folded_round(
+            text,
+            fold,
+            &[],
+            RoundCaps::Initial,
+            fold_args,
+            &mut ledger,
+            &mut shadow,
+            true,
+        )
+        .expect("round succeeds");
+    assert_eq!(outcome.next.expect("round splices").0, folded_want);
+    let RawShadow::Diverged { raw_text, .. } = &shadow else {
+        panic!("the strict and companion winners must diverge");
+    };
+    assert_eq!(raw_text, folded_want);
+}
+
+#[test]
+fn folded_divergence_keeps_deferred_api_key_claims() {
+    let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+    let make_redactor = |max_rounds| {
+        let mut keys = builtin_spec("keys", "log:api_key_headers");
+        keys.allow_prefixes = vec!["sk-".to_owned()];
+        keys.replace = Some(Replace::Literal("REDACTED".to_owned()));
+        keys.stage = 0;
+        let mut query = builtin_spec("query", "log:uri_query_creds_extended");
+        query.stage = 1;
+        with_rounds(vec![keys, query], max_rounds)
+    };
+    let owned = "GET https://x?api_key=other\u{200b}";
+    let owned_want = "GET https://x?api_key=REDACTED";
+    let owned_spans = vec![SpanInfo {
+        start: 22,
+        end: 28,
+        rule: "keys".to_owned(),
+        label: "keys".to_owned(),
+    }];
+    for max_rounds in [1, 2] {
+        let redactor = make_redactor(max_rounds);
+        assert_eq!(
+            redactor
+                .scrub_folded(owned, mode, false, None)
+                .expect("folded scrub runs"),
+            owned_want
+        );
+        assert_eq!(scrub(&redactor, owned), owned_want);
+        assert_eq!(
+            redactor
+                .find_spans_folded(owned, mode, false, None, true)
+                .expect("folded spans run"),
+            owned_spans
+        );
+        assert_eq!(
+            redactor.find_spans(owned, true).expect("raw spans run"),
+            owned_spans
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(owned_want, mode, false, None)
+                .expect("fixed-point folded scrub runs"),
+            owned_want,
+            "the owner's replacement must not be re-masked (max_rounds={max_rounds})"
+        );
+    }
+
+    let redactor = make_redactor(2);
+    let folded_only = "GET https://x?api_\u{200b}key=sk-OWNED";
+    assert_eq!(
+        redactor
+            .scrub_folded(folded_only, mode, false, None)
+            .expect("folded scrub runs"),
+        "GET https://x?api_\u{200b}key=***"
+    );
+    assert_eq!(scrub(&redactor, folded_only), folded_only);
+    assert_eq!(
+        redactor
+            .find_spans_folded(folded_only, mode, false, None, true)
+            .expect("folded spans run"),
+        vec![SpanInfo {
+            start: 23,
+            end: 31,
+            rule: "query".to_owned(),
+            label: "query".to_owned(),
+        }]
+    );
+    assert!(
+        redactor
+            .find_spans(folded_only, true)
+            .expect("raw spans run")
+            .is_empty()
+    );
+}
+
+#[test]
+fn folded_anchor_reconciliation_stays_separate_from_raw_containment_in_divergence() {
+    let mode = fold_impl::Mode::AsciiPrintable;
+    let mut auth = builtin_spec("auth", "log:auth_headers");
+    auth.stage = 0;
+    let mut keys = builtin_spec("keys", "log:api_key_headers");
+    keys.stage = 1;
+    let redactor = with_rounds(vec![auth, keys], 2);
+    let text = "Authorization: Bearer x-api-\u{200b}key: secret123";
+    let folded_want = "Authorization: Bearer *** ***";
+    assert_eq!(
+        redactor
+            .scrub_folded(text, mode, false, None)
+            .expect("folded scrub runs"),
+        folded_want
+    );
+    assert_eq!(
+        scrub(&redactor, text),
+        "Authorization: Bearer *** secret123"
+    );
+    assert_eq!(
+        redactor
+            .find_spans_folded(text, mode, false, None, true)
+            .expect("folded spans run"),
+        vec![
+            SpanInfo {
+                start: 22,
+                end: 33,
+                rule: "auth".to_owned(),
+                label: "auth".to_owned(),
+            },
+            SpanInfo {
+                start: 34,
+                end: 43,
+                rule: "keys".to_owned(),
+                label: "keys".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        redactor.find_spans(text, true).expect("raw spans run"),
+        vec![SpanInfo {
+            start: 22,
+            end: 33,
+            rule: "auth".to_owned(),
+            label: "auth".to_owned(),
+        }]
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(folded_want, mode, false, None)
+            .expect("fixed-point folded scrub runs"),
+        folded_want
+    );
+}
+
+#[test]
+fn folded_divergence_preserves_lane_divergent_allowlist_exemptions() {
+    let jwt = "eyJabcdefghij.eyJabcdefghij.abcdefghij";
+    let jwt2 = "eyJklmnopqrst.eyJklmnopqrst.klmnopqrst";
+    let mode = fold_impl::Mode::AsciiPrintable;
+    let make_redactor = |max_rounds| {
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.stage = 0;
+        let mut all = builtin_rule("all", "log:all");
+        all.stage = 1;
+        all.allow_prefixes = vec!["CustomScheme ".to_owned()];
+        with_rounds(vec![sk, all], max_rounds)
+    };
+    let text = format!("sk-a\tbcde\nAuthori\u{200b}zation: CustomScheme {jwt}, secret-b");
+    let expected = format!("***\nAuthori\u{200b}zation: CustomScheme {jwt}, ***");
+    let raw_want = "sk-a\tbcde\nAuthori\u{200b}zation: CustomScheme ***, secret-b";
+    for max_rounds in [1, 2] {
+        let redactor = make_redactor(max_rounds);
+        assert_eq!(
+            redactor
+                .scrub_folded(&text, mode, false, None)
+                .expect("folded scrub runs"),
+            expected,
+            "max_rounds={max_rounds}"
+        );
+        assert_eq!(scrub(&redactor, &text), raw_want);
+        assert_eq!(
+            redactor
+                .find_spans_folded(&text, mode, false, None, true)
+                .expect("folded spans run"),
+            vec![
+                SpanInfo {
+                    start: 0,
+                    end: 9,
+                    rule: "sk".to_owned(),
+                    label: "sk".to_owned(),
+                },
+                SpanInfo {
+                    start: 79,
+                    end: 87,
+                    rule: "all".to_owned(),
+                    label: "all".to_owned(),
+                },
+            ],
+            "max_rounds={max_rounds}"
+        );
+        assert_eq!(
+            redactor.find_spans(&text, true).expect("raw spans run"),
+            vec![SpanInfo {
+                start: 39,
+                end: 77,
+                rule: "all".to_owned(),
+                label: "all".to_owned(),
+            }]
+        );
+        let sibling = format!("sk-a\tbcde\nAuthori\u{200b}zation: CustomScheme {jwt}, {jwt2}");
+        let sibling_out = redactor
+            .scrub_folded(&sibling, mode, false, None)
+            .expect("sibling folded scrub runs");
+        assert!(sibling_out.contains(jwt));
+        assert!(!sibling_out.contains(jwt2));
+        assert_eq!(sibling_out, expected);
+    }
+}
