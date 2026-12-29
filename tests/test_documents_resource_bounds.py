@@ -2666,7 +2666,7 @@ def _page_images_memory_report(report: str) -> tuple[int, int, int, str]:
     found = re.search(
         r"^count=(\d+) held=(\d+) growth=(-?\d+) source=(\w+)$", report, re.M
     )
-    assert found, f"the page_images memory probe did not report its outcome:\n{report}"
+    assert found, f"the page_images memory measurement did not report its outcome:\n{report}"
     return int(found.group(1)), int(found.group(2)), int(found.group(3)), found.group(4)
 
 
@@ -2769,7 +2769,7 @@ class TestPdfPageImagesBounds:
         assert held == _PAGE_IMAGES_MEMORY_TOTAL_BYTES, report
         peak_rss.skip_unmeasurable_peak(source)
         assert growth_kib >= _PAGE_IMAGES_MEMORY_TOTAL_KIB * 0.8, (
-            f"the probe did not observe the 16 MiB served payload: growth "
+            f"the measurement did not observe the 16 MiB served payload: growth "
             f"{growth_kib} KiB:\n{report}"
         )
         assert growth_kib <= _PAGE_IMAGES_MEMORY_PEAK_CEILING_KIB, (

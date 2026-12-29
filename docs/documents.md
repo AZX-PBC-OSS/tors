@@ -1421,7 +1421,7 @@ Three honesty laws ride on the boxes, and one flag:
   180-symmetric one comes back with every cell's text 180°-swapped. An
   unreadable path walk refuses fail-closed rather than deciding "no
   rulings" from input it could not read. FALSE for no-tables pages, for
-  table-extraction failures after a readable path walk (unknowable —
+  table-extraction failures after a readable path walk (unknowable -
   `tables: []` stays indistinguishable from a no-tables page by design), and
   on office rows
   (their marker is `format`).
@@ -1607,7 +1607,7 @@ overrides the per-image ceiling (raising it past the engine's env-read
 caps bind the served bytes, not the decode's transient peak: the PDF
 engine serves a decode only by borrow (no owned accessor), so serving a
 decoded image copies its buffer into the payload and transiently peaks at
-twice the decoded size — with the default per-image cap, up to ~768 MiB
+twice the decoded size - with the default per-image cap, up to ~768 MiB
 (256 MiB already served plus the last image's 256 MiB decoded buffer and
 its 256 MiB copy). Raising `max_image_bytes` can increase this peak. The
 payload describes itself (`components`/`bpc` are the buffer's stride;

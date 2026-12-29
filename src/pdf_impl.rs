@@ -2531,7 +2531,7 @@ enum OpenPolicy {
     /// wrong supplied password or a locked document with no password, and
     /// always validate the page tree.
     FailClosed,
-    /// The reporting probe ([`security`]): answer the document's security
+    /// The reporting path ([`security`]): answer the document's security
     /// state instead of raising on the caller's password choice, fold a
     /// handler-init failure into the `{encrypted, permissions: None}` report,
     /// and validate the page tree only when the document is readable under
@@ -2568,7 +2568,7 @@ fn open_pdf(
     // Captured BEFORE the supplied attempt (`security`'s ordering): the
     // snapshot's `owner_password_only` inference is about the empty
     // password's result, not the caller's. For a malformed/policy-denied
-    // handler this is `false` — the honest answer, since the only
+    // handler this is `false` - the honest answer, since the only
     // authentication before this line is from_bytes's own empty attempt.
     let empty_unlocks = doc.is_authenticated();
     let mut unlocked = empty_unlocks;
@@ -2578,7 +2578,7 @@ fn open_pdf(
             // A handler that could not initialize (malformed /Encrypt,
             // unsupported V/R, fips_strict's R<=4 MD5 denial) is ALREADY
             // described by encrypted=true + permissions=None: the reporting
-            // probe reports it, never raising on the caller's choice to pass
+            // path reports it, never raising on the caller's choice to pass
             // a password. A live handler always has permissions (`Some`);
             // an init failure always has `None`.
             Err(_)
@@ -3897,7 +3897,7 @@ pub struct PdfSecurity {
 /// [`PdfDocumentHandle::open`]) → `is_encrypted()` → `is_authenticated()`
 /// captured IMMEDIATELY (the only authentication that can have happened at
 /// that point is the auto-try of the EMPTY password, so the capture IS "the
-/// empty password authenticates" — no second attempt is ever made for it; a
+/// empty password authenticates" - no second attempt is ever made for it; a
 /// failed empty attempt poisons nothing: the handler's key stays unset and
 /// the object cache is only ever cleared ON the unauthenticated→authenticated
 /// transition) → an optional supplied-password authenticate → `permissions()`.
@@ -5122,7 +5122,7 @@ pub struct PageTablesData {
     /// could not be read). Reading rule: rotation 0 excludes frame
     /// incoherence; the edge cap and unreadable path input can occur at any
     /// rotation. FALSE for no-tables pages,
-    /// for table-extraction failures after a readable path walk (unknowable —
+    /// for table-extraction failures after a readable path walk (unknowable -
     /// stays indistinguishable from no-tables by design), and on office rows (their marker is
     /// `format`).
     pub tables_refused: bool,
@@ -5155,7 +5155,7 @@ enum Frame {
 
 /// Resolve the frame-coherence verdict. `span_mappedness` supplies the
 /// spans' `(any_mapped, all_mapped)` pair and is called ONLY when the verdict
-/// can depend on it — a non-zero rotation with a readable path walk — so
+/// can depend on it - a non-zero rotation with a readable path walk - so
 /// rotation-0 and paths-error pages skip the span parse entirely.
 fn table_frame_gate(
     rotation: i32,
@@ -5185,7 +5185,7 @@ fn table_frame_gate(
                 // the unmap→forward round trip is exact. With rulings the
                 // frames disagree (the measured 180 ruled/symmetric and
                 // 90/270 sideways-ruled failures); with a MIX of mapped and
-                // raw spans the detector compares two text frames — all
+                // raw spans the detector compares two text frames - all
                 // refused (fail-closed: these are the unlisted combinations).
                 if !has_rulings && all_mapped {
                     Frame::Mapped
@@ -5194,10 +5194,10 @@ fn table_frame_gate(
                 }
             } else {
                 // No mapped spans: the detector's text input is raw, and so
-                // are the paths (paths are never page-rotation-mapped) — raw
+                // are the paths (paths are never page-rotation-mapped) - raw
                 // throughout, forward-map exactly. (At 90/270 this is the
                 // upright-text page, ruled or not; at 180 no spans survive
-                // unmapped — the engine maps ALL of them — so this arm sees
+                // unmapped - the engine maps ALL of them - so this arm sees
                 // only spanless 180 pages, which carry no table either way.)
                 Frame::Raw
             }
@@ -5215,7 +5215,7 @@ fn table_frame_gate(
 /// its `page_index`.
 ///
 /// The per-page pipeline: the page box reads ONCE via the canonical
-/// [`read_page_frame`] (media, visible, rotation — the same triple
+/// [`read_page_frame`] (media, visible, rotation - the same triple
 /// [`page_geometry`] folds); ONE `extract_paths` walk serves both the
 /// primitive-cap count and the `has_rulings` gate input; one `extract_spans`
 /// walk serves the gate's mappedness inputs, skipped entirely on rotation-0
@@ -5325,7 +5325,7 @@ fn empty_tables_entry(page: usize, format: &str) -> PageTablesData {
 /// gate's frame.
 fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesData {
     // The frame: any error or degenerate extent here (the page's own
-    // get_page walk included) is the per-entry None rule — geometry None, no
+    // get_page walk included) is the per-entry None rule - geometry None, no
     // frame, so the content has no render space to be mapped into and no
     // tables are served (the empty-entry law).
     let Some(RenderFrame {
@@ -5355,7 +5355,7 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
     let has_rulings = primitives > 0;
 
     // Table-primitive cap: above the markdown lane's MAX_TABLE_EDGES the
-    // surface skips detection before the rotation gate — the refused entry,
+    // surface skips detection before the rotation gate - the refused entry,
     // geometry intact, at any rotation.
     if primitives > MAX_TABLE_PRIMITIVES {
         return PageTablesData {
@@ -5370,9 +5370,9 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
     // Frame-coherence gate (fail-closed default). The mappedness closure runs
     // only when the gate can use it (a readable path walk and a non-zero
     // rotation): rotation-0 and paths-error pages skip `extract_spans`. Inside
-    // it, `page_rotation_applied == rotation` is the mapped bit — NOT
+    // it, `page_rotation_applied == rotation` is the mapped bit - NOT
     // `rotation_degrees`, which is content rotation. A span-parse failure
-    // reads as no spans (none mapped — the gate then serves a page the engine
+    // reads as no spans (none mapped - the gate then serves a page the engine
     // will find no tables on, the same empty shape).
     let frame = table_frame_gate(rotation, has_rulings, paths_error, || {
         let spans = doc.extract_spans(page).unwrap_or_default();
@@ -5534,7 +5534,7 @@ pub enum ImageDataError {
     /// count that exceeded it. The caps bind on ACTUAL bytes, checked
     /// twice: `needed_bytes` is this image's chain-aware ESTIMATE when
     /// the pre-labour check fired, or the actual byte size when the
-    /// post-decode check fired (an under-estimated chain — a
+    /// post-decode check fired (an under-estimated chain - a
     /// Flate→DCT container's inflated stream — is caught there). For
     /// `Call`, the cumulative total (`spent` + this image's estimate or
     /// actual). A saturated estimate arithmetic reports `u64::MAX` (the
@@ -5554,7 +5554,7 @@ pub enum ImageDataError {
 /// One `page_images` entry's opt-in decode result — the ALWAYS-PRESENT
 /// four-arm sum: `NotRequested` (no decode asked, or a
 /// containers-only selection that does not select this image's filter
-/// chain — the entry's `filters` say which), `Container` (the engine's
+/// chain - the entry's `filters` say which), `Container` (the engine's
 /// container passthrough, decryption included), `Raw` (decoded samples
 /// that describe themselves), or `Error` (a typed refusal: decode,
 /// unsupported, or size cap). Replaces `Option<Result<..>>`, whose
@@ -5778,8 +5778,8 @@ fn filter_name(filter: &PdfFilter) -> String {
 
 /// The chain classification the decode routes on, matched on the TYPED
 /// `PdfFilter` variants (no intermediate name strings). Exactness: the
-/// engine's `PdfFilter::from_name` normalizes every known spelling —
-/// abbreviations included (`DCT`, `CCF`, `AHx`) — into the typed
+/// engine's `PdfFilter::from_name` normalizes every known spelling -
+/// abbreviations included (`DCT`, `CCF`, `AHx`) - into the typed
 /// variants, so a known filter never arrives as `Other`; `Other`
 /// carries only unknown names and keeps its raw spelling for the
 /// output list ([`filter_name`]).
@@ -5789,7 +5789,7 @@ fn chain_has_dct(chain: &[PdfFilter]) -> bool {
     chain.iter().any(|f| matches!(f, PdfFilter::DCTDecode))
 }
 
-/// A bare `[/JPXDecode]` chain — one JPX filter, nothing else.
+/// A bare `[/JPXDecode]` chain - one JPX filter, nothing else.
 fn chain_is_bare_jpx(chain: &[PdfFilter]) -> bool {
     matches!(chain, [PdfFilter::JPXDecode])
 }
@@ -5986,13 +5986,13 @@ fn actual_size_cap(actual: u64, max_image_bytes: u64, spent: u64) -> Option<Imag
 /// before the bytes are served ([`actual_size_cap`]).
 ///
 /// Memory shape: the pinned pdf_oxide 0.3.78 serves a decode only by
-/// borrow — `PdfImage::data(&self) -> &ImageData` (the `data` field is
-/// private; no owned accessor exists within this repository's MSRV) —
+/// borrow - `PdfImage::data(&self) -> &ImageData` (the `data` field is
+/// private; no owned accessor exists within this repository's MSRV) -
 /// so the decoded buffer is CLONED into the payload and one decode
 /// transiently peaks at twice that image's decoded size (the engine's
 /// buffer and the copy coexist for the clone). The decoded `PdfImage`
-/// is dropped with the match arm — the shortest hold the borrow-only
-/// API allows — and both caps refuse on actuals BEFORE the clone runs,
+/// is dropped with the match arm - the shortest hold the borrow-only
+/// API allows - and both caps refuse on actuals BEFORE the clone runs,
 /// so an over-cap decode never pays it.
 fn image_bytes_for(
     handle: &PdfImageHandle<'_>,
@@ -6044,7 +6044,7 @@ fn image_bytes_for(
                 }
                 *spent = spent.saturating_add(bytes.len() as u64);
                 ImageBytes::Container {
-                    // The container copy — the arm's last use of the
+                    // The container copy - the arm's last use of the
                     // decoded image, released with the arm (the peak
                     // note at this function's doc).
                     bytes: bytes.clone(),
@@ -6082,7 +6082,7 @@ fn image_bytes_for(
                     decode_folded_in: image.decode_folded_in(),
                     icc: image.icc_profile().is_some(),
                     ccitt: image.ccitt_params().cloned(),
-                    // The buffer copy — the arm's LAST use of the decoded
+                    // The buffer copy - the arm's LAST use of the decoded
                     // image, released with the arm (the shortest hold the
                     // borrow-only upstream API allows; the peak note at
                     // this function's doc).
@@ -6174,7 +6174,7 @@ fn image_bytes_for(
 /// bind the SERVED bytes, not the decode's transient peak: the pinned
 /// pdf_oxide serves a decode only by borrow (no owned accessor), so
 /// serving a decoded image clones its buffer into the payload and
-/// transiently peaks at twice the decoded size — with the default
+/// transiently peaks at twice the decoded size - with the default
 /// per-image cap, up to ~768 MiB (256 MiB already served plus the last
 /// image's 256 MiB decoded buffer and its 256 MiB copy).
 /// `max_image_bytes` overrides the per-image ceiling, and raising it can
@@ -6581,7 +6581,7 @@ fn empty_chars_entry(page: usize, format: &str) -> PageCharsData {
 /// space, each char box mapped forward through the one rule.
 fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageCharsData {
     // The frame: any error or degenerate extent here (the page's own
-    // get_page walk included) is the per-entry None rule — no frame, so the
+    // get_page walk included) is the per-entry None rule - no frame, so the
     // chars have no render space to be mapped into and stay empty.
     let Some(RenderFrame {
         media,
@@ -12629,7 +12629,7 @@ mod tests {
     }
 
     /// A failed path walk refuses the page fail-closed at every rotation:
-    /// `tables: []`, `tables_refused: true`, geometry intact — no decision
+    /// `tables: []`, `tables_refused: true`, geometry intact - no decision
     /// from an input that could not be read (a failed walk is never
     /// collapsed into "no rulings").
     #[test]
@@ -13937,8 +13937,8 @@ mod tests {
     /// The shared open/parse/auth prologue keeps each caller's policy:
     /// [`PdfDocumentHandle::open`] fails closed on wrong or missing
     /// credentials with the established refusals, while [`security`] reports
-    /// the same document's state — including the owner-only wrong-password
-    /// trap and malformed `/Encrypt` cells — and a successful open's cached
+    /// the same document's state - including the owner-only wrong-password
+    /// trap and malformed `/Encrypt` cells - and a successful open's cached
     /// snapshot matches `security()` exactly.
     #[test]
     fn open_and_security_keep_their_distinct_policies_over_the_shared_prologue() {
@@ -14696,18 +14696,18 @@ mod tests {
 
     /// The chain classification routes on the TYPED `PdfFilter` variants
     /// (no name strings built), and the output `filters` list keeps the
-    /// single `filter_name` pass's spelled names — per chain shape:
+    /// single `filter_name` pass's spelled names - per chain shape:
     /// a DCT filter anywhere (bare, behind Flate, or spelled with the
     /// `/DCT` abbreviation) is the engine's container with the STORED
     /// bytes' estimate; a bare JPX stream is the sniffed container; a
-    /// JPX filter behind Flate is NOT a container (`not_requested` —
+    /// JPX filter behind Flate is NOT a container (`not_requested` -
     /// the chain is not bare); a CCITT filter stays packed (the
     /// dims÷8 estimate); an unknown filter is no container and follows
     /// the generic component arithmetic. Every chain's output list is
     /// pinned verbatim.
     #[test]
     fn images_filter_chain_classification_matches_typed_variants() {
-        // DCT: the container arm; the estimate is the STORED size —
+        // DCT: the container arm; the estimate is the STORED size -
         // /Length 4 refuses (pre-decode) with needed 4 under an override
         // below it.
         let dct_dict = "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
@@ -14754,7 +14754,7 @@ mod tests {
         // engine's own decode answer: pdf_oxide's extractor has_dct reads
         // the RAW /Filter names while only the handle chain normalizes,
         // so an abbreviated stream is not the engine's container
-        // shortcut — this pinned build's decode answers Raw.
+        // shortcut - this pinned build's decode answers Raw.
         let entry = first_image(
             images_pdf(
                 "q 100 0 0 100 50 600 cm /Im1 Do Q",
@@ -14809,7 +14809,7 @@ mod tests {
                 ..
             }
         ));
-        // JPX behind Flate: NOT a container (the chain is not bare) —
+        // JPX behind Flate: NOT a container (the chain is not bare) -
         // `not_requested`, the filters list saying why.
         let entry = first_image(
             images_pdf(
@@ -14824,7 +14824,7 @@ mod tests {
         );
         assert_eq!(entry.filters, ["FlateDecode", "JPXDecode"]);
         assert_eq!(entry.data, ImageBytes::NotRequested);
-        // CCITT: no container arm at all — `not_requested` in container
+        // CCITT: no container arm at all - `not_requested` in container
         // mode; in pixels mode the packed-bit estimate (64 bits ÷ 8 = 8)
         // refuses BEFORE the labour under an override below it.
         let ccitt_dict = "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
@@ -14865,7 +14865,7 @@ mod tests {
         }
         // The override AT the estimate (8) admits the pre-decode check;
         // the decode returns the packed stream VERBATIM (9 bytes) and
-        // the post-decode ACTUAL check refuses BEFORE the buffer copy —
+        // the post-decode ACTUAL check refuses BEFORE the buffer copy -
         // the over-cap decode's bytes never enter the payload.
         let entry = page_images(ccitt_pdf, None, None, "pdf", ImageDecode::Pixels, Some(8))
             .unwrap()
@@ -14886,7 +14886,7 @@ mod tests {
         }
         // An unknown filter: no container arm, the raw spelling kept for
         // the output list, and the generic component arithmetic's exact
-        // product (20000² × 3) refused — not a DCT/JPX/CCITT estimate.
+        // product (20000² × 3) refused - not a DCT/JPX/CCITT estimate.
         let unknown_pdf = images_pdf(
             "q 100 0 0 100 50 600 cm /Im1 Do Q",
             "",
@@ -15891,7 +15891,7 @@ mod tests {
         assert!(page.geometry.is_some(), "the geometry stays intact");
 
         // geometry failure: a degenerate or unreadable MediaBox is
-        // undeclarable — chars empty, geometry None
+        // undeclarable - chars empty, geometry None
         let bytes = objects_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",

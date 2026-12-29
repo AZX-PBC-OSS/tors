@@ -653,7 +653,7 @@ class PageTables:
         180 with ruled tables), the table-primitive edge cap (a page
         with more than the markdown lane's own 1500-primitive bail-out),
         or an unreadable path walk. FALSE for no-tables pages, for
-        table-extraction failures after a readable path walk (unknowable —
+        table-extraction failures after a readable path walk (unknowable -
         ``tables: []`` stays indistinguishable from a no-tables page by design),
         and on office
         rows (their marker is ``format``). Reading rule: rotation 0
@@ -921,7 +921,7 @@ class ImageBytes:
         failed — the message is its Display), ``"unsupported"`` (a
         filter this build cannot decode — retrying cannot fix it; the
         message is the engine's feature-naming string verbatim on the
-        shipped build), or ``"size_cap"`` (this seam's ceiling — the
+        shipped build), or ``"size_cap"`` (this seam's ceiling - the
         chain-aware estimate refuses before decoding, while an
         actual-byte ceiling refuses after decode and before
         serving/cloning; see ``scope``). None unless ``kind ==
@@ -933,7 +933,7 @@ class ImageBytes:
     def scope(self) -> str | None:
         """Which ceiling fired: ``"image"`` (the image's own estimate
         or actual size over the per-image cap) or ``"call"`` (the
-        cumulative budget the image would push past) — None unless
+        cumulative budget the image would push past) - None unless
         ``error_kind == "size_cap"``."""
     @property
     def limit_bytes(self) -> int | None:
@@ -943,7 +943,7 @@ class ImageBytes:
     def needed_bytes(self) -> int | None:
         """The bytes the work needed (the image's own estimate OR ACTUAL
         size, whichever check fired; the call's cumulative total had the
-        image been served) — None unless
+        image been served) - None unless
         ``error_kind == "size_cap"``."""
 
 class PageCharsData:
@@ -1744,7 +1744,7 @@ def page_tables(
     ownership — do not subtract cell boxes from other surfaces' text.
     The entry's ``tables_refused`` flag: TRUE iff the surface
     deliberately declined a page whose inputs indicate possible table
-    content — the frame-incoherent ``/Rotate`` classes, the
+    content - the frame-incoherent ``/Rotate`` classes, the
     table-primitive edge cap, or an unreadable path walk. Rotation 0
     excludes frame incoherence; the edge cap and an unreadable path walk
     can occur at any rotation. FALSE for no-tables pages,
@@ -1801,7 +1801,7 @@ def page_images(
     decode more). The caps bind the served bytes, not the decode's
     transient peak: the PDF engine serves a decode only by borrow (no
     owned accessor), so serving a decoded image copies its buffer into
-    the payload and transiently peaks at twice the decoded size — with
+    the payload and transiently peaks at twice the decoded size - with
     the default per-image cap, up to ~768 MiB (256 MiB already
     served plus the last image's 256 MiB decoded buffer and its 256 MiB
     copy). Raising ``max_image_bytes`` can increase this peak.

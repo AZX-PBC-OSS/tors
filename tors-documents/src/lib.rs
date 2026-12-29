@@ -3454,11 +3454,11 @@ impl PageTables {
     /// TRUE iff this surface deliberately declined to serve a page whose
     /// inputs indicate possible table content: the frame-incoherent
     /// `/Rotate` classes (the detector's text and ruling inputs disagree
-    /// about the frame there — notably /Rotate 180 with ruled tables), the
+    /// about the frame there - notably /Rotate 180 with ruled tables), the
     /// table-primitive edge cap (a page with more than the markdown lane's
     /// own 1500-primitive bail-out), or an unreadable path walk. FALSE for
     /// no-tables pages, for table-extraction failures after a readable path
-    /// walk (unknowable — `tables: []` stays indistinguishable from a no-tables
+    /// walk (unknowable - `tables: []` stays indistinguishable from a no-tables
     /// page by design), and on office
     /// rows (their marker is `format`). Reading rule: rotation 0 excludes
     /// frame incoherence; the edge cap and an unreadable path walk can occur
@@ -3556,7 +3556,7 @@ impl PageTables {
 /// The caps bind the served bytes, not the decode's transient peak:
 /// the pinned pdf_oxide serves a decode only by borrow (no owned
 /// accessor), so serving a decoded image copies its buffer into the
-/// payload and transiently peaks at twice the decoded size — with the
+/// payload and transiently peaks at twice the decoded size - with the
 /// default per-image cap, up to ~768 MiB (256 MiB already served plus the
 /// last image's 256 MiB decoded buffer and its 256 MiB copy).
 /// `max_image_bytes=` overrides the per-image ceiling, and raising it can
@@ -4435,7 +4435,7 @@ impl ImageBytes {
     /// the message is its Display), `"unsupported"` (a filter this build
     /// cannot decode — retrying cannot fix it; the message is the
     /// engine's feature-naming string verbatim on the shipped build), or
-    /// `"size_cap"` (this seam's ceiling — the chain-aware estimate
+    /// `"size_cap"` (this seam's ceiling - the chain-aware estimate
     /// refuses before decoding, while an actual-byte ceiling refuses
     /// after decode and before serving/cloning; see `scope`). None
     /// unless `kind == "error"`.
@@ -4482,7 +4482,7 @@ impl ImageBytes {
 
     /// Which ceiling fired: `"image"` (the image's own estimate or actual
     /// size over the per-image cap) or `"call"` (the cumulative budget the
-    /// image would push past) — None unless `kind == "error"` AND
+    /// image would push past) - None unless `kind == "error"` AND
     /// `error_kind == "size_cap"`.
     #[getter]
     fn scope(&self) -> Option<&'static str> {

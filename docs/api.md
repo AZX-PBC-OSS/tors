@@ -16104,12 +16104,12 @@ path walk** can occur at any rotation; with a non-zero rotation, TRUE means
 the edge cap, **frame incoherence**, or an unreadable path walk. Frame
 incoherence is the `/Rotate`-versus-content
 disagreement (notably /Rotate 180 with ruled tables: the detector compares text
-in one frame against rulings in another — a ruled table vanishes there, a
+in one frame against rulings in another - a ruled table vanishes there, a
 180-symmetric one comes back with every cell's text 180°-swapped), so this
 surface reports no tables rather than wrong ones. An unreadable path walk
 refuses fail-closed rather than deciding "no rulings" from input it couldn't
 read. FALSE for no-tables pages, for table-extraction failures after a
-readable path walk (unknowable — `tables: []` stays indistinguishable from a
+readable path walk (unknowable - `tables: []` stays indistinguishable from a
 no-tables page by design), and on office rows (there `tables: []` is the
 per-format capability statement and the entry's `format` field is the marker).
 
@@ -16155,7 +16155,7 @@ entry.tables[0].col_count, entry.tables[0].has_header
 [(cell.text, cell.bbox) for cell in entry.tables[0].rows[0].cells]
 # [('A', (100.0, 700.0, 200.0, 100.0)), ('B', (300.0, 700.0, 200.0, 100.0))]
 entry.tables_refused
-# False  — True means frame incoherence, the edge cap, or an unreadable path
+# False  - True means frame incoherence, the edge cap, or an unreadable path
 #          walk; rotation 0 excludes frame incoherence
 ```
 
@@ -16217,7 +16217,7 @@ stand); `max_image_bytes=` overrides the per-image ceiling (raising it past the 
 env-read `PDF_OXIDE_MAX_DECOMPRESS_MB` cannot make the ENGINE decode more). The caps bind
 the served bytes, not the decode's transient peak: the PDF engine serves a decode only by
 borrow (no owned accessor), so serving a decoded image copies its buffer into the payload
-and transiently peaks at twice the decoded size — with the default per-image cap, up to
+and transiently peaks at twice the decoded size - with the default per-image cap, up to
 ~768 MiB (256 MiB already served plus the last image's 256 MiB decoded buffer and
 its 256 MiB copy). Raising `max_image_bytes` can increase this peak.
 
