@@ -28992,15 +28992,18 @@ impl ChainPass {
     /// re-match their own `***` userinfo/password to itself while preserving
     /// the `://` and `@` anchors; the DETAIL deletions are line-scoped and
     /// leave their own newlines, so no deletion can synthesize a surviving
-    /// marker; the cookie, OAuth, JWT, and presigned masks splice `***` over
-    /// each value's full grammar extent and reject `***` as a fresh value; the
+    /// marker; the cookie, JWT, and presigned masks splice `***` over each
+    /// value's full grammar extent and reject `***` as a fresh value; the
     /// truncated-PEM scan consumes every matched marker through its end (or
     /// EOF) and leaves no marker to re-match. The auth-header family, the
-    /// conninfo/query pass, the api-key lane, the fused password+passwordless
-    /// pass, and the unified secret-token pass are deliberately NOT marked:
-    /// a masked value can change the boundary for another glued match (for
-    /// example a `***` replacing a word-final token frees a following
-    /// boundary-gated token), so they must rerun on their own output.
+    /// OAuth pass, the conninfo/query pass, the api-key lane, the fused
+    /// password+passwordless pass, and the unified secret-token pass are
+    /// deliberately NOT marked: a masked value can change the boundary for
+    /// another glued match (for example a `***` replacing a word-final token
+    /// frees a following boundary-gated token), so they must rerun on their
+    /// own output. In particular, an escaped-quoted OAuth value re-matches its
+    /// own `***` together with a trailing escaped closer and `&` tail, so a
+    /// one-round skip would leave that tail visible.
     fn is_value_idempotent(self, lanes: &FusedLanes) -> bool {
         match self {
             Self::Userinfo => matches!(
@@ -29010,13 +29013,11 @@ impl ChainPass {
                     | UserinfoLane::PasswordlessOnly
             ),
             Self::PgDetailLines | Self::PgDetailEscaped => true,
-            Self::CookieHeaders | Self::OauthTokens | Self::JwtTokens | Self::PresignedUrlSigs => {
-                true
-            }
+            Self::CookieHeaders | Self::JwtTokens | Self::PresignedUrlSigs => true,
             Self::SecretTokens => {
                 lanes.secret_rules == crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED
             }
-            Self::Auth | Self::ApiKeyHeaders | Self::Conninfo => false,
+            Self::Auth | Self::ApiKeyHeaders | Self::Conninfo | Self::OauthTokens => false,
         }
     }
 }
@@ -32726,6 +32727,7 @@ mod tests {
             "{\"Authorization\": \"Unsupported token expired 401\"}",
             "Cookie: sid=secret123; theme=dark",
             "access_token=secret123&refresh_token=second",
+            r#"{"hdr": "access_token=\"secret\\\\\"&"}"#,
             "X-Amz-Signature=abc123",
             "-----BEGIN RSA PRIVATE KEY-----\nabc",
             "https://token@host",
@@ -32803,13 +32805,6 @@ mod tests {
                 &["Cookie: sid=secret123; theme=dark"],
             ),
             (
-                RuleSet::OAUTH_TOKENS,
-                &[
-                    "access_token=secret123&next=1",
-                    "{\"access_token\": \"secret\"}",
-                ],
-            ),
-            (
                 RuleSet::JWT_TOKENS,
                 &["Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"],
             ),
@@ -32861,6 +32856,10 @@ mod tests {
             (
                 RuleSet::AUTH_HEADERS_STRICT,
                 "Proxy-Authorization: 1234567890'Proxy-Authorization: ",
+            ),
+            (
+                RuleSet::OAUTH_TOKENS,
+                r#"{"hdr": "access_token=\"secret\\\\\"&"}"#,
             ),
             (
                 RuleSet::API_KEY_HEADERS,

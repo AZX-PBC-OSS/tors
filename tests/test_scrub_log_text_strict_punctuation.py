@@ -13,7 +13,7 @@ import pytest
 from scrub_container_helpers import assert_serializer_sibling, serialize_container
 
 import reference
-from loop_harness import min_wall_pair_ms
+from loop_harness import min_thread_cpu_pair_ms
 from reference import reference_scrub_log_text
 from tors import (
     AUTH_HEADER_SCHEMES,
@@ -2460,13 +2460,13 @@ class TestPunctuationLedStrictValues:
             large_text = unit * 8_000
             assert scrub_log_text(small_text, rules) == expected, label
             assert scrub_log_text(large_text, rules) == expected, label
-            small_ms, large_ms = min_wall_pair_ms(
+            small_ms, large_ms = min_thread_cpu_pair_ms(
                 lambda text=small_text, r=rules: scrub_log_text(text, r),
                 lambda text=large_text, r=rules: scrub_log_text(text, r),
             )
             ratio = large_ms / small_ms
             assert ratio <= 9.0, (
-                f"{label} grew {ratio:.2f}x on 4x input "
+                f"{label} grew {ratio:.2f}x CPU on 4x input "
                 f"({small_ms:.3f} ms -> {large_ms:.3f} ms; quadratic is ~16x)"
             )
 

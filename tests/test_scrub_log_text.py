@@ -12123,6 +12123,13 @@ class TestOauthTokens:
         assert got == expected
         assert scrub_log_text(got, OAUTH) == got
 
+    def test_redacted_escaped_quoted_value_remasks_trailing_escaped_tail(self) -> None:
+        text = r'{"hdr": "access_token=\"secret\\\\\"&"}'
+        expected = r'{"hdr": "access_token=\"***"}'
+        assert scrub_log_text(text, OAUTH) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        assert scrub_log_text(expected, OAUTH) == expected
+
 
 class TestJwtTokens:
     def test_a_jws_token_masks_whole(self) -> None:

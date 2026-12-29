@@ -277,7 +277,8 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # Normal matches here emit correlation tokens (PII tags and <head>~<digest>
 # tokens rather than "***", which is scrub_log_text's mask), and callers can
 # still set a distinct overflow_replacement if they want an explicit marker.
-# An overflow_replacement configured under "throw" is refused.
+# An overflow_replacement configured under "throw", or longer than 64 KiB,
+# is refused.
 #
 # GIL note: detached_transform_surrogate_safe's shape, the same as
 # strip_controls -- every pass rides the same single detach.
@@ -393,7 +394,9 @@ def scrub_pii_report(
 # on_limit_exceeded picks the answer past it ("throw" raises ValueError with
 # .kind == "input_limit_exceeded", "redact" returns overflow_replacement,
 # default "***", without reading the text). The cap is checked from the str's
-# own length before the UTF-8 borrow and enforced even for rules=[].
+# own length before the UTF-8 borrow and enforced even for rules=[]. An
+# overflow_replacement configured under "throw", or longer than 64 KiB, is
+# refused.
 def scrub_secrets(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
@@ -790,7 +793,9 @@ def scrub_secrets_report(
 # .kind == "input_limit_exceeded", "redact" returns overflow_replacement,
 # default "***", without reading the text). The cap is checked from the str's
 # own length before the UTF-8 borrow and enforced even for rules=[] (the
-# identity lane still refuses an oversized text rather than echoing it).
+# identity lane still refuses an oversized text rather than echoing it). An
+# overflow_replacement configured under "throw", or longer than 64 KiB, is
+# refused.
 #
 # GIL note: detached_transform_surrogate_safe's shape (the rules= name
 # walk under the GIL, the whole bounded multi-round pass under one
@@ -1483,7 +1488,10 @@ class CompiledRedactor:
     on large reports.
 
     ``default_replace`` is the replacement used by rules that carry no
-    ``replace`` field (``None`` means the ``"***"`` literal). ``salt=None``
+    ``replace`` field (``None`` means the ``"***"`` literal). Compilation
+    enforces at most 256 rules and 64 KiB of total rule-spec text (counting
+    ``overflow_replacement``), and refuses an empty or non-ASCII custom
+    charset. ``salt=None``
     salts ``Token`` replacements with the frozen default tag; ``salt=""``
     selects unsalted digests. ``text`` is total over any ``str``: a lone
     surrogate is neutralized 1:1 to ``U+FFFD`` (spans stay exact argument

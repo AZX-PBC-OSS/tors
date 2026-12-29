@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use tors::fold_impl::{self, Mode};
 use tors::redactor_impl::{
     Boundary, BuiltinRule, Charset, CompiledRedactor, CompiledRedactorOptions, RedactTarget,
-    Replace, RuleSpec, RuleSpecKind, Seg,
+    Replace, RuleSpec, RuleSpecKind, Seg, SpanInfo, Validator,
 };
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
@@ -867,5 +867,353 @@ fn folded_divergence_reuses_raw_stage_scan_within_bounded_allocations() {
                 "folded divergence allocations grew faster than linearly: {allocated_bytes:?}"
             );
         }
+    }
+}
+
+fn assembled_hot_path_rule(
+    name: &str,
+    label: Option<&str>,
+    stage: u8,
+    validator: Option<Validator>,
+    replace: Option<Replace>,
+    kind: RuleSpecKind,
+) -> RuleSpec {
+    RuleSpec {
+        name: name.to_owned(),
+        label: label.map(str::to_owned),
+        priority: 0,
+        stage,
+        validator,
+        allow_prefixes: Vec::new(),
+        allow_exact: Vec::new(),
+        allow_case_insensitive: false,
+        replace,
+        kind,
+    }
+}
+
+fn assembled_hot_path_redactor(max_rounds: usize) -> CompiledRedactor {
+    let large_charset = Charset::Custom("abc".repeat(4096));
+    let rules = vec![
+        assembled_hot_path_rule(
+            "pii_rule",
+            None,
+            0,
+            None,
+            None,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("pii:all").expect("pii:all parses"),
+            },
+        ),
+        assembled_hot_path_rule(
+            "custom",
+            Some("custom_label"),
+            0,
+            None,
+            Some(Replace::Token(Some("custom".to_owned()))),
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "x=".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Run {
+                        charset: large_charset,
+                        min: 4,
+                        max: Some(8),
+                        maximal: true,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        ),
+        assembled_hot_path_rule(
+            "npi",
+            None,
+            0,
+            Some(Validator::UsNpiLuhn),
+            Some(Replace::Literal("[NPI]".to_owned())),
+            RuleSpecKind::Context {
+                phrases: vec!["npi".to_owned()],
+                value_segments: vec![Seg::Run {
+                    charset: Charset::Digits,
+                    min: 10,
+                    max: Some(10),
+                    maximal: false,
+                    capture: false,
+                }],
+                sep_chars: " ".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        ),
+        assembled_hot_path_rule(
+            "dob",
+            None,
+            0,
+            Some(Validator::CalendarDate),
+            Some(Replace::Template("<{rule}:{label}>".to_owned())),
+            RuleSpecKind::Context {
+                phrases: vec!["dob".to_owned()],
+                value_segments: vec![Seg::Run {
+                    charset: Charset::from_chars("/0123456789").expect("ASCII custom"),
+                    min: 10,
+                    max: Some(10),
+                    maximal: false,
+                    capture: false,
+                }],
+                sep_chars: " ".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        ),
+        assembled_hot_path_rule(
+            "auth",
+            None,
+            0,
+            None,
+            None,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:auth_headers_strict")
+                    .expect("log:auth_headers_strict parses"),
+            },
+        ),
+        assembled_hot_path_rule(
+            "apikey",
+            None,
+            0,
+            None,
+            None,
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:api_key_headers")
+                    .expect("log:api_key_headers parses"),
+            },
+        ),
+        assembled_hot_path_rule(
+            "seed",
+            None,
+            1,
+            None,
+            Some(Replace::Literal(
+                "x-api-key: cascade-secret-123456".to_owned(),
+            )),
+            RuleSpecKind::Literals {
+                literals: vec!["PLACEHOLDER".to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        ),
+    ];
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = max_rounds;
+    CompiledRedactor::compile_with_options(rules, options).expect("the assembled redactor compiles")
+}
+
+fn assembled_hot_path_unit() -> &'static str {
+    "AKIAABCDEFGHIJKLMNOP a@b.co 4111111111111111 415-555-2671 x=abcabc\n\
+     npi 1234567893 npi 1234567890 dob 02/29/2024 dob 02/29/2023\n\
+     Authorization: Bearer abcdef123456\n\
+     x-api-key: k12345678\n\
+     PLACEHOLDER\n\
+     Authori\u{200b}zation: Bearer folded123456\n"
+}
+
+fn span(start: usize, end: usize, rule: &str, label: &str) -> SpanInfo {
+    SpanInfo {
+        start,
+        end,
+        rule: rule.to_owned(),
+        label: label.to_owned(),
+    }
+}
+
+fn tile_spans(base: &[SpanInfo], units: usize, unit_chars: usize) -> Vec<SpanInfo> {
+    let mut spans = Vec::with_capacity(base.len() * units);
+    for index in 0..units {
+        let shift = index * unit_chars;
+        spans.extend(base.iter().map(|span| SpanInfo {
+            start: span.start + shift,
+            end: span.end + shift,
+            rule: span.rule.clone(),
+            label: span.label.clone(),
+        }));
+    }
+    spans
+}
+
+const ASSEMBLED_RAW_OUTPUT: &str = "*** *** *** *** custom~8f7622bb6003\n\
+npi [NPI] npi 1234567890 dob <dob:dob> dob 02/29/2023\n\
+Authorization: Bearer ***\nx-api-key: ***\nx-api-key: ***\n\
+Authori\u{200b}zation: Bearer folded123456\n";
+
+const ASSEMBLED_FOLDED_OUTPUT: &str = "*** *** *** *** custom~8f7622bb6003\n\
+npi [NPI] npi 1234567890 dob <dob:dob> dob 02/29/2023\n\
+Authorization: Bearer ***\nx-api-key: ***\nx-api-key: ***\n\
+Authori\u{200b}zation: Bearer ***\n";
+
+#[test]
+fn assembled_hot_path_composition_matches_exact_outputs_and_bounded_allocations() {
+    let redactor = assembled_hot_path_redactor(2);
+    let unit = assembled_hot_path_unit();
+    let unit_chars = unit.chars().count();
+
+    // Every PII pass, the large custom charset, both validators, all three
+    // replacement modes, both log builtins, the stage-1 trigger, and the
+    // folded-only header meet in one composed redactor; pin the exact text,
+    // spans, and counts before measuring any budget.
+    let raw = redactor.scrub(unit).expect("the composed raw scrub runs");
+    assert_eq!(raw.as_ref(), ASSEMBLED_RAW_OUTPUT);
+    let raw_spans = redactor.find_spans(unit, true).expect("raw spans report");
+    let unit_raw_spans = vec![
+        span(0, 20, "pii_rule", "pii_rule"),
+        span(21, 27, "pii_rule", "pii_rule"),
+        span(28, 44, "pii_rule", "pii_rule"),
+        span(45, 57, "pii_rule", "pii_rule"),
+        span(58, 66, "custom", "custom_label"),
+        span(67, 81, "npi", "npi"),
+        span(97, 111, "dob", "dob"),
+        span(149, 161, "auth", "auth"),
+        span(173, 182, "apikey", "apikey"),
+        span(183, 194, "seed", "seed"),
+        span(183, 194, "apikey", "apikey"),
+    ];
+    assert_eq!(raw_spans, unit_raw_spans);
+    let report = redactor.scrub_report(unit).expect("the report runs");
+    assert_eq!(report.text, ASSEMBLED_RAW_OUTPUT);
+    assert_eq!(report.spans, unit_raw_spans);
+    assert_eq!(
+        report.counts,
+        vec![
+            ("pii_rule".to_owned(), 4),
+            ("custom".to_owned(), 1),
+            ("npi".to_owned(), 1),
+            ("dob".to_owned(), 1),
+            ("auth".to_owned(), 1),
+            ("apikey".to_owned(), 2),
+            ("seed".to_owned(), 1),
+        ]
+    );
+
+    // The folded lane adds the invisible-split Authorization header while the
+    // multi-stage cascade still converges in two rounds.
+    let folded = redactor
+        .scrub_folded(unit, Mode::NfkcInvisible, false, None)
+        .expect("the composed folded scrub runs");
+    assert_eq!(folded.as_ref(), ASSEMBLED_FOLDED_OUTPUT);
+    let folded_spans = redactor
+        .find_spans_folded(unit, Mode::NfkcInvisible, false, None, true)
+        .expect("folded spans report");
+    let unit_folded_spans = vec![
+        span(0, 20, "pii_rule", "pii_rule"),
+        span(21, 27, "pii_rule", "pii_rule"),
+        span(28, 44, "pii_rule", "pii_rule"),
+        span(45, 57, "pii_rule", "pii_rule"),
+        span(58, 66, "custom", "custom_label"),
+        span(67, 81, "npi", "npi"),
+        span(97, 111, "dob", "dob"),
+        span(149, 161, "auth", "auth"),
+        span(173, 182, "apikey", "apikey"),
+        span(183, 194, "seed", "seed"),
+        span(183, 194, "apikey", "apikey"),
+        span(218, 230, "auth", "auth"),
+    ];
+    assert_eq!(folded_spans, unit_folded_spans);
+
+    // Repeating the independent unit exercises every optimization together
+    // at increasing scale: allocations stay bounded per input byte and grow
+    // no faster than linearly, while every repeated offset tiles exactly.
+    let sizes = [4usize, 16, 64];
+    let mut raw_stats = Vec::with_capacity(sizes.len());
+    let mut folded_stats = Vec::with_capacity(sizes.len());
+    for &count in &sizes {
+        let repeated = unit.repeat(count);
+        let expected_raw = ASSEMBLED_RAW_OUTPUT.repeat(count);
+        let expected_folded = ASSEMBLED_FOLDED_OUTPUT.repeat(count);
+        let expected_raw_spans = tile_spans(&unit_raw_spans, count, unit_chars);
+        let expected_folded_spans = tile_spans(&unit_folded_spans, count, unit_chars);
+
+        let _ = measure_allocations(|| redactor.scrub(&repeated));
+        let (out, stats) = measure_allocations(|| redactor.scrub(&repeated));
+        assert_eq!(out.expect("scrub succeeds").as_ref(), expected_raw);
+        assert_eq!(
+            redactor.find_spans(&repeated, true).expect("raw spans"),
+            expected_raw_spans,
+            "raw spans mismatch at {count} units"
+        );
+        assert!(
+            stats.calls <= 8 * count + 512,
+            "raw scrub allocated {} calls at {count} units",
+            stats.calls
+        );
+        assert!(
+            stats.bytes <= 48 * repeated.len() + 64 * 1024,
+            "raw scrub allocated {} bytes for {} input bytes at {count} units",
+            stats.bytes,
+            repeated.len()
+        );
+        raw_stats.push(stats);
+
+        let _ = measure_allocations(|| {
+            redactor.scrub_folded(&repeated, Mode::NfkcInvisible, false, None)
+        });
+        let (out, stats) = measure_allocations(|| {
+            redactor.scrub_folded(&repeated, Mode::NfkcInvisible, false, None)
+        });
+        assert_eq!(
+            out.expect("folded scrub succeeds").as_ref(),
+            expected_folded
+        );
+        assert_eq!(
+            redactor
+                .find_spans_folded(&repeated, Mode::NfkcInvisible, false, None, true)
+                .expect("folded spans"),
+            expected_folded_spans,
+            "folded spans mismatch at {count} units"
+        );
+        assert!(
+            stats.calls <= 8 * count + 512,
+            "folded scrub allocated {} calls at {count} units",
+            stats.calls
+        );
+        assert!(
+            stats.bytes <= 384 * repeated.len() + 64 * 1024,
+            "folded scrub allocated {} bytes for {} input bytes at {count} units",
+            stats.bytes,
+            repeated.len()
+        );
+        folded_stats.push(stats);
+    }
+    for pair in raw_stats.windows(2) {
+        let (previous, next) = (pair[0], pair[1]);
+        assert!(
+            next.calls <= previous.calls.saturating_mul(4).saturating_add(32),
+            "raw scrub allocations grew faster than linearly: {raw_stats:?}"
+        );
+        assert!(
+            next.bytes <= previous.bytes.saturating_mul(5).saturating_add(64 * 1024),
+            "raw scrub bytes grew faster than linearly: {raw_stats:?}"
+        );
+    }
+    for pair in folded_stats.windows(2) {
+        let (previous, next) = (pair[0], pair[1]);
+        assert!(
+            next.calls <= previous.calls.saturating_mul(4).saturating_add(32),
+            "folded scrub allocations grew faster than linearly: {folded_stats:?}"
+        );
+        assert!(
+            next.bytes <= previous.bytes.saturating_mul(5).saturating_add(64 * 1024),
+            "folded scrub bytes grew faster than linearly: {folded_stats:?}"
+        );
     }
 }
