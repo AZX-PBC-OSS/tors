@@ -428,3 +428,71 @@ fn interior_body_lines_do_not_drive_detection_work_or_memory() {
         large.stats.bytes,
     );
 }
+
+/// 32 exact repeated lines per page with no page-varying tokens: every
+/// candidate analysis repeats on every page.
+fn repeated_exact_fixture(page_count: usize) -> Vec<String> {
+    let mut page = String::new();
+    for slot in 0..SLOTS {
+        page.push_str(&format!(
+            "Header {} mark {} repeated\n",
+            token(slot),
+            token(slot)
+        ));
+    }
+    for slot in 0..SLOTS {
+        page.push_str(&format!(
+            "Footer {} mark {} repeated\n",
+            token(slot + SLOTS),
+            token(slot)
+        ));
+    }
+    vec![page; page_count]
+}
+
+#[test]
+fn candidate_analysis_work_does_not_scale_per_page_allocations() {
+    const SMALL_PAGES: usize = 1_000;
+    const LARGE_PAGES: usize = 4_000;
+
+    let small_owned = repeated_exact_fixture(SMALL_PAGES);
+    let small = measure_detection(&small_owned);
+    assert_eq!(small.lines, SMALL_PAGES * LINES_PER_PAGE);
+    assert_eq!(small.patterns, LINES_PER_PAGE);
+
+    let large_owned = repeated_exact_fixture(LARGE_PAGES);
+    let large = measure_detection(&large_owned);
+    assert_eq!(large.lines, LARGE_PAGES * LINES_PER_PAGE);
+    assert_eq!(large.patterns, LINES_PER_PAGE);
+
+    // Retained per-candidate analyses added dozens of heap allocations for
+    // every page and scaled peak and gross bytes with the page count. Reused
+    // transient analysis buffers leave only the compact descriptor and report
+    // vectors growing across this page-count gap.
+    const SLACK_CALLS: usize = 128;
+    const ALLOCATED_BYTES_PER_LINE: usize = 768;
+    const PEAK_BYTES_PER_LINE: usize = 384;
+    const SLACK_BYTES: usize = 4 * 1024 * 1024;
+    assert!(
+        large.stats.allocation_calls <= small.stats.allocation_calls + SLACK_CALLS,
+        "allocation calls grew with page count: {} -> {}",
+        small.stats.allocation_calls,
+        large.stats.allocation_calls,
+    );
+    for measured in [&small, &large] {
+        let allocated_bound = measured.lines * ALLOCATED_BYTES_PER_LINE + SLACK_BYTES;
+        assert!(
+            measured.stats.allocated_bytes <= allocated_bound,
+            "gross allocated bytes {} exceeded {allocated_bound} for {} matched lines",
+            measured.stats.allocated_bytes,
+            measured.lines,
+        );
+        let peak_bound = measured.lines * PEAK_BYTES_PER_LINE + SLACK_BYTES;
+        assert!(
+            measured.stats.peak_bytes <= peak_bound,
+            "peak live bytes {} exceeded {peak_bound} for {} matched lines",
+            measured.stats.peak_bytes,
+            measured.lines,
+        );
+    }
+}
