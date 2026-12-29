@@ -8,6 +8,9 @@
 use std::borrow::Cow;
 
 use tors::pii_impl::{PiiRules, scrub_pii_report};
+use tors::redactor_impl::{
+    Boundary, Charset, CompiledRedactor, Replace, RuleSpec, RuleSpecKind, Validator,
+};
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 #[path = "support/counting_alloc.rs"]
@@ -948,4 +951,141 @@ fn single_line_leading_closer_near_start_allocates_bounded_to_prefix_not_trailin
         stats.calls,
         edit_text.len(),
     );
+}
+
+fn dense_prefix_redactor(replace: Replace) -> CompiledRedactor {
+    CompiledRedactor::compile(
+        vec![RuleSpec {
+            name: "tok".to_owned(),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            allow_case_insensitive: false,
+            replace: Some(replace),
+            kind: RuleSpecKind::Prefix {
+                prefixes: vec!["secret".to_owned()],
+                min_tail: 10,
+                max_tail: Some(10),
+                maximal: true,
+                tail_charset: Charset::Digits,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        }],
+        None,
+        None,
+    )
+    .expect("the dense prefix rule compiles")
+}
+
+#[test]
+fn dense_rendered_spans_allocate_no_more_than_the_drop_reference() {
+    let unit = "secret1234567890 ";
+    let drop = dense_prefix_redactor(Replace::Drop);
+    let modes = [
+        (Replace::Literal("***".to_owned()), "***"),
+        (Replace::Template("[{rule}]".to_owned()), "[tok]"),
+        (Replace::Token(Some("tok".to_owned())), "tok~a53aa2d1d971"),
+    ];
+    for count in [32usize, 128, 512] {
+        let text = unit.repeat(count);
+        let expected_drop = " ".repeat(count);
+        let _ = measure_allocations(|| drop.scrub(&text).expect("the drop scrub succeeds"));
+        let (drop_out, drop_stats) =
+            measure_allocations(|| drop.scrub(&text).expect("the drop scrub succeeds"));
+        assert_eq!(
+            drop_out.as_ref(),
+            expected_drop,
+            "drop output at {count} matches"
+        );
+        for (replace, replacement) in &modes {
+            let redactor = dense_prefix_redactor(replace.clone());
+            let expected = format!("{replacement} ").repeat(count);
+            let _ = measure_allocations(|| redactor.scrub(&text).expect("scrub succeeds"));
+            let (out, stats) =
+                measure_allocations(|| redactor.scrub(&text).expect("scrub succeeds"));
+            assert_eq!(
+                out.as_ref(),
+                expected.as_str(),
+                "rendered output for {replace:?} at {count} matches"
+            );
+            assert_eq!(
+                stats.calls, drop_stats.calls,
+                "{replace:?} allocated {} calls vs {} for Drop at {count} matches",
+                stats.calls, drop_stats.calls
+            );
+            assert_eq!(
+                stats.bytes, drop_stats.bytes,
+                "{replace:?} allocated {} bytes vs {} for Drop at {count} matches",
+                stats.bytes, drop_stats.bytes
+            );
+            // Candidate/resolved vector growth is logarithmic in `count`; 64
+            // leaves generous headroom above that fixed overhead while any
+            // per-span intermediate String allocation adds at least `count`.
+            assert!(
+                stats.calls <= 64,
+                "{replace:?} allocated {} calls at {count} matches",
+                stats.calls
+            );
+        }
+    }
+}
+
+#[test]
+fn npi_and_calendar_validators_allocate_nothing_per_candidate() {
+    let npi_candidates = [
+        "1234567893",
+        "1234567890",
+        "123456789a",
+        "123456789",
+        "12345678930",
+        "123-45-6789",
+        "12345678\u{e9}9",
+    ];
+    let date_candidates = [
+        "02/29/2024",
+        "02/29/2023",
+        "13/01/2024",
+        "31-12-2024",
+        " 12/31/2024 ",
+        "12/31/2024\u{e9}",
+        "12/31",
+        "1/2/3/4",
+        "\u{a0}2/29/2024",
+    ];
+    for (validator, candidates) in [
+        (Validator::UsNpiLuhn, &npi_candidates[..]),
+        (Validator::CalendarDate, &date_candidates[..]),
+    ] {
+        let expected = candidates
+            .iter()
+            .filter(|candidate| validator.validate(candidate))
+            .count();
+        let (accepted, stats) = measure_allocations(|| {
+            candidates
+                .iter()
+                .filter(|candidate| validator.validate(candidate))
+                .count()
+        });
+        assert_eq!(accepted, expected, "validator verdict count");
+        assert!(
+            accepted > 0 && accepted < candidates.len(),
+            "fixture must cover both accept and reject for {validator:?}"
+        );
+        assert_eq!(
+            stats.calls, 0,
+            "{validator:?} performed {} allocations on plausible-length candidates",
+            stats.calls
+        );
+        assert_eq!(
+            stats.bytes, 0,
+            "{validator:?} allocated {} bytes on plausible-length candidates",
+            stats.bytes
+        );
+    }
 }

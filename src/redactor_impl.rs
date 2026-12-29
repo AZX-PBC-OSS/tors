@@ -1799,13 +1799,17 @@ fn aba_routing(candidate: &str) -> bool {
 /// The NPI checksum: ten digits, validated as the Luhn checksum of the
 /// health-industry prefix `80840` followed by the identifier.
 fn npi_luhn(candidate: &str) -> bool {
-    if candidate.len() != 10 || candidate.bytes().any(|b| !b.is_ascii_digit()) {
+    let bytes = candidate.as_bytes();
+    if bytes.len() != 10 || bytes.iter().any(|b| !b.is_ascii_digit()) {
         return false;
     }
-    let mut prefixed = String::with_capacity(15);
-    prefixed.push_str("80840");
-    prefixed.push_str(candidate);
-    pii_impl::luhn(&prefixed)
+    let mut prefixed = [0u8; 15];
+    prefixed[..5].copy_from_slice(b"80840");
+    prefixed[5..].copy_from_slice(bytes);
+    let Ok(prefixed) = std::str::from_utf8(&prefixed) else {
+        return false;
+    };
+    pii_impl::luhn(prefixed)
 }
 
 /// A decimal number the geo validator accepts: an optional `-`, then
@@ -1845,23 +1849,28 @@ fn geo_coordinates(candidate: &str) -> bool {
 fn calendar_date(candidate: &str) -> bool {
     // Three fields of at most four digits and two separators: no valid
     // date is longer than 14 bytes, so refuse a longer candidate before
-    // the split below allocates one part per separator.
+    // splitting it.
     if candidate.len() > 14 {
         return false;
     }
-    let parts: Vec<&str> = candidate.split(['/', '-']).map(str::trim).collect();
-    if parts.len() != 3 {
-        return false;
-    }
     let mut nums = [0u32; 3];
-    for (slot, part) in nums.iter_mut().zip(&parts) {
+    let mut count = 0usize;
+    for part in candidate.split(['/', '-']) {
+        if count == 3 {
+            return false;
+        }
+        let part = part.trim();
         if part.is_empty() || part.len() > 4 || part.bytes().any(|b| !b.is_ascii_digit()) {
             return false;
         }
         let Ok(value) = part.parse::<u32>() else {
             return false;
         };
-        *slot = value;
+        nums[count] = value;
+        count += 1;
+    }
+    if count != 3 {
+        return false;
     }
     let [a, b, year] = nums;
     valid_ymd(year, b, a) || valid_ymd(year, a, b)
@@ -2837,6 +2846,14 @@ struct CompiledRule {
     /// Whether `replace` targets the capture span for literal/template/token
     /// (`kv`'s `preserve_key`).
     replace_capture: bool,
+    /// Whether this rule's replacement targets its capture sub-span, derived
+    /// once at compile time from `replace`, `replace_capture`, and `kind`.
+    targets_capture: bool,
+    /// Whether this builtin's strict or API-key lanes reconcile folded
+    /// candidates without legacy auth anchors.
+    legacy_free_anchor_frames: bool,
+    /// Anchor families this log builtin's own lanes protect.
+    log_anchor_families: u8,
     kind: RuleKind,
 }
 
@@ -3048,6 +3065,25 @@ struct Candidate {
     synthetic_obligation: bool,
 }
 
+impl Candidate {
+    fn new(start: usize, end: usize, cap: Option<(usize, usize)>, rule: usize) -> Self {
+        Self {
+            start,
+            end,
+            cap,
+            rule,
+            strict_auth: false,
+            auth_companion: false,
+            api_key_owner: false,
+            api_key_query_fallback: false,
+            anchor_aware: false,
+            quoted_container: false,
+            lane: Lane::Raw,
+            synthetic_obligation: false,
+        }
+    }
+}
+
 /// Source Unicode scalar index for a folded start boundary `index`, or `None`
 /// when `index` is at folded EOF (`origins.len()`).
 ///
@@ -3130,15 +3166,7 @@ impl FoldedMapper {
             start: self.boundaries[candidate.start].0,
             end: self.boundaries[candidate.end].1,
             cap,
-            rule: candidate.rule,
-            strict_auth: candidate.strict_auth,
-            auth_companion: candidate.auth_companion,
-            api_key_owner: candidate.api_key_owner,
-            api_key_query_fallback: candidate.api_key_query_fallback,
-            anchor_aware: candidate.anchor_aware,
-            quoted_container: candidate.quoted_container,
-            lane: candidate.lane,
-            synthetic_obligation: candidate.synthetic_obligation,
+            ..*candidate
         }
     }
 
@@ -3467,11 +3495,10 @@ enum LaneMapper<'a> {
 impl LaneMapper<'_> {
     fn map(&mut self, candidate: &Candidate) -> Candidate {
         match self {
-            Self::Raw => {
-                let mut mapped = *candidate;
-                mapped.lane = Lane::Raw;
-                mapped
-            }
+            Self::Raw => Candidate {
+                lane: Lane::Raw,
+                ..*candidate
+            },
             Self::Folded {
                 original,
                 folded,
@@ -3875,8 +3902,8 @@ struct InputSpan {
 /// A resolved (disjoint) span plus the candidate that owns its metadata.
 ///
 /// `capture_covers_cluster` permits a frame-preserving winner to render only
-/// `winner.cap` (checked alongside `!expanded` and `rule_targets_capture` in
-/// `render_window`): true for a singleton, a non-empty same-value alternative
+/// `winner.cap` (checked alongside `!expanded` and the compiled
+/// `targets_capture` flag in `render_window`): true for a singleton, a non-empty same-value alternative
 /// group, or an unexpanded cluster where every non-empty loser redaction window
 /// is covered by `winner.cap` (or is an exact same-span full-match override
 /// against a non-empty capture).
@@ -4448,6 +4475,23 @@ pub struct CompiledRedactor {
     /// subsumption without changing cross-stage rule isolation or letting an
     /// exempt strict candidate hide a companion's secret.
     strict_auth_stages: u8,
+    /// Whether this redactor has a same-stage strict auth builtin paired with
+    /// a legacy/extended auth companion, so candidate collection needs the
+    /// post-filter strict-subsumption pass. A fused strict preset needs it only
+    /// with an allowlist, the sole path that emits its internal fallback spans.
+    has_strict_subsumed_auth: bool,
+    /// Whether a compiled builtin owns PEM private-key blocks and therefore
+    /// masks their headers as well as their bodies.
+    has_pem_owner: bool,
+    /// Whether a compiled log lane preserves PEM headers for a separate owner.
+    has_pem_preserving_lane: bool,
+    /// Whether any compiled builtin needs folded owner or PEM anchor
+    /// reconciliation or folded boundary restoration, so detection-only folds
+    /// must retain source offset tables.
+    needs_folded_anchor_reconciliation: bool,
+    /// Anchor family bitmask owned by unconditional rules in stages after each
+    /// stage index.
+    later_stage_anchor_families: [u8; 4],
     /// True when `api_key_headers` is active only through allowlist-filtered
     /// rules alongside a separate conninfo builtin, so that conninfo builtin
     /// must emit a post-filter fallback for live `[?&]api_key=` values. The
@@ -4547,6 +4591,15 @@ impl CompiledRedactor {
         }
         let distinct_labels = number_labels(&mut rules);
         let fire_order = stage_fire_order(&rules);
+        let has_strict_subsumed_auth =
+            has_strict_subsumed_auth_composition(&rules, strict_auth_stages);
+        let has_pem_owner = rules_have_pem_owner(&rules);
+        let has_pem_preserving_lane = rules_have_pem_preserving_lane(&rules);
+        debug_assert!(!preserved_anchors.any() || folded_scan_anchors.any());
+        let needs_folded_anchor_reconciliation =
+            folded_scan_anchors.any() || has_pem_preserving_lane;
+        let later_stage_anchor_families =
+            std::array::from_fn(|stage| later_stage_anchor_families(&rules, stage as u8));
         Ok(Self {
             rules,
             distinct_labels,
@@ -4555,6 +4608,11 @@ impl CompiledRedactor {
             preserved_anchors,
             folded_scan_anchors,
             strict_auth_stages,
+            has_strict_subsumed_auth,
+            has_pem_owner,
+            has_pem_preserving_lane,
+            needs_folded_anchor_reconciliation,
+            later_stage_anchor_families,
             has_deferred_api_key_query_composition: preserved_anchors.api_key
                 && !has_unfiltered_api_key_headers
                 && has_separate_conninfo_rule,
@@ -4736,9 +4794,7 @@ impl CompiledRedactor {
             let mut scan = ValidatorScan::new(text);
             let mut cache = FoldedCache::default();
             let mut report = UnresolvedSpans::new(self, false);
-            if self.has_strict_subsumed_auth_composition()
-                || self.has_deferred_api_key_query_composition
-            {
+            if self.has_strict_subsumed_auth || self.has_deferred_api_key_query_composition {
                 let mut candidates = Vec::new();
                 for index in 0..self.rules.len() {
                     self.collect_lane_survivors(
@@ -5109,7 +5165,7 @@ impl CompiledRedactor {
         let reconcile_active = self.folded_anchor_reconciliation_active(folded.as_ref());
         let cross_lane_exemptions = self.has_folded_builtin_allowlist(folded.as_ref());
         if reconcile_active
-            || self.has_strict_subsumed_auth_composition()
+            || self.has_strict_subsumed_auth
             || self.has_deferred_api_key_query_composition
             || cross_lane_exemptions
         {
@@ -5804,13 +5860,8 @@ impl CompiledRedactor {
         if candidates.is_empty() {
             return;
         }
-        let later_masks = [
-            self.later_stage_anchor_families(0),
-            self.later_stage_anchor_families(1),
-            self.later_stage_anchor_families(2),
-            self.later_stage_anchor_families(3),
-        ];
-        let has_pem_owner = self.has_pem_owner();
+        let later_masks = self.later_stage_anchor_families;
+        let has_pem_owner = self.has_pem_owner;
         let starts: Vec<usize> = candidates.iter().map(|c| c.start).collect();
         let all_spans: Vec<(usize, usize)> = order_by_key(&starts)
             .into_iter()
@@ -5954,19 +6005,6 @@ impl CompiledRedactor {
                 .any(|rule| matches!(rule.kind, RuleKind::Builtin(_)) && rule.has_allowlist())
     }
 
-    /// Whether this redactor has a same-stage strict auth builtin paired with
-    /// a legacy/extended auth companion, so candidate collection needs the
-    /// post-filter strict-subsumption pass. A fused strict preset needs it only
-    /// with an allowlist, the sole path that emits its internal fallback spans.
-    fn has_strict_subsumed_auth_composition(&self) -> bool {
-        self.strict_auth_stages != 0
-            && self.rules.iter().any(|rule| {
-                self.strict_auth_stages & (1 << rule.stage) != 0
-                    && (rule.is_strict_auth_companion()
-                        || (rule.has_allowlist() && rule.has_internal_strict_auth_companion()))
-            })
-    }
-
     /// Drop companion legacy/extended auth candidates whose strict-owned
     /// frame still has a surviving strict candidate. This runs AFTER every
     /// rule's allowlist and validator filters, so an exempt strict candidate
@@ -5981,7 +6019,7 @@ impl CompiledRedactor {
         candidates: &mut Vec<Candidate>,
         frames: &[(usize, usize)],
     ) {
-        if !self.has_strict_subsumed_auth_composition()
+        if !self.has_strict_subsumed_auth
             || !candidates.iter().any(|candidate| candidate.strict_auth)
         {
             return;
@@ -6134,9 +6172,7 @@ impl CompiledRedactor {
         let source = scan.text;
         let strict_companion = self.strict_auth_stages & (1 << rule.stage) != 0;
         let is_builtin = matches!(rule.kind, RuleKind::Builtin(_));
-        let legacy_free = matches!(&rule.kind,
-            RuleKind::Builtin(builtin) if builtin.uses_legacy_free_anchor_frames());
-        let without_legacy = legacy_free && self.preserved_anchors.auth_legacy;
+        let without_legacy = rule.legacy_free_anchor_frames && self.preserved_anchors.auth_legacy;
         // A builtin's internal passes need the same original-text exemption
         // decision as the outer filter. Compute their spans before `keep`
         // borrows the mapper for validation, containment, and collection.
@@ -6147,20 +6183,7 @@ impl CompiledRedactor {
                 if rule.has_allowlist() {
                     let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
                     let mut allow = |start, end| {
-                        let mapped = map.map(&Candidate {
-                            start,
-                            end,
-                            cap: None,
-                            rule: index,
-                            strict_auth: false,
-                            auth_companion: false,
-                            api_key_owner: false,
-                            api_key_query_fallback: false,
-                            anchor_aware: false,
-                            quoted_container: false,
-                            lane: Lane::Raw,
-                            synthetic_obligation: false,
-                        });
+                        let mapped = map.map(&Candidate::new(start, end, None, index));
                         rule.allowlist.match_kind(&text[mapped.start..mapped.end])
                     };
                     builtin.spans(
@@ -6195,9 +6218,7 @@ impl CompiledRedactor {
             };
             cache.record_exempt_regions(index, mapped);
         }
-        if self.has_strict_subsumed_auth_composition()
-            && !builtin_spans.strict_candidate_frames.is_empty()
-        {
+        if self.has_strict_subsumed_auth && !builtin_spans.strict_candidate_frames.is_empty() {
             let frames: Vec<(usize, usize)> = {
                 let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
                 builtin_spans
@@ -6213,7 +6234,7 @@ impl CompiledRedactor {
         }
         let anchor_spans: &[AnchorFrame] = if is_builtin
             && !builtin_spans.spans.is_empty()
-            && self.needs_folded_anchor_reconciliation()
+            && self.needs_folded_anchor_reconciliation
             && let Some(folded) = folded
             && let Some(origins) = folded.origins.as_deref()
         {
@@ -6231,7 +6252,7 @@ impl CompiledRedactor {
             &[]
         };
         let folded_anchors_active = folded.is_some_and(|folded| folded.origins.is_some())
-            && self.needs_folded_anchor_reconciliation();
+            && self.needs_folded_anchor_reconciliation;
         let defer_containment = walk == CandidateWalk::All && folded_anchors_active;
         let mut anchor_cursor = AnchorCursor::new(anchor_spans);
         let mut map = lane_mapper(lane, text, folded, &mut cache.mapper);
@@ -6332,12 +6353,12 @@ impl CompiledRedactor {
             return false;
         }
         let capture_covered = match covering.cap {
-            Some(cap) if rule_targets_capture(rule) => candidate_window_covered(rule, &mapped, cap),
+            Some(cap) if rule.targets_capture => candidate_window_covered(rule, &mapped, cap),
             _ => true,
         };
         let can_form_alternatives = match &rule.kind {
             RuleKind::Context { .. } => rule.replace_capture,
-            RuleKind::Kv(_) => rule_targets_capture(rule),
+            RuleKind::Kv(_) => rule.targets_capture,
             _ => false,
         };
         let alternative_compatible =
@@ -6421,8 +6442,8 @@ impl CompiledRedactor {
     ) -> Result<Option<MutatedFold>> {
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
-        let need_offsets = self.has_strict_subsumed_auth_composition()
-            || self.needs_folded_anchor_reconciliation()
+        let need_offsets = self.has_strict_subsumed_auth
+            || self.needs_folded_anchor_reconciliation
             || self
                 .rules
                 .iter()
@@ -6439,88 +6460,16 @@ impl CompiledRedactor {
         Ok(self.detach_prepared_fold(text, folded))
     }
 
-    /// Whether any compiled builtin needs folded owner or PEM anchor
-    /// reconciliation or folded boundary restoration, so detection-only folds
-    /// must retain source offset tables.
-    fn needs_folded_anchor_reconciliation(&self) -> bool {
-        debug_assert!(!self.preserved_anchors.any() || self.folded_scan_anchors.any());
-        self.folded_scan_anchors.any() || self.has_pem_preserving_lane()
-    }
-
-    /// Whether a compiled builtin owns PEM private-key blocks and therefore
-    /// masks their headers as well as their bodies.
-    fn has_pem_owner(&self) -> bool {
-        self.rules.iter().any(|rule| match &rule.kind {
-            RuleKind::Builtin(builtin) => builtin_owns_pem(builtin),
-            _ => false,
-        })
-    }
-
     /// Whether a mutated fold currently needs cross-lane anchor
     /// reconciliation for this redactor.
     fn folded_anchor_reconciliation_active(&self, folded: Option<&MutatedFold>) -> bool {
         folded.is_some_and(|folded| folded.origins.is_some())
-            && self.needs_folded_anchor_reconciliation()
+            && self.needs_folded_anchor_reconciliation
     }
 
     /// Which anchor cache entry a rule's builtin reconciles against.
     fn anchor_policy_without_legacy(&self, rule: &CompiledRule) -> bool {
-        matches!(&rule.kind, RuleKind::Builtin(builtin) if builtin.uses_legacy_free_anchor_frames())
-            && self.preserved_anchors.auth_legacy
-    }
-
-    /// Anchor family bitmask owned by rules in stages after `stage`.
-    fn later_stage_anchor_families(&self, stage: u8) -> u8 {
-        let mut mask = 0u8;
-        for rule in &self.rules {
-            // A later stage's allowlist can exempt the value this trim would
-            // leave behind. Only an unconditional owner proves coverage;
-            // otherwise keep the earlier stage's fail-closed raw geometry.
-            if rule.stage <= stage || rule.has_allowlist() {
-                continue;
-            }
-            if let RuleKind::Builtin(builtin) = &rule.kind {
-                let anchors = builtin.owned_anchors();
-                if anchors.cookie {
-                    mask |= ANCHOR_FAMILY_COOKIE;
-                }
-                if anchors.oauth {
-                    mask |= ANCHOR_FAMILY_OAUTH;
-                }
-                if anchors.api_key {
-                    mask |= ANCHOR_FAMILY_API_KEY;
-                }
-                if anchors.auth_strict {
-                    mask |= ANCHOR_FAMILY_AUTH_STRICT;
-                }
-                if anchors.auth_legacy {
-                    mask |= ANCHOR_FAMILY_AUTH_LEGACY;
-                }
-                if builtin_owns_pem(builtin) {
-                    mask |= ANCHOR_FAMILY_PEM;
-                }
-            }
-        }
-        mask
-    }
-
-    /// Whether a compiled log lane preserves PEM headers for a separate owner.
-    fn has_pem_preserving_lane(&self) -> bool {
-        self.rules.iter().any(|rule| {
-            matches!(
-                &rule.kind,
-                RuleKind::Builtin(
-                    BuiltinRule::Log(
-                        LogRule::AuthHeaders
-                            | LogRule::AuthHeadersExtended
-                            | LogRule::AuthHeadersStrict
-                            | LogRule::BareBearer
-                            | LogRule::BareBearerStrict
-                            | LogRule::ApiKeyHeaders,
-                    ) | BuiltinRule::LogPreset(_),
-                )
-            )
-        })
+        rule.legacy_free_anchor_frames && self.preserved_anchors.auth_legacy
     }
 
     /// Scan `folded_text` once for owner-valid and PEM anchor frames and
@@ -6534,8 +6483,8 @@ impl CompiledRedactor {
         origins: &[usize],
         without_legacy: bool,
     ) -> PreparedFoldedAnchors {
-        let raw_include_pem = self.has_pem_preserving_lane();
-        let folded_include_pem = raw_include_pem && !self.has_pem_owner();
+        let raw_include_pem = self.has_pem_preserving_lane;
+        let folded_include_pem = raw_include_pem && !self.has_pem_owner;
         // `without_legacy` selects the strict/API-key reconciliation policy:
         // those lanes fail closed across legacy auth frames instead of carving
         // them out. Non-strict reconciliation and boundary restoration retain
@@ -6646,7 +6595,7 @@ impl CompiledRedactor {
         // output a fixed point. Without such an owner, an auth or bare-Bearer
         // lane still needs that separator restored so it cannot consume the
         // preserved PEM header. Other builtin-only redactors need no PEM scan.
-        let restore_pem_boundaries = self.has_pem_preserving_lane() && !self.has_pem_owner();
+        let restore_pem_boundaries = self.has_pem_preserving_lane && !self.has_pem_owner;
         if origins.is_empty() || (!anchors.any() && !restore_pem_boundaries) {
             return (folded_text, origins);
         }
@@ -6880,7 +6829,7 @@ impl CompiledRedactor {
     /// owner-stage fallback suppression, and list-exemption reconciliation;
     /// the ordinary path keeps the early exits above.
     fn fire_labels(&self, text: &str, folded: Option<&MutatedFold>, fired: &mut FiredLabels) {
-        if self.has_strict_subsumed_auth_composition()
+        if self.has_strict_subsumed_auth
             || self.has_deferred_api_key_query_composition
             || self.has_folded_builtin_allowlist(folded)
         {
@@ -7285,6 +7234,82 @@ impl CompiledRedactor {
     }
 }
 
+/// Whether a redactor has a same-stage strict auth builtin paired with a
+/// legacy/extended auth companion, so candidate collection needs the
+/// post-filter strict-subsumption pass. A fused strict preset needs it only with
+/// an allowlist, the sole path that emits its internal fallback spans.
+fn has_strict_subsumed_auth_composition(rules: &[CompiledRule], strict_auth_stages: u8) -> bool {
+    strict_auth_stages != 0
+        && rules.iter().any(|rule| {
+            strict_auth_stages & (1 << rule.stage) != 0
+                && (rule.is_strict_auth_companion()
+                    || (rule.has_allowlist() && rule.has_internal_strict_auth_companion()))
+        })
+}
+
+/// Whether a compiled builtin owns PEM private-key blocks and therefore masks
+/// their headers as well as their bodies.
+fn rules_have_pem_owner(rules: &[CompiledRule]) -> bool {
+    rules.iter().any(|rule| match &rule.kind {
+        RuleKind::Builtin(builtin) => builtin_owns_pem(builtin),
+        _ => false,
+    })
+}
+
+/// Whether a compiled log lane preserves PEM headers for a separate owner.
+fn rules_have_pem_preserving_lane(rules: &[CompiledRule]) -> bool {
+    rules.iter().any(|rule| {
+        matches!(
+            &rule.kind,
+            RuleKind::Builtin(
+                BuiltinRule::Log(
+                    LogRule::AuthHeaders
+                        | LogRule::AuthHeadersExtended
+                        | LogRule::AuthHeadersStrict
+                        | LogRule::BareBearer
+                        | LogRule::BareBearerStrict
+                        | LogRule::ApiKeyHeaders,
+                ) | BuiltinRule::LogPreset(_),
+            )
+        )
+    })
+}
+
+/// Anchor family bitmask owned by unconditional rules in stages after `stage`.
+fn later_stage_anchor_families(rules: &[CompiledRule], stage: u8) -> u8 {
+    let mut mask = 0u8;
+    for rule in rules {
+        // A later stage's allowlist can exempt the value this trim would leave
+        // behind. Only an unconditional owner proves coverage; otherwise keep
+        // the earlier stage's fail-closed raw geometry.
+        if rule.stage <= stage || rule.has_allowlist() {
+            continue;
+        }
+        if let RuleKind::Builtin(builtin) = &rule.kind {
+            let anchors = builtin.owned_anchors();
+            if anchors.cookie {
+                mask |= ANCHOR_FAMILY_COOKIE;
+            }
+            if anchors.oauth {
+                mask |= ANCHOR_FAMILY_OAUTH;
+            }
+            if anchors.api_key {
+                mask |= ANCHOR_FAMILY_API_KEY;
+            }
+            if anchors.auth_strict {
+                mask |= ANCHOR_FAMILY_AUTH_STRICT;
+            }
+            if anchors.auth_legacy {
+                mask |= ANCHOR_FAMILY_AUTH_LEGACY;
+            }
+            if builtin_owns_pem(builtin) {
+                mask |= ANCHOR_FAMILY_PEM;
+            }
+        }
+    }
+    mask
+}
+
 /// The compile-time spec budget: refuse once the accumulated spec bytes pass
 /// [`MAX_SPEC_BYTES`]. The caller accumulates with `saturating_add`, so a
 /// 32-bit target cannot wrap a huge spec past this check.
@@ -7387,7 +7412,7 @@ thread_local! {
 }
 
 /// Does `rule` preserve a frame around its capture when it owns an unexpanded
-/// span?
+/// span? Derived once at compile time into `CompiledRule::targets_capture`.
 fn rule_targets_capture(rule: &CompiledRule) -> bool {
     match &rule.replace {
         Replace::MaskCapture(_) => true,
@@ -7401,7 +7426,7 @@ fn rule_targets_capture(rule: &CompiledRule) -> bool {
 /// The byte slice a single candidate asks to redact on its own.
 fn candidate_window(rule: &CompiledRule, candidate: &Candidate) -> (usize, usize) {
     match candidate.cap {
-        Some(cap) if rule_targets_capture(rule) => cap,
+        Some(cap) if rule.targets_capture => cap,
         _ => (candidate.start, candidate.end),
     }
 }
@@ -7424,7 +7449,7 @@ fn render_window(rule: &CompiledRule, span: &Resolved) -> (usize, usize) {
     // Frame-preserving rules replace only their capture. A fail-closed merge
     // beyond the winning candidate, or an uncovered loser outside the winner's
     // capture, makes the whole union the window instead.
-    let targets_capture = !expanded && span.capture_covers_cluster && rule_targets_capture(rule);
+    let targets_capture = !expanded && span.capture_covers_cluster && rule.targets_capture;
     match winner.cap {
         Some(cap) if targets_capture => cap,
         _ => (span.start, span.end),
@@ -7514,7 +7539,7 @@ fn canonicalize_candidates(
                     .and_modify(|end| *end = (*end).min(cap_end))
                     .or_insert(cap_end);
             }
-            RuleKind::Kv(_) if rule_targets_capture(rule) => {
+            RuleKind::Kv(_) if rule.targets_capture => {
                 raw_kv_values
                     .entry((candidate.rule, cap_start, candidate.end))
                     .and_modify(|end| *end = (*end).min(cap_end))
@@ -7534,7 +7559,7 @@ fn canonicalize_candidates(
                         .get(&(candidate.rule, cap_start))
                         .is_some_and(|raw_end| cap_end >= *raw_end)
                 }
-                (RuleKind::Kv(_), Some((cap_start, cap_end))) if rule_targets_capture(rule) => {
+                (RuleKind::Kv(_), Some((cap_start, cap_end))) if rule.targets_capture => {
                     raw_kv_values
                         .get(&(candidate.rule, cap_start, candidate.end))
                         .is_some_and(|raw_end| cap_end >= *raw_end)
@@ -7629,7 +7654,7 @@ fn project_raw_obligations(
         let expanded = span_r.start != span_r.winner.start || span_r.end != span_r.winner.end;
         let raw_targeted_capture = !expanded
             && span_r.capture_covers_cluster
-            && rule_targets_capture(rule)
+            && rule.targets_capture
             && span_r.winner.cap.is_some();
         let cap = if raw_all_verbatim
             && fold_all_verbatim
@@ -7681,20 +7706,9 @@ fn project_raw_obligations(
             surviving[index].synthetic_obligation = true;
         } else {
             seen.insert(key, surviving.len());
-            surviving.push(Candidate {
-                start: fold_start,
-                end: fold_end,
-                cap,
-                rule: span_r.winner.rule,
-                strict_auth: false,
-                auth_companion: false,
-                api_key_owner: false,
-                api_key_query_fallback: false,
-                anchor_aware: false,
-                quoted_container: false,
-                lane: Lane::Raw,
-                synthetic_obligation: true,
-            });
+            let mut candidate = Candidate::new(fold_start, fold_end, cap, span_r.winner.rule);
+            candidate.synthetic_obligation = true;
+            surviving.push(candidate);
         }
     }
     Ok(())
@@ -7720,35 +7734,33 @@ fn render_span(
 ) -> (usize, usize) {
     let rule = &rules[span.winner.rule];
     let (window_start, window_end) = render_window(rule, span);
-    if let Replace::MaskCapture(mask) = &rule.replace {
-        out.push_str(&text[span.start..window_start]);
-        out.push_str(mask);
-        out.push_str(&text[window_end..span.end]);
-        return (window_start, window_end);
-    }
-    let value = match &rule.replace {
-        Replace::Literal(value) => value.clone(),
+    out.push_str(&text[span.start..window_start]);
+    #[cfg(test)]
+    let rendered_start = out.len();
+    match &rule.replace {
+        Replace::MaskCapture(mask) => out.push_str(mask),
+        Replace::Literal(value) => out.push_str(value),
         Replace::Template(template) => {
-            render_template(template, &rule.label, &rule.name, rule.replacement_len)
+            append_rendered_template(template, &rule.label, &rule.name, out)
         }
         Replace::Token(prefix) => {
-            let digest = pii_impl::token_digest(salt, &text[window_start..window_end]);
-            format!("{}~{digest}", prefix.as_deref().unwrap_or(""))
+            if let Some(prefix) = prefix.as_deref() {
+                out.push_str(prefix);
+            }
+            out.push('~');
+            pii_impl::write_token_digest(out, salt, &text[window_start..window_end]);
         }
-        Replace::Drop => String::new(),
-        Replace::MaskCapture(_) => unreachable!("handled above"),
-    };
+        Replace::Drop => {}
+    }
     #[cfg(test)]
     if matches!(&rule.replace, Replace::Template(_)) {
-        TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.set(value.len()));
+        TEMPLATE_RENDERED_BYTES.with(|bytes| bytes.set(out.len() - rendered_start));
     }
-    out.push_str(&text[span.start..window_start]);
-    out.push_str(&value);
     out.push_str(&text[window_end..span.end]);
     (window_start, window_end)
 }
 
-/// Exact bytes `render_template` will return, without building that string.
+/// Exact bytes `append_rendered_template` appends, without rendering it.
 /// Compilation validates the placeholders; the fallback cases mirror the
 /// renderer's verbatim suffix handling so the two length calculations agree.
 fn rendered_template_len(template: &str, label: &str, rule: &str) -> usize {
@@ -7772,10 +7784,10 @@ fn rendered_template_len(template: &str, label: &str, rule: &str) -> usize {
     len
 }
 
-/// Render placeholders recognized in the template itself. Metadata is copied
-/// verbatim: a label such as `{rule}` is data, not another substitution pass.
-fn render_template(template: &str, label: &str, rule: &str, rendered_len: usize) -> String {
-    let mut out = String::with_capacity(rendered_len);
+/// Append placeholders recognized in the template directly to `out`. Metadata
+/// is copied verbatim: a label such as `{rule}` is data, not another
+/// substitution pass.
+fn append_rendered_template(template: &str, label: &str, rule: &str, out: &mut String) {
     let mut rest = template;
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
@@ -7784,7 +7796,7 @@ fn render_template(template: &str, label: &str, rule: &str, rendered_len: usize)
             // Compilation rejects this shape; retaining it verbatim keeps
             // this renderer total even for a future direct caller.
             out.push_str(&rest[open..]);
-            return out;
+            return;
         };
         match &after[..close] {
             "label" => out.push_str(label),
@@ -7793,13 +7805,12 @@ fn render_template(template: &str, label: &str, rule: &str, rendered_len: usize)
             // rather than silently deleting metadata if this helper changes.
             _ => {
                 out.push_str(&rest[open..]);
-                return out;
+                return;
             }
         }
         rest = &after[close + 1..];
     }
     out.push_str(rest);
-    out
 }
 
 /// The radix width of [`order_by_key`]: eleven bits per pass, so a 64-bit
@@ -7888,9 +7899,7 @@ fn same_value_alternative(a: &Candidate, b: &Candidate, rules: &[CompiledRule]) 
         {
             matches!((a.cap, b.cap), (Some((sa, ea)), Some((sb, eb))) if sa < ea && sb < eb && sa == sb)
         }
-        (RuleKind::Kv(_), RuleKind::Kv(_))
-            if rule_targets_capture(rule_a) && rule_targets_capture(rule_b) =>
-        {
+        (RuleKind::Kv(_), RuleKind::Kv(_)) if rule_a.targets_capture && rule_b.targets_capture => {
             matches!(a.cap, Some((s, e)) if s < e) && a.cap == b.cap && a.end == b.end
         }
         _ => false,
@@ -7940,8 +7949,7 @@ fn cluster_capture_covers(
     winner: Candidate,
 ) -> bool {
     let winner_rule = &rules[winner.rule];
-    let Some((cap_start, cap_end)) = winner.cap.filter(|_| rule_targets_capture(winner_rule))
-    else {
+    let Some((cap_start, cap_end)) = winner.cap.filter(|_| winner_rule.targets_capture) else {
         return false;
     };
     if cluster.len() <= 1 || (cap_start == winner.start && cap_end == winner.end) {
@@ -7951,7 +7959,7 @@ fn cluster_capture_covers(
         let c = candidates[idx];
         let c_rule = &rules[c.rule];
         let covered = candidate_window_covered(c_rule, &c, (cap_start, cap_end))
-            || (!rule_targets_capture(c_rule)
+            || (!c_rule.targets_capture
                 && !c.synthetic_obligation
                 && c.lane == winner.lane
                 && c.start == winner.start
@@ -8071,7 +8079,7 @@ fn suppress_nested_builtin_anchors(
     }
     let families: Vec<u8> = candidates
         .iter()
-        .map(|candidate| log_builtin_anchor_families(&rules[candidate.rule]))
+        .map(|candidate| rules[candidate.rule].log_anchor_families)
         .collect();
     let candidate_starts: Vec<usize> = candidates.iter().map(|c| c.start).collect();
     let mut order = order_by_key(&candidate_starts);
@@ -8235,7 +8243,7 @@ fn resolve(
     let has_raw = candidates.iter().any(|c| c.lane != Lane::Folded);
     let has_folded_capture = candidates
         .iter()
-        .any(|c| c.lane == Lane::Folded && rule_targets_capture(&rules[c.rule]));
+        .any(|c| c.lane == Lane::Folded && rules[c.rule].targets_capture);
     // Shadow projection has already deduplicated and classified its candidates.
     let already_canonical = candidates.iter().any(|c| c.synthetic_obligation);
     if has_raw && has_folded_capture && !already_canonical {
@@ -8377,20 +8385,13 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 let quoted_container =
                     builtin_spans.quoted_containers.get(quoted_index) == Some(&span);
                 quoted_index += usize::from(quoted_container);
-                let candidate = Candidate {
-                    start,
-                    end,
-                    cap: None,
-                    rule: index,
-                    strict_auth,
-                    auth_companion,
-                    api_key_owner,
-                    api_key_query_fallback,
-                    anchor_aware,
-                    quoted_container,
-                    lane: Lane::Raw,
-                    synthetic_obligation: false,
-                };
+                let mut candidate = Candidate::new(start, end, None, index);
+                candidate.strict_auth = strict_auth;
+                candidate.auth_companion = auth_companion;
+                candidate.api_key_owner = api_key_owner;
+                candidate.api_key_query_fallback = api_key_query_fallback;
+                candidate.anchor_aware = anchor_aware;
+                candidate.quoted_container = quoted_container;
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
                 }
@@ -8450,20 +8451,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 if !right.holds_after(text, end) {
                     continue;
                 }
-                let candidate = Candidate {
-                    start,
-                    end,
-                    cap: Some((tail_start, end)),
-                    rule: index,
-                    strict_auth: false,
-                    auth_companion: false,
-                    api_key_owner: false,
-                    api_key_query_fallback: false,
-                    anchor_aware: false,
-                    quoted_container: false,
-                    lane: Lane::Raw,
-                    synthetic_obligation: false,
-                };
+                let candidate = Candidate::new(start, end, Some((tail_start, end)), index);
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
                 }
@@ -8484,20 +8472,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     && end > pos
                     && right.holds_after(text, end)
                 {
-                    let candidate = Candidate {
-                        start: pos,
-                        end,
-                        cap,
-                        rule: index,
-                        strict_auth: false,
-                        auth_companion: false,
-                        api_key_owner: false,
-                        api_key_query_fallback: false,
-                        anchor_aware: false,
-                        quoted_container: false,
-                        lane: Lane::Raw,
-                        synthetic_obligation: false,
-                    };
+                    let candidate = Candidate::new(pos, end, cap, index);
                     // A contained survivor is redundant and the caller
                     // suppresses it, but a later match can extend beyond this
                     // one (`aba` in `ababa`). Resume one scalar in so that
@@ -8568,20 +8543,12 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 // can preserve the frame); `redact_target` decides whether
                 // a literal/template/token replacement replaces only the
                 // value (`replace_capture`) or the whole frame.
-                let candidate = Candidate {
-                    start: phrase_start,
-                    end: value_end,
-                    cap: Some((value_start, value_end)),
-                    rule: index,
-                    strict_auth: false,
-                    auth_companion: false,
-                    api_key_owner: false,
-                    api_key_query_fallback: false,
-                    anchor_aware: false,
-                    quoted_container: false,
-                    lane: Lane::Raw,
-                    synthetic_obligation: false,
-                };
+                let candidate = Candidate::new(
+                    phrase_start,
+                    value_end,
+                    Some((value_start, value_end)),
+                    index,
+                );
                 if matches!(keep(&candidate), Verdict::Stop) {
                     break;
                 }
@@ -8603,20 +8570,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             // A URL token is whole and never overlaps the next one, so the
             // walk needs no ordering and the first survivor stops it.
             scan.find_spans(text, |span| {
-                let candidate = Candidate {
-                    start: span.start,
-                    end: span.end,
-                    cap: None,
-                    rule: index,
-                    strict_auth: false,
-                    auth_companion: false,
-                    api_key_owner: false,
-                    api_key_query_fallback: false,
-                    anchor_aware: false,
-                    quoted_container: false,
-                    lane: Lane::Raw,
-                    synthetic_obligation: false,
-                };
+                let candidate = Candidate::new(span.start, span.end, None, index);
                 match keep(&candidate) {
                     Verdict::Stop => std::ops::ControlFlow::Break(()),
                     _ => std::ops::ControlFlow::Continue(()),
@@ -8675,20 +8629,7 @@ fn literal_candidates_with_pending_hook<F: FnMut(&Candidate) -> Verdict>(
             if !bounded(&hit) {
                 continue;
             }
-            let candidate = Candidate {
-                start: hit.start(),
-                end: hit.end(),
-                cap: None,
-                rule: index,
-                strict_auth: false,
-                auth_companion: false,
-                api_key_owner: false,
-                api_key_query_fallback: false,
-                anchor_aware: false,
-                quoted_container: false,
-                lane: Lane::Raw,
-                synthetic_obligation: false,
-            };
+            let candidate = Candidate::new(hit.start(), hit.end(), None, index);
             if matches!(keep(&candidate), Verdict::Stop) {
                 return;
             }
@@ -8735,20 +8676,7 @@ fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
     ends.sort_unstable_by(|a, b| b.cmp(a));
     ends.dedup();
     for end in ends {
-        let candidate = Candidate {
-            start,
-            end,
-            cap: None,
-            rule: index,
-            strict_auth: false,
-            auth_companion: false,
-            api_key_owner: false,
-            api_key_query_fallback: false,
-            anchor_aware: false,
-            quoted_container: false,
-            lane: Lane::Raw,
-            synthetic_obligation: false,
-        };
+        let candidate = Candidate::new(start, end, None, index);
         if matches!(keep(&candidate), Verdict::Stop) {
             return true;
         }
@@ -8897,20 +8825,7 @@ fn kv_candidates(
         if value.inner.0 == value.inner.1 {
             continue;
         }
-        let candidate = Candidate {
-            start: key_start,
-            end: value.end,
-            cap: Some(value.inner),
-            rule: index,
-            strict_auth: false,
-            auth_companion: false,
-            api_key_owner: false,
-            api_key_query_fallback: false,
-            anchor_aware: false,
-            quoted_container: false,
-            lane: Lane::Raw,
-            synthetic_obligation: false,
-        };
+        let candidate = Candidate::new(key_start, value.end, Some(value.inner), index);
         // An allowlisted pair is the operator declaring the region safe and
         // spends its value. Every other verdict leaves later delimiters
         // visible: a nested pair inside this value is its own candidate (an
@@ -8970,9 +8885,10 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
         return Err(RedactorError::new(context("stage must be in 0..=3")));
     }
     let label = label.unwrap_or_else(|| name.clone());
-    let mut spec_bytes = name.len() + label.len();
-    spec_bytes += check_allowlist(&allow_prefixes, "allow_prefixes", &name)?;
-    spec_bytes += check_allowlist(&allow_exact, "allow_exact", &name)?;
+    let mut spec_bytes = name.len().saturating_add(label.len());
+    spec_bytes =
+        spec_bytes.saturating_add(check_allowlist(&allow_prefixes, "allow_prefixes", &name)?);
+    spec_bytes = spec_bytes.saturating_add(check_allowlist(&allow_exact, "allow_exact", &name)?);
     let replace = replace.unwrap_or(Replace::Literal("***".to_owned()));
     replace
         .validate()
@@ -8984,7 +8900,7 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
         Replace::Drop => 0,
         Replace::MaskCapture(mask) => mask.len(),
     };
-    spec_bytes += replace.spec_bytes();
+    spec_bytes = spec_bytes.saturating_add(replace.spec_bytes());
 
     let (kind, has_capture, replace_capture) = compile_kind(kind, &name, &mut spec_bytes)?;
     if matches!(replace, Replace::MaskCapture(_)) && !has_capture {
@@ -9010,23 +8926,28 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
     {
         return Err(RedactorError::new(context(refusal)));
     }
-    Ok((
-        CompiledRule {
-            name,
-            label,
-            // Assigned by `number_labels` once every rule has compiled.
-            label_id: 0,
-            priority,
-            stage,
-            validator,
-            allowlist: AllowList::new(&allow_exact, &allow_prefixes, allow_case_insensitive),
-            replace,
-            replacement_len,
-            replace_capture,
-            kind,
-        },
-        spec_bytes,
-    ))
+    let mut rule = CompiledRule {
+        name,
+        label,
+        // Assigned by `number_labels` once every rule has compiled.
+        label_id: 0,
+        priority,
+        stage,
+        validator,
+        allowlist: AllowList::new(&allow_exact, &allow_prefixes, allow_case_insensitive),
+        replace,
+        replacement_len,
+        replace_capture,
+        targets_capture: false,
+        legacy_free_anchor_frames: false,
+        log_anchor_families: 0,
+        kind,
+    };
+    rule.targets_capture = rule_targets_capture(&rule);
+    rule.legacy_free_anchor_frames = matches!(&rule.kind,
+        RuleKind::Builtin(builtin) if builtin.uses_legacy_free_anchor_frames());
+    rule.log_anchor_families = log_builtin_anchor_families(&rule);
+    Ok((rule, spec_bytes))
 }
 
 fn check_allowlist(entries: &[String], field: &str, name: &str) -> Result<usize> {
@@ -9043,7 +8964,7 @@ fn check_allowlist(entries: &[String], field: &str, name: &str) -> Result<usize>
                 "rule {name}: {field} entries must be non-empty"
             )));
         }
-        bytes += entry.len();
+        bytes = bytes.saturating_add(entry.len());
     }
     Ok(bytes)
 }
@@ -9076,7 +8997,7 @@ fn compile_kind(
                         "prefix entries must be non-empty",
                     )));
                 }
-                *spec_bytes += prefix.len();
+                *spec_bytes = spec_bytes.saturating_add(prefix.len());
             }
             if min_tail == 0 {
                 return Err(RedactorError::new(context("min_tail must be >= 1")));
@@ -9158,7 +9079,7 @@ fn compile_kind(
                         "phrase entries must be non-empty",
                     )));
                 }
-                *spec_bytes += phrase.len();
+                *spec_bytes = spec_bytes.saturating_add(phrase.len());
             }
             if max_sep_bytes == 0 || max_sep_bytes > MAX_SEP_BYTES {
                 return Err(RedactorError::new(format!(
@@ -9237,7 +9158,7 @@ fn compile_kind(
                 if key.is_empty() {
                     return Err(RedactorError::new(context("key entries must be non-empty")));
                 }
-                *spec_bytes += key.len();
+                *spec_bytes = spec_bytes.saturating_add(key.len());
             }
             if quote_modes.is_empty() {
                 return Err(RedactorError::new(context("quote_modes must be non-empty")));
@@ -9247,7 +9168,7 @@ fn compile_kind(
                     "separators is longer than {MAX_SEP_BYTES} bytes"
                 ))));
             }
-            *spec_bytes += separators.len();
+            *spec_bytes = spec_bytes.saturating_add(separators.len());
             // The key lookup is the shared engine's, so every option it
             // shares with `CompiledKeyMatcher` is validated once there; the
             // rule context is added back here.
@@ -9300,7 +9221,7 @@ fn compile_kind(
                 // Charge every spelling as written, before deduplication:
                 // the budget bounds what the caller configured, not what
                 // survived the union.
-                *spec_bytes += literal.len();
+                *spec_bytes = spec_bytes.saturating_add(literal.len());
             }
             let (left, left_bytes) = CompiledBoundary::compile(left, &context("left"))?;
             let (right, right_bytes) = CompiledBoundary::compile(right, &context("right"))?;
@@ -9330,7 +9251,7 @@ fn compile_kind(
         } => {
             let (scanner, bytes) = UrlScanner::compile(&schemes, &allow_hosts)
                 .map_err(|err| RedactorError::new(context(err.message())))?;
-            *spec_bytes += bytes;
+            *spec_bytes = spec_bytes.saturating_add(bytes);
             // A URL is redacted whole: there is no capture for a frame
             // replacement to preserve.
             Ok((RuleKind::Url(scanner), false, false))
@@ -20917,6 +20838,161 @@ mod tests {
         assert!(Validator::HasDigit.validate("abc1"));
         assert!(!Validator::HasDigit.validate("abc"));
         assert!(Validator::Luhn.validate("4111-1111-1111-1111"));
+    }
+
+    /// The pre-refactor NPI validator, kept as the parity oracle for the
+    /// allocation-free stack implementation.
+    fn reference_npi_luhn(candidate: &str) -> bool {
+        if candidate.len() != 10 || candidate.bytes().any(|b| !b.is_ascii_digit()) {
+            return false;
+        }
+        let mut prefixed = String::with_capacity(15);
+        prefixed.push_str("80840");
+        prefixed.push_str(candidate);
+        pii_impl::luhn(&prefixed)
+    }
+
+    /// The pre-refactor calendar-date validator, kept as the parity oracle for
+    /// the allocation-free split iteration.
+    fn reference_calendar_date(candidate: &str) -> bool {
+        if candidate.len() > 14 {
+            return false;
+        }
+        let parts: Vec<&str> = candidate.split(['/', '-']).map(str::trim).collect();
+        if parts.len() != 3 {
+            return false;
+        }
+        let mut nums = [0u32; 3];
+        for (slot, part) in nums.iter_mut().zip(&parts) {
+            if part.is_empty() || part.len() > 4 || part.bytes().any(|b| !b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(value) = part.parse::<u32>() else {
+                return false;
+            };
+            *slot = value;
+        }
+        let [a, b, year] = nums;
+        valid_ymd(year, b, a) || valid_ymd(year, a, b)
+    }
+
+    #[test]
+    fn npi_validator_matches_reference_across_lengths_and_non_digits() {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "1".to_owned(),
+            "123456789".to_owned(),
+            "12345678930".to_owned(),
+            "1234567893".to_owned(),
+            "1234567890".to_owned(),
+            "123-45-6789".to_owned(),
+            " 123456789".to_owned(),
+            "123456789 ".to_owned(),
+            "123456789a".to_owned(),
+            "12345678\u{e9}9".to_owned(),
+            "123456789\u{e9}".to_owned(),
+            "\u{660}234567893".to_owned(),
+        ];
+        for length in 0..=12usize {
+            cases.push("0".repeat(length));
+            cases.push("9".repeat(length));
+            cases.push(format!("{}3", "0".repeat(length)));
+        }
+        for seed in 0..2_000u64 {
+            let digits = seed.wrapping_mul(2_654_435_761) % 10_000_000_000;
+            cases.push(format!("{digits:010}"));
+        }
+        for candidate in &cases {
+            assert_eq!(
+                Validator::UsNpiLuhn.validate(candidate),
+                reference_npi_luhn(candidate),
+                "NPI parity for {candidate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_date_matches_reference_across_delimiters_whitespace_and_leap_years() {
+        let cases = [
+            "",
+            "12",
+            "1234",
+            "1/2",
+            "1/2/3",
+            "12/31/2024",
+            "31/12/2024",
+            "12-31-2024",
+            "31-12-2024",
+            "2024-12-31",
+            "2024/12/31",
+            "2/29/2024",
+            "2/29/2023",
+            "29/2/2024",
+            "29/2/1900",
+            "29/2/2000",
+            "02/29/2024",
+            "02/29/2023",
+            "13/01/2024",
+            "31/04/2024",
+            "30/04/2024",
+            "00/01/2024",
+            "01/00/2024",
+            "01/01/0000",
+            " 12 / 31 / 2024 ",
+            "\t12/31/2024\n",
+            "\u{a0}2/29/2024",
+            "2/29/\u{2003}2024",
+            "12/31/2024 ",
+            " 12/31/2024",
+            "12/31/2024/",
+            "/12/31/2024",
+            "1/2/3/4",
+            "12/31",
+            "12/31/20245",
+            "12/31/202",
+            "12.31.2024",
+            "12,31,2024",
+            "12_31_2024",
+            "12/31/????",
+            "12/31/\u{662}\u{660}\u{662}\u{664}",
+            "12/31/202\u{e9}",
+            "\u{e9}2/29/2024",
+            "12/31/2024\u{e9}",
+            "1/2/0001",
+            "0001/01/01",
+            "01/01/0001",
+            "12/31/2024   ",
+            "   12/31/2024",
+            "  12/31/2024  ",
+            "   12/31/2024  ",
+        ];
+        for candidate in cases {
+            assert_eq!(
+                Validator::CalendarDate.validate(candidate),
+                reference_calendar_date(candidate),
+                "calendar parity for {candidate:?}"
+            );
+        }
+        let alphabet = ['0', '1', '2', '9', '/', '-', ' ', '\t', '\u{e9}'];
+        let mut inputs = vec![String::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for prefix in &inputs {
+                for ch in alphabet {
+                    let mut candidate = prefix.clone();
+                    candidate.push(ch);
+                    next.push(candidate);
+                }
+            }
+            inputs = next;
+        }
+        for candidate in &inputs {
+            assert_eq!(
+                Validator::CalendarDate.validate(candidate),
+                reference_calendar_date(candidate),
+                "short calendar parity for {candidate:?}"
+            );
+        }
     }
 
     #[test]
