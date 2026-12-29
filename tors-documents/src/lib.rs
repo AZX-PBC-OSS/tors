@@ -107,12 +107,14 @@ pub use images::{DocumentImage, DocumentImagesResult, document_images};
 
 use furniture::{FurnitureLine, FurniturePattern, PageFurniture};
 use shared_views::{
-    SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedFormField, SharedFormFieldValue,
-    SharedHtmlGrid, SharedHtmlNode, SharedHtmlStructure, SharedImageEntry, SharedMsgStructure,
-    SharedOdfBlock, SharedOdfTable, SharedOdpSlide, SharedOdpStructure, SharedOdsStructure,
-    SharedOdtStructure, SharedPageImages, SharedPptxCell, SharedPptxParagraph, SharedPptxShape,
-    SharedPptxSlide, SharedPptxStructure, SharedPptxTable, SharedStructurePayload, SharedVttCue,
-    SharedVttStructure, SharedXlsxSheet, SharedXlsxStructure, SharedXlsxTab,
+    SharedCell, SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedFormField,
+    SharedFormFieldValue, SharedHtmlGrid, SharedHtmlNode, SharedHtmlStructure, SharedImageEntry,
+    SharedLayoutLine, SharedLayoutSpan, SharedLayoutWord, SharedMsgStructure, SharedOdfBlock,
+    SharedOdfTable, SharedOdpSlide, SharedOdpStructure, SharedOdsStructure, SharedOdtStructure,
+    SharedPageCharsData, SharedPageImages, SharedPageLayout, SharedPageTables, SharedPptxCell,
+    SharedPptxParagraph, SharedPptxShape, SharedPptxSlide, SharedPptxStructure, SharedPptxTable,
+    SharedRow, SharedStructurePayload, SharedTable, SharedVttCue, SharedVttStructure,
+    SharedXlsxSheet, SharedXlsxStructure, SharedXlsxTab,
 };
 
 pyo3::create_exception!(
@@ -2200,7 +2202,7 @@ fn page_geometry_repr(geometry: &documents_impl::PageGeometry) -> String {
     )
 }
 
-fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
+fn text_span_repr(span: &SharedLayoutSpan) -> String {
     // the bools spell Python's `True`/`False`, not Rust's `false`
     let py_bool = |value: bool| if value { "True" } else { "False" };
     format!(
@@ -2217,7 +2219,7 @@ fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
     )
 }
 
-fn text_line_repr(line: &tors::pdf_impl::LayoutLine) -> String {
+fn text_line_repr(line: &SharedLayoutLine) -> String {
     // the words as (text, bbox) pairs — the Word getter's own element shape
     format!(
         "TextLine(text={}, bbox={:?}, words={})",
@@ -2575,14 +2577,19 @@ pub fn page_layout(
             },
             max_pages,
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|inner| Arc::new(SharedPageLayout::from(inner)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(pages) of pyclass construction here (one PageLayout per entry);
-    // the O(pages × boxes) nested construction is the getters', on
-    // access, post-detach — the residue class the GIL heartbeat cell
-    // exercises through every field.
+    // O(pages) of pyclass construction here; the shared views (and the
+    // O(pages × boxes) sharing inside them) were built in the detached pass
+    // above.
     Ok(entries
         .into_iter()
         .map(|inner| PageLayout { inner })
@@ -2598,7 +2605,7 @@ pub fn page_layout(
 /// re-type; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct TextSpan {
-    inner: tors::pdf_impl::LayoutSpan,
+    inner: Arc<SharedLayoutSpan>,
 }
 
 #[pymethods]
@@ -2690,7 +2697,7 @@ impl TextSpan {
 /// re-derived downstream.
 #[pyclass(module = "_tors_documents")]
 pub struct Word {
-    inner: tors::pdf_impl::LayoutWord,
+    inner: Arc<SharedLayoutWord>,
 }
 
 #[pymethods]
@@ -2732,7 +2739,7 @@ impl Word {
 /// inside this line's box (both pinned in the tests).
 #[pyclass(module = "_tors_documents")]
 pub struct TextLine {
-    inner: tors::pdf_impl::LayoutLine,
+    inner: Arc<SharedLayoutLine>,
 }
 
 #[pymethods]
@@ -2753,13 +2760,17 @@ impl TextLine {
         self.inner.bbox
     }
 
-    /// The line's words, in reading order.
+    /// The line's words, in reading order. Each access materializes a fresh
+    /// list of fresh native objects holding shared handles to the words the
+    /// call already built.
     #[getter]
     fn words(&self) -> Vec<Word> {
         self.inner
             .words
             .iter()
-            .map(|w| Word { inner: w.clone() })
+            .map(|w| Word {
+                inner: Arc::clone(w),
+            })
             .collect()
     }
 
@@ -2859,7 +2870,7 @@ impl ImageBox {
 /// states; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct PageLayout {
-    inner: tors::pdf_impl::AnalyzedPageLayout,
+    inner: Arc<SharedPageLayout>,
 }
 
 #[pymethods]
@@ -2869,7 +2880,7 @@ impl PageLayout {
     /// normalization reorders.
     #[getter]
     fn page_index(&self) -> usize {
-        self.inner.layout.page_index
+        self.inner.page_index
     }
 
     /// The resolved format's vocabulary name (``to_markdown``'s
@@ -2879,7 +2890,7 @@ impl PageLayout {
     /// surfaces; a blank or scanned PDF page looks identical.
     #[getter]
     fn format(&self) -> &str {
-        &self.inner.layout.format
+        &self.inner.format
     }
 
     /// The unit's declared render box (the `page_geometry` entry):
@@ -2890,7 +2901,7 @@ impl PageLayout {
     /// with `ValueError`.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
-        self.inner.layout.geometry.map(|box_| PageGeometry {
+        self.inner.geometry.map(|box_| PageGeometry {
             inner: documents_impl::PageGeometry::from_page_box(box_),
         })
     }
@@ -2905,10 +2916,11 @@ impl PageLayout {
     #[getter]
     fn spans(&self) -> Vec<TextSpan> {
         self.inner
-            .layout
             .spans
             .iter()
-            .map(|s| TextSpan { inner: s.clone() })
+            .map(|s| TextSpan {
+                inner: Arc::clone(s),
+            })
             .collect()
     }
 
@@ -2919,10 +2931,11 @@ impl PageLayout {
     #[getter]
     fn lines(&self) -> Vec<TextLine> {
         self.inner
-            .layout
             .lines
             .iter()
-            .map(|l| TextLine { inner: l.clone() })
+            .map(|l| TextLine {
+                inner: Arc::clone(l),
+            })
             .collect()
     }
 
@@ -2934,7 +2947,6 @@ impl PageLayout {
     #[getter]
     fn images(&self) -> Vec<ImageBox> {
         self.inner
-            .layout
             .images
             .iter()
             .map(|i| ImageBox { inner: i.clone() })
@@ -2955,7 +2967,7 @@ impl PageLayout {
     /// a consumer can iterate it without a membership check.
     #[getter]
     fn visual_order(&self) -> Option<Vec<usize>> {
-        self.inner.visual_order.clone()
+        self.inner.visual_order.as_deref().map(<[usize]>::to_vec)
     }
 
     /// Structural equality (all eight fields).
@@ -2981,16 +2993,16 @@ impl PageLayout {
         format!(
             "PageLayout(page_index={}, format={:?}, geometry={}, spans={}, lines={}, \
              images={}, columns={}, visual_order={})",
-            self.inner.layout.page_index,
-            self.inner.layout.format,
-            match &self.inner.layout.geometry {
+            self.inner.page_index,
+            self.inner.format,
+            match &self.inner.geometry {
                 Some(box_) =>
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            structure_list_repr(&self.inner.layout.spans, text_span_repr),
-            structure_list_repr(&self.inner.layout.lines, text_line_repr),
-            structure_list_repr(&self.inner.layout.images, image_box_repr),
+            structure_list_repr(&self.inner.spans, |span| text_span_repr(span)),
+            structure_list_repr(&self.inner.lines, |line| text_line_repr(line)),
+            structure_list_repr(&self.inner.images, image_box_repr),
             columns,
             visual_order,
         )
@@ -3149,14 +3161,19 @@ pub fn page_tables(
                 exclude_tags: None,
             },
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|inner| Arc::new(SharedPageTables::from(inner)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(pages) of pyclass construction here (one PageTables per entry);
-    // the O(pages × tables × cells) nested construction is the getters',
-    // on access, post-detach — the residue class the GIL heartbeat cell
-    // exercises through every field.
+    // O(pages) of pyclass construction here; the shared views (and the
+    // O(pages × tables × cells) sharing inside them) were built in the
+    // detached pass above.
     Ok(entries
         .into_iter()
         .map(|inner| PageTables { inner })
@@ -3172,7 +3189,7 @@ fn tables_box_repr(bbox: Option<(f32, f32, f32, f32)>) -> String {
     }
 }
 
-fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
+fn tables_cell_repr(cell: &SharedCell) -> String {
     format!(
         "Cell(text={}, bbox={}, colspan={}, rowspan={})",
         text_preview_repr(&cell.text),
@@ -3182,19 +3199,19 @@ fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
     )
 }
 
-fn tables_row_repr(row: &tors::pdf_impl::Row) -> String {
+fn tables_row_repr(row: &SharedRow) -> String {
     // the cells as their own class's repr — the Row getter's element shape
     format!(
         "Row(cells={}, is_header={})",
-        structure_list_repr(&row.cells, tables_cell_repr),
+        structure_list_repr(&row.cells, |cell| tables_cell_repr(cell)),
         if row.is_header { "True" } else { "False" }
     )
 }
 
-fn tables_table_repr(table: &tors::pdf_impl::TableEntry) -> String {
+fn tables_table_repr(table: &SharedTable) -> String {
     format!(
         "Table(rows={}, has_header={}, col_count={}, bbox={})",
-        structure_list_repr(&table.rows, tables_row_repr),
+        structure_list_repr(&table.rows, |row| tables_row_repr(row)),
         if table.has_header { "True" } else { "False" },
         table.col_count,
         tables_box_repr(table.bbox)
@@ -3209,7 +3226,7 @@ fn tables_table_repr(table: &tors::pdf_impl::TableEntry) -> String {
 /// deviation note applies to all four tables classes; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct Cell {
-    inner: tors::pdf_impl::Cell,
+    inner: Arc<SharedCell>,
 }
 
 #[pymethods]
@@ -3265,7 +3282,7 @@ impl Cell {
 /// verdict.
 #[pyclass(module = "_tors_documents")]
 pub struct Row {
-    inner: tors::pdf_impl::Row,
+    inner: Arc<SharedRow>,
 }
 
 #[pymethods]
@@ -3279,7 +3296,9 @@ impl Row {
         self.inner
             .cells
             .iter()
-            .map(|c| Cell { inner: c.clone() })
+            .map(|c| Cell {
+                inner: Arc::clone(c),
+            })
             .collect()
     }
 
@@ -3304,7 +3323,7 @@ impl Row {
 /// One detected table in a [`PageTables`] entry: the engine's grid.
 #[pyclass(module = "_tors_documents")]
 pub struct Table {
-    inner: tors::pdf_impl::TableEntry,
+    inner: Arc<SharedTable>,
 }
 
 #[pymethods]
@@ -3317,7 +3336,9 @@ impl Table {
         self.inner
             .rows
             .iter()
-            .map(|r| Row { inner: r.clone() })
+            .map(|r| Row {
+                inner: Arc::clone(r),
+            })
             .collect()
     }
 
@@ -3379,7 +3400,7 @@ impl Table {
 /// structural (the five fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageTables {
-    inner: tors::pdf_impl::PageTablesData,
+    inner: Arc<SharedPageTables>,
 }
 
 #[pymethods]
@@ -3421,7 +3442,9 @@ impl PageTables {
         self.inner
             .tables
             .iter()
-            .map(|t| Table { inner: t.clone() })
+            .map(|t| Table {
+                inner: Arc::clone(t),
+            })
             .collect()
     }
 
@@ -3459,7 +3482,7 @@ impl PageTables {
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            structure_list_repr(&self.inner.tables, tables_table_repr),
+            structure_list_repr(&self.inner.tables, |table| tables_table_repr(table)),
             if self.inner.tables_refused {
                 "True"
             } else {
@@ -3832,10 +3855,17 @@ pub fn page_text_chars(
                 exclude_tags: None,
             },
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|inner| Arc::new(SharedPageCharsData::from(inner)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
+    // The shared views were built in the detached pass above.
     Ok(entries
         .into_iter()
         .map(|inner| PageCharsData { inner })
@@ -4510,7 +4540,7 @@ impl ImageBytes {
 /// Exposed DIRECTLY; `==` is structural (the four fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageCharsData {
-    inner: tors::pdf_impl::PageCharsData,
+    inner: Arc<SharedPageCharsData>,
 }
 
 #[pymethods]
@@ -12272,7 +12302,14 @@ impl PdfDocument {
         let pages = parse_pages(pages)?;
         let max_pages = parse_max_pages(max_pages)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_layout_with_analysis(pages.as_deref(), "pdf", max_pages)
+            handle
+                .page_layout_with_analysis(pages.as_deref(), "pdf", max_pages)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|inner| Arc::new(SharedPageLayout::from(inner)))
+                        .collect::<Vec<_>>()
+                })
         })?;
         Ok(entries
             .into_iter()
@@ -12290,7 +12327,12 @@ impl PdfDocument {
         let handle = self.handle()?;
         let pages = parse_pages(pages)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_tables(pages.as_deref(), "pdf")
+            handle.page_tables(pages.as_deref(), "pdf").map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|inner| Arc::new(SharedPageTables::from(inner)))
+                    .collect::<Vec<_>>()
+            })
         })?;
         Ok(entries
             .into_iter()
@@ -12337,7 +12379,14 @@ impl PdfDocument {
         let handle = self.handle()?;
         let pages = parse_pages(pages)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_text_chars(pages.as_deref(), "pdf")
+            handle
+                .page_text_chars(pages.as_deref(), "pdf")
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|inner| Arc::new(SharedPageCharsData::from(inner)))
+                        .collect::<Vec<_>>()
+                })
         })?;
         Ok(entries
             .into_iter()

@@ -47,7 +47,8 @@
   buffer size (the pdf and office lanes are excluded here because their
   readers require an owned buffer).
 - Shared binding views: eight HELD answers from a ``PageImagesData`` /
-  ``XlsxStructure`` / ``DocxStructure`` / ``HtmlStructure`` getter cost the
+  ``PageLayout`` / ``PageTables`` / ``PageCharsData`` / ``XlsxStructure`` /
+  ``DocxStructure`` / ``PptxStructure`` / ``HtmlStructure`` getter cost the
   wrapper handles, not eight copies of the payload, and a leaf retained across
   repeated parse-extract-retain-drop cycles (parent and siblings dropped,
   collected) still answers exactly what it answered while the parent lived.
@@ -102,7 +103,10 @@ from documents import (
     generate_ods_sheets,
     generate_odt_blocks,
     generate_pdf_layout_gradient_images,
+    generate_pdf_layout_shared_leaves,
     generate_pdf_pages,
+    generate_pdf_tables_shared_leaves,
+    generate_pdf_text_chars_shared_leaves,
     generate_pptx_shared_leaves,
     generate_xlsx_inline_text,
     generate_xlsx_shared_text,
@@ -1922,30 +1926,46 @@ class TestHtmlMainContentStaysBounded:
 
 # --- shared getter access and retained-leaf lifetimes ------------------------
 
-# Every entry of the five payload fixtures below owns `_SHARED_VIEW_TEXT`
+# Every entry of the office payload fixtures below owns `_SHARED_VIEW_TEXT`
 # (~8 KiB), so one payload is ~8 MiB and the docx's is ~24 MiB (its paragraph
-# repeats the links' text in its own block text): a getter that copies the
-# payload per access costs one payload per read, which is what the access bound
-# below excludes.
+# repeats the links' text in its own block text): a getter that deep-copies an
+# entry payload per access costs one payload per read, which is what the access
+# bound below excludes. Plain scalar image/char leaves are copied into their
+# wrappers by design. The PDF layout fixture carries 112 span texts of 32767
+# chars (~3.5 MiB of owned strings); the page-chars fixture carries 4096 chars.
 _SHARED_VIEW_ENTRIES = 1024
 _SHARED_VIEW_MARKER = "RETAINED-LEAF-MARKER "
 _SHARED_VIEW_TEXT = _SHARED_VIEW_MARKER + "S" * (8192 - len(_SHARED_VIEW_MARKER))
 _SHARED_VIEW_IMAGE_SIZE = 512
 _SHARED_VIEW_IMAGE_COUNT = 32
+_SHARED_VIEW_LAYOUT_ENTRIES = 112
+_SHARED_VIEW_LAYOUT_TEXT_LENGTH = 32767
+_SHARED_VIEW_LAYOUT_TEXT = _SHARED_VIEW_MARKER + "S" * (
+    _SHARED_VIEW_LAYOUT_TEXT_LENGTH - len(_SHARED_VIEW_MARKER)
+)
+_SHARED_VIEW_CHARS = 4096
 _SHARED_VIEW_READS = 8
 _SHARED_VIEW_CYCLES = 10
 
-# Incremental VmHWM ceiling for eight HELD getter answers: a per-access payload
-# copy would add 8 x payload (64 MiB on the smallest fixture, 192 MiB on the
-# docx), while the shared views hold one wrapper handle per entry (~0.5 MiB for
-# the widest list). Measured on this tree by emulating the copy (one held
-# payload copy per access): +56 to +86 MiB, against +0.0 MiB for the shared
-# views.
+# Incremental VmHWM ceiling for eight HELD getter answers: deep-copying an
+# entry payload per access would add 8 x payload (64 MiB on the smallest office
+# fixture, 192 MiB on the docx, ~28 MiB on the layout spans), while the shared
+# views hold one
+# wrapper handle per entry (~0.5 MiB for the widest list). Measured on this tree
+# by emulating the copy (one held payload copy per access): +56 to +86 MiB,
+# against +0.0 MiB for the shared views.
 _SHARED_VIEW_ACCESS_CAP_KIB = 20 * 1024
 
 _SHARED_VIEW_FIXTURES = {
     "page-images": lambda: generate_pdf_layout_gradient_images(
         _SHARED_VIEW_IMAGE_SIZE, _SHARED_VIEW_IMAGE_COUNT
+    ),
+    "page-layout": lambda: generate_pdf_layout_shared_leaves(
+        _SHARED_VIEW_LAYOUT_ENTRIES, _SHARED_VIEW_LAYOUT_TEXT
+    ),
+    "page-tables": lambda: generate_pdf_tables_shared_leaves(_SHARED_VIEW_MARKER),
+    "page-chars": lambda: generate_pdf_text_chars_shared_leaves(
+        _SHARED_VIEW_MARKER + "S" * (_SHARED_VIEW_CHARS - len(_SHARED_VIEW_MARKER))
     ),
     "xlsx": lambda: generate_xlsx_inline_text(_SHARED_VIEW_TEXT, _SHARED_VIEW_ENTRIES),
     "docx": lambda: generate_docx_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
@@ -1958,6 +1978,9 @@ _SHARED_VIEW_FIXTURES = {
 _RETAINED_LEAF_FAMILIES = {
     "image-entry": "page-images",
     "image-bytes": "page-images",
+    "layout-span": "page-layout",
+    "table-cell": "page-tables",
+    "text-char": "page-chars",
     "xlsx-cell": "xlsx",
     "docx-cell": "docx",
     "docx-link": "docx",
@@ -1973,13 +1996,76 @@ _SHARED_VIEW_ACCESS_CHILD = (
     + """\
 import sys
 
-from tors_documents import document_structure, page_images
+from tors_documents import (
+    document_structure,
+    page_images,
+    page_layout,
+    page_tables,
+    page_text_chars,
+)
 
-family, path, reads = sys.argv[1], sys.argv[2], int(sys.argv[3])
+LAYOUT_ENTRIES = 112
+LAYOUT_TEXT_LENGTH = 32767
+CHARS = 4096
+
+family, path, reads, marker = (
+    sys.argv[1],
+    sys.argv[2],
+    int(sys.argv[3]),
+    sys.argv[4],
+)
 data = open(path, "rb").read()
 if family == "page-images":
     page = page_images(data=data, decode="pixels")[0]
     read = lambda: page.images
+elif family == "page-layout":
+    page = page_layout(data=data)[0]
+    assert (page.page_index, page.format) == (0, "pdf")
+    assert page.geometry is not None
+    assert (page.geometry.width_pt, page.geometry.height_pt, page.geometry.rotation) == (
+        612.0,
+        792.0,
+        0,
+    )
+    spans = page.spans
+    assert len(spans) == LAYOUT_ENTRIES
+    assert all(len(span.text) == LAYOUT_TEXT_LENGTH for span in spans)
+    assert all(span.text.startswith(marker) for span in spans)
+    lines = page.lines
+    assert len(lines) == LAYOUT_ENTRIES
+    assert lines[0].text == spans[0].text
+    assert [len(line.words) for line in lines] == [2] * LAYOUT_ENTRIES
+    read = lambda: page.spans
+elif family == "page-tables":
+    page = page_tables(data=data)[0]
+    assert (page.page_index, page.format, page.tables_refused) == (0, "pdf", False)
+    assert page.geometry is not None
+    tables = page.tables
+    assert len(tables) == 1
+    table = tables[0]
+    assert (table.has_header, table.col_count) == (False, 2)
+    assert [len(row.cells) for row in table.rows] == [2, 2]
+    assert all(row.is_header is False for row in table.rows)
+    assert [cell.text for row in table.rows for cell in row.cells] == [
+        f"{marker}cell 2",
+        f"{marker}cell 3",
+        f"{marker}cell 0",
+        f"{marker}cell 1",
+    ]
+    read = lambda: page.tables
+elif family == "page-chars":
+    page = page_text_chars(data=data)[0]
+    assert (page.page_index, page.format) == (0, "pdf")
+    assert page.geometry is not None
+    chars = page.chars
+    assert len(chars) == CHARS
+    assert "".join(ch.char for ch in chars) == marker + "S" * (
+        CHARS - len(marker)
+    )
+    assert (chars[0].span_index, chars[0].index_in_span) == (0, 0)
+    assert chars[-1].index_in_span == CHARS - 1
+    assert (chars[0].wmode, chars[0].x_measured) == (0, True)
+    read = lambda: page.chars
 elif family == "xlsx":
     payload = document_structure(data=data).payload
     read = lambda: payload.sheets
@@ -1995,9 +2081,9 @@ elif family == "html":
 else:
     raise SystemExit(f"unknown family {family}")
 
-# The parse pass sits outside the window and every answer is HELD: a getter
-# that copies the payload grows the peak by reads x payload, while a
-# wrapper-per-entry answer grows it by the wrapper objects alone.
+# The parse pass sits outside the window and every answer is HELD: deep-copying
+# an entry payload grows the peak by reads x payload, while shared entries grow
+# it by the wrapper objects (plain scalar leaves still copy their small values).
 before, _ = _peak_kib()
 answers = [read() for _ in range(reads)]
 assert all(len(answer) > 0 for answer in answers), "a getter answered an empty payload"
@@ -2010,7 +2096,13 @@ _SHARED_VIEW_RETAIN_CHILD = """\
 import gc
 import sys
 
-from tors_documents import document_structure, page_images
+from tors_documents import (
+    document_structure,
+    page_images,
+    page_layout,
+    page_tables,
+    page_text_chars,
+)
 
 family, path, cycles, marker = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 data = open(path, "rb").read()
@@ -2025,6 +2117,20 @@ def extract_leaf():
     if family == "image-bytes":
         leaf = page_images(data=data, decode="pixels")[0].images[0].data
         assert leaf.kind == "raw" and len(leaf.pixels) > 0
+        return leaf
+    if family == "layout-span":
+        leaf = page_layout(data=data)[0].spans[0]
+        assert leaf.text.startswith(marker) and len(leaf.text) == 32767
+        assert leaf.font_name == "Helvetica"
+        return leaf
+    if family == "table-cell":
+        leaf = page_tables(data=data)[0].tables[0].rows[0].cells[0]
+        assert leaf.text.startswith(marker)
+        return leaf
+    if family == "text-char":
+        leaf = page_text_chars(data=data)[0].chars[0]
+        assert leaf.char == marker[0]
+        assert (leaf.span_index, leaf.index_in_span) == (0, 0)
         return leaf
     payload = document_structure(data=data).payload
     if family == "xlsx-cell":
@@ -2099,21 +2205,34 @@ def _parse_shared_view_report(report: str, family: str) -> tuple[int, int, str]:
 
 
 class TestSharedViewsDoNotCopyPayloads:
-    """A getter over a shared payload answers wrapper handles: eight held
-    answers cost the wrappers, never eight copies of the payload (the
-    regression this excludes is a getter that deep-clones the vector, string
-    or byte buffer on every attribute access)."""
+    """A getter over shared entries answers wrapper handles: eight held
+    answers cost the wrappers, not eight copies of owned strings, byte buffers,
+    or nested entry payloads. Plain scalar image/char leaves are copied by
+    design. The regression this excludes is a getter that deep-clones those
+    owned payloads on every attribute access."""
 
     @pytest.mark.parametrize(
         ("family", "units"),
         [
             ("page-images", _SHARED_VIEW_IMAGE_COUNT),
+            ("page-layout", _SHARED_VIEW_LAYOUT_ENTRIES),
+            ("page-tables", 1),
+            ("page-chars", _SHARED_VIEW_CHARS),
             ("xlsx", 1),
             ("docx", 2),
             ("pptx", 1),
             ("html", 2),
         ],
-        ids=["page-images", "xlsx-sheets", "docx-blocks", "pptx-slides", "html-nodes"],
+        ids=[
+            "page-images",
+            "page-layout-spans",
+            "page-tables-tables",
+            "page-chars-chars",
+            "xlsx-sheets",
+            "docx-blocks",
+            "pptx-slides",
+            "html-nodes",
+        ],
     )
     def test_repeated_getter_access_stays_bounded(
         self, family: str, units: int, tmp_path: Path
@@ -2121,7 +2240,12 @@ class TestSharedViewsDoNotCopyPayloads:
         path = tmp_path / f"{family}.bin"
         path.write_bytes(_SHARED_VIEW_FIXTURES[family]())
         done = _run_subprocess(
-            _SHARED_VIEW_ACCESS_CHILD, family, str(path), str(_SHARED_VIEW_READS), timeout=120.0
+            _SHARED_VIEW_ACCESS_CHILD,
+            family,
+            str(path),
+            str(_SHARED_VIEW_READS),
+            _SHARED_VIEW_MARKER,
+            timeout=120.0,
         )
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
         assert done.returncode not in _KILLED_RCS, f"the {family} probe died by signal:\n{report}"
