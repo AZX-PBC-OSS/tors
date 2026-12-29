@@ -53,6 +53,29 @@ fn expect_no_content(html: &str) -> String {
 }
 
 #[test]
+fn unterminated_script_and_style_do_not_leak_through_main_content() {
+    for (tag, payload) in [
+        ("script", "var S3CR3T = 1;"),
+        ("style", ".S3CR3T { color: red; }"),
+    ] {
+        for excluded in [&[][..], &["nav"][..]] {
+            let html = format!(
+                "<html><head><title>T</title></head><body><nav>chrome</nav>\
+                 <article><p>Hello world. This article has enough readable text to select.</p>\
+                 <{tag}>{payload}"
+            );
+            let extracted = extract_with(excluded, true, &html).unwrap();
+            assert!(
+                !extracted.markdown.contains("S3CR3T"),
+                "{tag} leaked with exclusions {excluded:?}: {:?}",
+                extracted.markdown
+            );
+            assert!(extracted.markdown.contains("Hello world."));
+        }
+    }
+}
+
+#[test]
 fn options_builder_and_borrowing_entry_reach_the_same_answer() {
     let options = HtmlExtractOptions::default().with_main_content(true);
     let borrowed =

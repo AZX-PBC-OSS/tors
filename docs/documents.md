@@ -1537,11 +1537,12 @@ Budget accounting is placement-count vs unique-source: `max_images` (default
 legitimately exceed `max_total_bytes` while native retained payload stays
 bounded by it. Auto-detected path reads inspect at most the bounded 64 KiB
 prefix for non-ZIP capability refusals; for a ZIP prefix they walk the central
-directory to resolve the kind and XLSB-workbook flag, then reuse the prefix
-and parsed result for extraction while extraction walks the directory again.
-An explicit `max_bytes` binds before ZIP directory inspection or any
-authoritative read (OOXML path default 512 MiB; HTML path default 32 MiB;
-caller-held `data=` is scanned as supplied).
+directory once to resolve the kind and XLSB-workbook flag, and reuse both the
+prefix and that parsed directory for extraction. If a closer-to-EOF candidate
+exceeded a directory cap, extraction repeats the walk to preserve fail-closed
+selected-read behavior. An explicit `max_bytes` binds before ZIP directory
+inspection or any authoritative read (OOXML path default 512 MiB; HTML path
+default 32 MiB; caller-held `data=` is scanned as supplied).
 
 Security notes: returned bytes are raw, unsanitized document payloads (an SVG
 can carry active script/XSS vectors if rendered unsanitized); `source_path`,

@@ -66,8 +66,10 @@ use memchr::memchr;
 
 use crate::html_table::{HTML5_ENTITIES, INVALID_CHARREFS, INVALID_CODEPOINTS};
 
+#[cfg(any(feature = "full", feature = "documents"))]
+use memchr::memchr2;
 #[cfg(feature = "full")]
-use memchr::{memchr2, memmem};
+use memchr::memmem;
 #[cfg(feature = "full")]
 use std::cmp::Ordering;
 
@@ -359,14 +361,7 @@ pub fn unescape_checked(
 
 /// One tag token's byte geometry: where its name sits and where the tag
 /// ends. Produced by [`scan_tag`] for both the strip scan and
-/// `documents_impl::strip_markup`.
-#[cfg_attr(
-    not(feature = "full"),
-    expect(
-        dead_code,
-        reason = "documents_impl reads only the tag end; the full strip scan reads the name and the self-closing marker"
-    )
-)]
+/// `documents_impl`'s markup scans.
 pub(crate) struct ScannedTag {
     /// First name byte (just after `<` or `</`).
     pub(crate) name_start: usize,
@@ -956,41 +951,40 @@ fn skip_dropped_element(bytes: &[u8], from: usize, name: &[u8], self_closing: bo
         return from;
     }
     if name.eq_ignore_ascii_case(b"script") {
-        return skip_script_data(bytes, from);
+        return skip_script_data(bytes, from).unwrap_or(bytes.len());
     }
     if name.eq_ignore_ascii_case(b"plaintext") {
         return bytes.len();
     }
     if is_raw_text_element(name) {
-        return skip_raw_text(bytes, from, name);
+        return skip_raw_text(bytes, from, name).unwrap_or(bytes.len());
     }
     skip_drop_container(bytes, from, name, foreign)
 }
 
 /// `style|noscript|xmp|iframe|noembed|noframes|title|textarea`: non-nesting,
-/// ignores `/>`, ends at `</name` followed by a tag-name boundary.
-#[cfg(feature = "full")]
-fn skip_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> usize {
+/// ignores `/>`, ends at `</name` followed by a tag-name boundary. Returns
+/// `None` when the element is still open at EOF or its end tag is unfinished.
+#[cfg(any(feature = "full", feature = "documents"))]
+pub(crate) fn skip_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
     let mut pos = from;
     while let Some(offset) = memchr(b'<', &bytes[pos..]) {
         let lt = pos + offset;
         if is_end_tag_for(bytes, lt, name) {
-            return match scan_tag(bytes, lt) {
-                Some(tag) => tag.end,
-                None => bytes.len(),
-            };
+            return scan_tag(bytes, lt).map(|tag| tag.end);
         }
         pos = lt + 1;
     }
-    bytes.len()
+    None
 }
 
 /// `script`'s WHATWG script-data states (§13.2.5.17-29), simplified to the
 /// three that decide where `</script>` closes: data, escaped (`<!--`), and
 /// double escaped (a `<script` opener seen while escaped). Non-nesting: a
-/// `<script` opener in plain data is text, and `/>` is ignored.
-#[cfg(feature = "full")]
-fn skip_script_data(bytes: &[u8], from: usize) -> usize {
+/// `<script` opener in plain data is text, and `/>` is ignored. Returns
+/// `None` when the element is still open at EOF or its end tag is unfinished.
+#[cfg(any(feature = "full", feature = "documents"))]
+pub(crate) fn skip_script_data(bytes: &[u8], from: usize) -> Option<usize> {
     #[derive(Clone, Copy, PartialEq)]
     enum State {
         Data,
@@ -1056,12 +1050,12 @@ fn skip_script_data(bytes: &[u8], from: usize) -> usize {
             }
         }
     }
-    bytes.len()
+    None
 }
 
-#[cfg(feature = "full")]
-fn script_end(bytes: &[u8], lt: usize) -> usize {
-    scan_tag(bytes, lt).map_or(bytes.len(), |tag| tag.end)
+#[cfg(any(feature = "full", feature = "documents"))]
+fn script_end(bytes: &[u8], lt: usize) -> Option<usize> {
+    scan_tag(bytes, lt).map(|tag| tag.end)
 }
 
 /// A nestable container (`svg`, `template`, another non-void custom element):
@@ -1102,14 +1096,14 @@ fn skip_drop_container(bytes: &[u8], from: usize, name: &[u8], foreign: bool) ->
                     // An inner script or raw-text body may contain a literal
                     // `</outer>`; skip it opaquely so it cannot close us.
                     if inner.eq_ignore_ascii_case(b"script") {
-                        pos = skip_script_data(bytes, tag.end);
+                        pos = skip_script_data(bytes, tag.end).unwrap_or(bytes.len());
                         continue;
                     }
                     if inner.eq_ignore_ascii_case(b"plaintext") {
                         return bytes.len();
                     }
                     if is_raw_text_element(inner) {
-                        pos = skip_raw_text(bytes, tag.end, inner);
+                        pos = skip_raw_text(bytes, tag.end, inner).unwrap_or(bytes.len());
                         continue;
                     }
                 }
@@ -1125,8 +1119,8 @@ fn skip_drop_container(bytes: &[u8], from: usize, name: &[u8], foreign: bool) ->
 /// `<!-->` and `<!--->` recognised only immediately after `<!--` (which is
 /// why `<!--!>` and `<!---!>` stay open, as the tokenizer has them). EOF
 /// consumes to the end.
-#[cfg(feature = "full")]
-fn skip_comment(bytes: &[u8], lt: usize) -> usize {
+#[cfg(any(feature = "full", feature = "documents"))]
+pub(crate) fn skip_comment(bytes: &[u8], lt: usize) -> usize {
     let start = lt + 4;
     match bytes.get(start) {
         Some(b'>') => return start + 1,
@@ -1149,8 +1143,8 @@ fn skip_comment(bytes: &[u8], lt: usize) -> usize {
 
 /// A bogus comment or declaration (`<!...`, `<?...`) ends at the first `>`,
 /// or at EOF.
-#[cfg(feature = "full")]
-fn skip_bogus(bytes: &[u8], lt: usize) -> usize {
+#[cfg(any(feature = "full", feature = "documents"))]
+pub(crate) fn skip_bogus(bytes: &[u8], lt: usize) -> usize {
     match memchr(b'>', &bytes[lt + 2..]) {
         Some(offset) => lt + 2 + offset + 1,
         None => bytes.len(),
@@ -1169,7 +1163,7 @@ fn skip_cdata(bytes: &[u8], lt: usize) -> usize {
 
 /// `<` followed by `/name` and a tag-name boundary (whitespace, `/`, `>`, or
 /// EOF), ASCII case-insensitively.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 fn is_end_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
     if bytes.get(lt) != Some(&b'<') || bytes.get(lt + 1) != Some(&b'/') {
         return false;
@@ -1183,7 +1177,7 @@ fn is_end_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
 
 /// `<` followed by `name` and a tag-name boundary (the start-tag twin of
 /// [`is_end_tag_for`]).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 fn is_start_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
     if bytes.get(lt) != Some(&b'<') {
         return false;
@@ -1197,7 +1191,7 @@ fn is_start_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
 
 /// Whether the byte at `at` (or EOF) ends a tag name: whitespace, `/`, `>`, or
 /// end of input.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 fn is_tag_name_end(bytes: &[u8], at: usize) -> bool {
     match bytes.get(at) {
         None => true,
@@ -1229,7 +1223,7 @@ fn is_raw_text_element(name: &[u8]) -> bool {
         .any(|probe| name.eq_ignore_ascii_case(probe))
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "documents"))]
 fn starts_with(bytes: &[u8], at: usize, prefix: &[u8]) -> bool {
     bytes
         .get(at..at.saturating_add(prefix.len()))

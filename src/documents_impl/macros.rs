@@ -321,7 +321,10 @@ fn zip_office_evidence<R: Read + Seek>(
 ) -> Result<bool, MacroError> {
     // Positive evidence first: a part name is readable without touching the
     // part, so damaged or encrypted bytes behind it cannot hide it.
-    if parts.iter().any(|part| is_macro_part_path(part.name)) {
+    if parts
+        .iter()
+        .any(|part| is_macro_part_path(part.name.as_ref()))
+    {
         return Ok(true);
     }
 
@@ -331,18 +334,24 @@ fn zip_office_evidence<R: Read + Seek>(
     // not false-positive.
     let has_odf_manifest = parts
         .iter()
-        .any(|part| path_equals(part.name, b"meta-inf/manifest.xml"));
+        .any(|part| path_equals(part.name.as_ref(), b"meta-inf/manifest.xml"));
     let is_odf = has_odf_manifest || has_odf_mimetype(reader, len, parts)?;
-    if is_odf && parts.iter().any(|part| is_odf_macro_part_path(part.name)) {
+    if is_odf
+        && parts
+            .iter()
+            .any(|part| is_odf_macro_part_path(part.name.as_ref()))
+    {
         return Ok(true);
     }
 
     let metadata_parts = parts
         .iter()
         .filter(|part| {
-            part.name.eq_ignore_ascii_case(b"[Content_Types].xml")
-                || is_ooxml_rels_path(part.name)
-                || (is_odf && path_equals(part.name, b"meta-inf/manifest.xml"))
+            part.name
+                .as_ref()
+                .eq_ignore_ascii_case(b"[Content_Types].xml")
+                || is_ooxml_rels_path(part.name.as_ref())
+                || (is_odf && path_equals(part.name.as_ref(), b"meta-inf/manifest.xml"))
         })
         .count();
     if metadata_parts > METADATA_PART_LIMIT {
@@ -353,9 +362,12 @@ fn zip_office_evidence<R: Read + Seek>(
     }
     let mut metadata_bytes_read = 0usize;
     for part in parts {
-        let is_content_types = part.name.eq_ignore_ascii_case(b"[Content_Types].xml");
-        let is_ooxml_rels = is_ooxml_rels_path(part.name);
-        let is_odf_manifest = is_odf && path_equals(part.name, b"meta-inf/manifest.xml");
+        let is_content_types = part
+            .name
+            .as_ref()
+            .eq_ignore_ascii_case(b"[Content_Types].xml");
+        let is_ooxml_rels = is_ooxml_rels_path(part.name.as_ref());
+        let is_odf_manifest = is_odf && path_equals(part.name.as_ref(), b"meta-inf/manifest.xml");
         if !is_content_types && !is_ooxml_rels && !is_odf_manifest {
             continue;
         }
@@ -403,7 +415,7 @@ fn has_odf_mimetype<R: Read + Seek>(
 ) -> Result<bool, MacroError> {
     let mimetype_parts = parts
         .iter()
-        .filter(|part| path_equals(part.name, b"mimetype"))
+        .filter(|part| path_equals(part.name.as_ref(), b"mimetype"))
         .count();
     if mimetype_parts == 0 {
         return Ok(false);
@@ -415,7 +427,7 @@ fn has_odf_mimetype<R: Read + Seek>(
         )));
     }
     for part in parts {
-        if !path_equals(part.name, b"mimetype") {
+        if !path_equals(part.name.as_ref(), b"mimetype") {
             continue;
         }
         if part.encrypted {
@@ -533,7 +545,7 @@ fn read_metadata_part<R: Read + Seek>(
     if part.encrypted {
         return Err(refused(format!(
             "part '{}' is encrypted, so its contents cannot be inspected",
-            String::from_utf8_lossy(part.name)
+            String::from_utf8_lossy(part.name.as_ref())
         )));
     }
     let effective_cap = part_cap.min(remaining_budget);
@@ -548,13 +560,13 @@ fn read_metadata_part<R: Read + Seek>(
             } else {
                 Err(refused(format!(
                     "part '{}' exceeds the {part_cap}-byte bound this lane reads it under",
-                    String::from_utf8_lossy(part.name)
+                    String::from_utf8_lossy(part.name.as_ref())
                 )))
             }
         }
         BoundedPart::Unreadable => Err(refused(format!(
             "part '{}' could not be read",
-            String::from_utf8_lossy(part.name)
+            String::from_utf8_lossy(part.name.as_ref())
         ))),
         BoundedPart::Io(err) => Err(MacroError::Io(err)),
     }

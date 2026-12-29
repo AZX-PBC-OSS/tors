@@ -21,7 +21,8 @@ use crate::bounded_io::read_bounded_into;
 use crate::zip_audit::{
     ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipPart, ZipSeekError, ZipWindow,
     first_eocd_zip_parts, first_eocd_zip_parts_fail_closed, is_ole_container, le16, le32,
-    read_zip_part_from_seekable, with_seekable_zip_parts, with_seekable_zip_parts_fail_closed,
+    read_zip_part_from_seekable, with_seekable_zip_parts_fail_closed,
+    with_seekable_zip_parts_recording_cap,
 };
 
 use super::budget::{DEFAULT_STRUCTURE_FIELD_CHARS, MAX_UNREADABLE_PARTS, cap_field, cap_text};
@@ -87,9 +88,9 @@ pub fn document_images(
     let lane = images_engine(kind, bytes)?;
     reject_excel_binary_variants(kind, name_hint, format, false, extension_only)?;
     match lane {
-        ImagesLane::Docx => extract_docx_bytes(bytes, &limits),
-        ImagesLane::Pptx => extract_pptx_bytes(bytes, &limits),
-        ImagesLane::Xlsx => extract_xlsx_bytes(bytes, &limits),
+        ImagesLane::Docx => extract_docx_bytes(bytes, None, &limits),
+        ImagesLane::Pptx => extract_pptx_bytes(bytes, None, &limits),
+        ImagesLane::Xlsx => extract_xlsx_bytes(bytes, None, &limits),
         ImagesLane::Html => extract_html_images(bytes, &limits),
     }
 }
@@ -130,10 +131,11 @@ pub fn document_images_reader<R: std::io::Read + std::io::Seek>(
 /// Auto-detected path entry point for bindings: reads the bounded prefix and
 /// refuses non-ZIP unsupported formats from it ahead of `max_bytes`; an
 /// explicit `max_bytes` binds before ZIP directory inspection or any
-/// authoritative read. For a ZIP prefix the central directory is walked to
-/// resolve the kind and XLSB-workbook flag; the prefix and that parsed result
-/// are reused for extraction, while extraction walks the central directory
-/// again rather than reusing the probe's part list.
+/// authoritative read. For a ZIP prefix the central directory is walked once to
+/// resolve the kind and XLSB-workbook flag, and that parsed directory is
+/// reused for DOCX/PPTX/XLSX extraction instead of being walked again. If a
+/// closer-to-EOF candidate exceeded a directory cap, extraction repeats the
+/// walk to preserve fail-closed selected-read behavior.
 #[doc(hidden)]
 pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
@@ -157,14 +159,22 @@ pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
     } else {
         Ok(None)
     };
-    let (resolved, deferred_zip_err) = match inspection_result {
-        Ok(inspection) => (
-            resolve_probed_reader_kind(&prefix, whole_in_prefix, zip_prefix, inspection, name_hint),
-            None,
-        ),
+    let (inspection, deferred_zip_err) = match inspection_result {
+        Ok(inspection) => (inspection, None),
         Err(err) => (None, Some(err)),
     };
-    if let Some((kind, ref inspection, extension_only)) = resolved {
+    let resolved = if deferred_zip_err.is_some() {
+        None
+    } else {
+        resolve_probed_reader_kind(
+            &prefix,
+            whole_in_prefix,
+            zip_prefix,
+            inspection.as_ref(),
+            name_hint,
+        )
+    };
+    if let Some((kind, extension_only)) = resolved {
         let _lane = images_engine_with_prefix(kind, &prefix, inspection.is_none())?;
         let has_workbook_bin = inspection.as_ref().map_or_else(
             || bytes_has_workbook_bin(&prefix),
@@ -181,8 +191,8 @@ pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
         return Err(err);
     }
     let (kind, inspection, extension_only) = match resolved {
-        Some(resolved) => resolved,
-        None if zip_prefix => (resolve_images_name_hint(name_hint)?, None, true),
+        Some((kind, extension_only)) => (kind, inspection, extension_only),
+        None if zip_prefix => (resolve_images_name_hint(name_hint)?, inspection, true),
         None => {
             let (kind, authoritative) = resolve_images_with_authority(&prefix, name_hint, None)?;
             (kind, None, !authoritative)
@@ -235,18 +245,24 @@ fn finish_reader_extraction<R: Read + Seek>(
     {
         check_reader_ceiling(len, limit)?;
     }
+    let reusable_parts = inspection.as_ref().and_then(|inspection| {
+        if inspection.over_cap_reason.is_some() {
+            return None;
+        }
+        inspection.parts.as_deref()
+    });
     if prefix.len() as u64 == len {
         return match lane {
-            ImagesLane::Docx => extract_docx_bytes(&prefix, limits),
-            ImagesLane::Pptx => extract_pptx_bytes(&prefix, limits),
-            ImagesLane::Xlsx => extract_xlsx_bytes(&prefix, limits),
+            ImagesLane::Docx => extract_docx_bytes(&prefix, reusable_parts, limits),
+            ImagesLane::Pptx => extract_pptx_bytes(&prefix, reusable_parts, limits),
+            ImagesLane::Xlsx => extract_xlsx_bytes(&prefix, reusable_parts, limits),
             ImagesLane::Html => extract_html_images(&prefix, limits),
         };
     }
     match lane {
-        ImagesLane::Docx => extract_docx_reader(reader, len, limits),
-        ImagesLane::Pptx => extract_pptx_reader(reader, len, limits),
-        ImagesLane::Xlsx => extract_xlsx_reader(reader, len, limits),
+        ImagesLane::Docx => extract_docx_reader(reader, len, reusable_parts, limits),
+        ImagesLane::Pptx => extract_pptx_reader(reader, len, reusable_parts, limits),
+        ImagesLane::Xlsx => extract_xlsx_reader(reader, len, reusable_parts, limits),
         ImagesLane::Html => {
             let ceiling = options.max_bytes.unwrap_or(DEFAULT_HTML_PATH_MAX_BYTES);
             extract_html_reader(reader, len, prefix, ceiling, limits)
@@ -443,36 +459,59 @@ where
 
 fn extract_docx_bytes(
     bytes: &[u8],
+    prewalked: Option<&[ZipPart<'_>]>,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let parts = resolve_memory_parts(bytes, "docx")?;
     let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
-    docx_images::extract_docx_package(&parts, reader, limits)
+    match prewalked {
+        Some(parts) => docx_images::extract_docx_package(parts, reader, limits),
+        None => {
+            let parts = resolve_memory_parts(bytes, "docx")?;
+            docx_images::extract_docx_package(&parts, reader, limits)
+        }
+    }
 }
 
 fn extract_pptx_bytes(
     bytes: &[u8],
+    prewalked: Option<&[ZipPart<'_>]>,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let parts = resolve_memory_parts(bytes, "pptx")?;
     let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
-    pptx_images::extract_pptx_package(&parts, reader, limits)
+    match prewalked {
+        Some(parts) => pptx_images::extract_pptx_package(parts, reader, limits),
+        None => {
+            let parts = resolve_memory_parts(bytes, "pptx")?;
+            pptx_images::extract_pptx_package(&parts, reader, limits)
+        }
+    }
 }
 
 fn extract_xlsx_bytes(
     bytes: &[u8],
+    prewalked: Option<&[ZipPart<'_>]>,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
-    let parts = resolve_memory_parts(bytes, "xlsx")?;
     let reader = opc::PackageReader::new(opc::MemoryPartSource { bytes });
-    xlsx_images::extract_xlsx_package(&parts, reader, limits)
+    match prewalked {
+        Some(parts) => xlsx_images::extract_xlsx_package(parts, reader, limits),
+        None => {
+            let parts = resolve_memory_parts(bytes, "xlsx")?;
+            xlsx_images::extract_xlsx_package(&parts, reader, limits)
+        }
+    }
 }
 
 fn extract_docx_reader<R: Read + Seek>(
     reader: &mut R,
     len: u64,
+    prewalked: Option<&[ZipPart<'_>]>,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
+    if let Some(parts) = prewalked {
+        let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
+        return docx_images::extract_docx_package(parts, package_reader, limits);
+    }
     walk_seekable_package(reader, len, "docx", |reader, parts| {
         let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
         docx_images::extract_docx_package(parts, package_reader, limits)
@@ -482,8 +521,13 @@ fn extract_docx_reader<R: Read + Seek>(
 fn extract_pptx_reader<R: Read + Seek>(
     reader: &mut R,
     len: u64,
+    prewalked: Option<&[ZipPart<'_>]>,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
+    if let Some(parts) = prewalked {
+        let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
+        return pptx_images::extract_pptx_package(parts, package_reader, limits);
+    }
     walk_seekable_package(reader, len, "pptx", |reader, parts| {
         let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
         pptx_images::extract_pptx_package(parts, package_reader, limits)
@@ -493,8 +537,13 @@ fn extract_pptx_reader<R: Read + Seek>(
 fn extract_xlsx_reader<R: Read + Seek>(
     reader: &mut R,
     len: u64,
+    prewalked: Option<&[ZipPart<'_>]>,
     limits: &ImageLimits,
 ) -> Result<DocumentImagesResult, DocumentError> {
+    if let Some(parts) = prewalked {
+        let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
+        return xlsx_images::extract_xlsx_package(parts, package_reader, limits);
+    }
     walk_seekable_package(reader, len, "xlsx", |reader, parts| {
         let package_reader = opc::PackageReader::new(opc::SeekablePartSource { reader, len });
         xlsx_images::extract_xlsx_package(parts, package_reader, limits)
@@ -584,8 +633,11 @@ fn bytes_has_workbook_bin(bytes: &[u8]) -> bool {
     if !bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
         return false;
     }
-    first_eocd_zip_parts(ZipWindow::whole(bytes))
-        .is_some_and(|parts| parts.iter().any(|part| is_xlsb_workbook_name(part.name)))
+    first_eocd_zip_parts(ZipWindow::whole(bytes)).is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| is_xlsb_workbook_name(part.name.as_ref()))
+    })
 }
 
 fn bytes_has_terminal_workbook_bin(bytes: &[u8]) -> bool {
@@ -680,23 +732,42 @@ fn resolve_images_name_hint(name_hint: Option<&str>) -> Result<Kind, DocumentErr
 struct SeekableZipInspection {
     kind: Option<Kind>,
     has_xlsb_workbook: bool,
+    /// Resolved directory records detached from the seekable region buffer
+    /// for the OOXML extraction lanes, so extraction can reuse them without
+    /// a second directory walk; `None` for non-extracting kinds.
+    parts: Option<Vec<ZipPart<'static>>>,
+    /// An over-cap candidate closer to EOF was skipped to resolve `parts`.
+    /// Selected-part reads refuse such a container, so extraction falls back
+    /// to its fail-closed walk instead of trusting the recovered directory.
+    over_cap_reason: Option<&'static str>,
 }
 
 fn inspect_seekable_zip<R: Read + Seek>(
     reader: &mut R,
     len: u64,
 ) -> Result<Option<SeekableZipInspection>, DocumentError> {
-    let walked = with_seekable_zip_parts(reader, len, |reader, parts| {
-        let has_xlsb_workbook = parts.iter().any(|part| is_xlsb_workbook_name(part.name));
-        let kind = sniff_zip_parts(parts, |part, cap| {
-            read_zip_part_from_seekable(reader, len, part, cap)
-        })
-        .map_err(DocumentError::Io)?;
-        Ok::<_, DocumentError>(SeekableZipInspection {
-            kind,
-            has_xlsb_workbook,
-        })
-    });
+    let walked =
+        with_seekable_zip_parts_recording_cap(reader, len, |reader, parts, over_cap_reason| {
+            let has_xlsb_workbook = parts
+                .iter()
+                .any(|part| is_xlsb_workbook_name(part.name.as_ref()));
+            let kind = sniff_zip_parts(parts, |part, cap| {
+                read_zip_part_from_seekable(reader, len, part, cap)
+            })
+            .map_err(DocumentError::Io)?;
+            // An unresolved kind can still select an OOXML lane through the
+            // caller's name hint, so its directory must remain reusable too.
+            let extraction_lane = kind.is_none()
+                || matches!(kind, Some(Kind::Docx | Kind::Pptx))
+                || (kind == Some(Kind::Excel) && !has_xlsb_workbook);
+            let parts = extraction_lane.then(|| parts.iter().map(ZipPart::to_owned_part).collect());
+            Ok::<_, DocumentError>(SeekableZipInspection {
+                kind,
+                has_xlsb_workbook,
+                parts,
+                over_cap_reason,
+            })
+        });
     match walked {
         Ok(Some(inspected)) => inspected.map(Some),
         Ok(None) => Ok(None),
@@ -769,23 +840,23 @@ fn resolve_probed_reader_kind(
     prefix: &[u8],
     whole_in_prefix: bool,
     zip_prefix: bool,
-    inspection: Option<SeekableZipInspection>,
+    inspection: Option<&SeekableZipInspection>,
     name_hint: Option<&str>,
-) -> Option<(Kind, Option<SeekableZipInspection>, bool)> {
+) -> Option<(Kind, bool)> {
     if zip_prefix {
-        if let Some(kind) = inspection.as_ref().and_then(|inspection| inspection.kind) {
-            return Some((kind, inspection, false));
+        if let Some(kind) = inspection.and_then(|inspection| inspection.kind) {
+            return Some((kind, false));
         }
         if whole_in_prefix {
             return resolve_images_name_hint(name_hint)
                 .ok()
-                .map(|kind| (kind, inspection, true));
+                .map(|kind| (kind, true));
         }
         return None;
     }
     resolve_images_with_authority(prefix, name_hint, None)
         .ok()
-        .map(|(kind, authoritative)| (kind, None, !authoritative))
+        .map(|(kind, authoritative)| (kind, !authoritative))
 }
 
 fn read_prefix<R: Read + Seek>(reader: &mut R, len: u64) -> Result<Vec<u8>, DocumentError> {
@@ -1541,6 +1612,51 @@ struct AdmittedSource {
     data: Option<Arc<[u8]>>,
 }
 
+/// The fixed-size identity of one cached source. A domain-separated SHA-256
+/// digest keeps retained key memory at 32 bytes regardless of source identity
+/// length, so an HTML `data:` URL (whose encoded payload can be megabytes)
+/// never outlives admission inside the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SourceKey([u8; 32]);
+
+impl SourceKey {
+    const NAMED_DOMAIN: &'static [u8] = b"document_images:named-source\0";
+    const HTML_URL_DOMAIN: &'static [u8] = b"document_images:html-data-url\0";
+
+    fn digest(domain: &'static [u8], value: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(domain);
+        hasher.update(value.as_bytes());
+        let digest = hasher.finalize();
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&digest);
+        Self(bytes)
+    }
+
+    /// Key for one OOXML member path or a NUL-prefixed synthetic diagnostic
+    /// key; real OPC member names reject NUL, so the two never alias.
+    pub(super) fn named(name: &str) -> Self {
+        Self::digest(Self::NAMED_DOMAIN, name)
+    }
+
+    /// Key for one exact tokenizer-decoded HTML `data:` URL.
+    pub(super) fn html_url(url: &str) -> Self {
+        Self::digest(Self::HTML_URL_DOMAIN, url)
+    }
+}
+
+impl From<&str> for SourceKey {
+    fn from(value: &str) -> Self {
+        Self::named(value)
+    }
+}
+
+impl From<&String> for SourceKey {
+    fn from(value: &String) -> Self {
+        Self::named(value)
+    }
+}
+
 /// The request-scoped placement collector: enforces the placement ceiling,
 /// the per-unique-source and total-byte budgets, the shared source cache, the
 /// diagnostic ceiling, and the human text field normalization/cap.
@@ -1554,7 +1670,7 @@ pub(super) struct ImagesCollector {
     skipped_oversized: usize,
     spent: usize,
     stopped: bool,
-    cache: HashMap<Arc<str>, Arc<CachedSource>>,
+    cache: HashMap<SourceKey, Arc<CachedSource>>,
 }
 
 impl ImagesCollector {
@@ -1586,7 +1702,7 @@ impl ImagesCollector {
     /// bytes.
     pub(super) fn admit_placement<F>(
         &mut self,
-        key: &str,
+        key: impl Into<SourceKey>,
         placement: ImagePlacement,
         origin: ImageOrigin<'_>,
         fetch: F,
@@ -1604,7 +1720,7 @@ impl ImagesCollector {
     /// placement in a pending queue.
     pub(super) fn admit_placement_tracked<F>(
         &mut self,
-        key: &str,
+        key: impl Into<SourceKey>,
         placement: ImagePlacement,
         origin: ImageOrigin<'_>,
         fetch: F,
@@ -1615,7 +1731,8 @@ impl ImagesCollector {
         if self.stopped {
             return Ok((PlacementOutcome::Stopped, None));
         }
-        if let Some(cached) = self.cache.get(key).cloned() {
+        let key = key.into();
+        if let Some(cached) = self.cache.get(&key).cloned() {
             let index = self.images.len();
             let outcome = self.handle_cached_entry(cached, placement);
             return Ok((outcome, emitted_index(outcome, index)));
@@ -1647,7 +1764,7 @@ impl ImagesCollector {
                 let outcome = self.emit_admitted(&source, placement);
                 let tracked = emitted_index(outcome, index);
                 self.cache
-                    .insert(Arc::from(key), Arc::new(CachedSource::Admitted(source)));
+                    .insert(key, Arc::new(CachedSource::Admitted(source)));
                 Ok((outcome, tracked))
             }
             SourceRead::OverCap { inspected } => Ok((
@@ -1667,12 +1784,11 @@ impl ImagesCollector {
                 };
                 let stored = cap_field(&diagnostic).0.to_string();
                 self.cache
-                    .insert(Arc::from(key), Arc::new(CachedSource::Unreadable(stored)));
+                    .insert(key, Arc::new(CachedSource::Unreadable(stored)));
                 Ok((outcome, None))
             }
             SourceRead::StoredOversize => {
-                self.cache
-                    .insert(Arc::from(key), Arc::new(CachedSource::Oversized));
+                self.cache.insert(key, Arc::new(CachedSource::Oversized));
                 self.skipped_oversized = self.skipped_oversized.saturating_add(1);
                 Ok((PlacementOutcome::SkippedOversize, None))
             }
@@ -1702,7 +1818,7 @@ impl ImagesCollector {
 
     fn handle_overflow(
         &mut self,
-        key: &str,
+        key: SourceKey,
         inspected: usize,
         remaining: usize,
         read_cap: usize,
@@ -1710,8 +1826,7 @@ impl ImagesCollector {
         if self.limits.max_image_bytes < remaining {
             let charge = inspected.min(read_cap.saturating_add(1));
             self.spent = self.spent.saturating_add(charge);
-            self.cache
-                .insert(Arc::from(key), Arc::new(CachedSource::Oversized));
+            self.cache.insert(key, Arc::new(CachedSource::Oversized));
             self.skipped_oversized = self.skipped_oversized.saturating_add(1);
             PlacementOutcome::SkippedOversize
         } else {
@@ -1802,6 +1917,19 @@ impl ImagesCollector {
         }
         self.unreadable_parts.push(capped.to_string());
         true
+    }
+
+    /// Replace an already-emitted image's section label once its slide or
+    /// container metadata resolves.
+    pub(super) fn assign_section_label(
+        &mut self,
+        index: usize,
+        section_label: Option<String>,
+        cut: bool,
+    ) {
+        let (section_label, field_cut) = normalize_text_field(section_label, false);
+        self.text_truncated |= cut || field_cut;
+        self.images[index].section_label = section_label;
     }
 
     /// Replace an already-emitted image's heading once its paragraph resolves.

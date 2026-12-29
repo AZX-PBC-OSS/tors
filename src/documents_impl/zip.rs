@@ -397,7 +397,7 @@ pub(super) fn sniff_zip_parts(
     ];
 
     // Match `zip::ZipArchive::index_for_name`'s last-entry-wins HashMap order.
-    let find_part = |name: &[u8]| parts.iter().rev().find(|part| part.name == name);
+    let find_part = |name: &[u8]| parts.iter().rev().find(|part| part.name.as_ref() == name);
 
     if let Some(mime_part) = find_part(b"mimetype") {
         match read_part(mime_part, SNIFF_MIMETYPE_CAP) {
@@ -474,7 +474,7 @@ pub(super) fn sniff_zip_parts(
         {
             break;
         }
-        let name = part.name;
+        let name: &[u8] = part.name.as_ref();
         if name.len() > u16::MAX as usize
             || !seen_names.insert(name)
             || name.len() < 4

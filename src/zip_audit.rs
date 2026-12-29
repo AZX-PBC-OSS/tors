@@ -661,7 +661,7 @@ fn local_header_matches_part(
     name: &[u8],
     part: &ZipPart<'_>,
 ) -> Result<(), ZipAuditError> {
-    if name != part.name {
+    if name != part.name.as_ref() {
         return Err(ZipAuditError::LocalHeaderMismatch {
             part: part.name.to_vec(),
             field: "file name",
@@ -693,11 +693,13 @@ fn local_header_matches_part(
 }
 
 /// One central-directory entry, the fields the audit and bounded sniffer
-/// consume. `name` borrows directly from the archive bytes (decoded lossily
-/// only on error paths); `header_start` is the LOCAL header's position after
-/// the prepend rebase.
+/// consume. `name` borrows directly from the archive bytes in the in-memory
+/// and single-call seekable lanes, or is detached into an owned buffer when a
+/// resolved directory outlives the region buffer it was parsed from; error
+/// paths decode it lossily. `header_start` is the LOCAL header's position
+/// after the prepend rebase.
 pub(crate) struct ZipPart<'a> {
-    pub(crate) name: &'a [u8],
+    pub(crate) name: Cow<'a, [u8]>,
     pub(crate) method: u16,
     pub(crate) encrypted: bool,
     /// The strong-encryption bit (`0x40`) of the directory record's
@@ -709,6 +711,24 @@ pub(crate) struct ZipPart<'a> {
     /// part readers verify the inflated bytes against this value.
     pub(crate) crc32: u32,
     pub(crate) header_start: u64,
+}
+
+impl ZipPart<'_> {
+    /// Detach this record's name from the archive or region buffer so the
+    /// whole directory can outlive the walk that parsed it without re-reading
+    /// or re-parsing central-directory bytes.
+    pub(crate) fn to_owned_part(&self) -> ZipPart<'static> {
+        ZipPart {
+            name: Cow::Owned(self.name.to_vec()),
+            method: self.method,
+            encrypted: self.encrypted,
+            strong_encryption: self.strong_encryption,
+            compressed_size: self.compressed_size,
+            uncompressed_size: self.uncompressed_size,
+            crc32: self.crc32,
+            header_start: self.header_start,
+        }
+    }
 }
 
 /// Per-`(base, delta)` memo entry for EOCD resolution: remembers the largest
@@ -1299,9 +1319,37 @@ where
     walk_seekable_zip_parts(
         reader,
         len,
-        SeekableDispatch::FirstResolving(|r: &mut R, parts: &[ZipPart<'_>]| {
-            inspect.take().expect("FirstResolving runs once")(r, parts)
-        }),
+        SeekableDispatch::FirstResolving(
+            |r: &mut R, parts: &[ZipPart<'_>], _skipped_cap: Option<&'static str>| {
+                inspect.take().expect("FirstResolving runs once")(r, parts)
+            },
+        ),
+        |_| false,
+    )
+}
+
+/// First-resolving sibling of [`with_seekable_zip_parts`] that also reports
+/// whether a closer-to-EOF candidate hit an over-cap refusal before the
+/// resolved directory was reached. The resolved records are still returned
+/// so a caller can reuse one parsed directory while remembering that selected
+/// reads would have refused this container.
+pub(crate) fn with_seekable_zip_parts_recording_cap<R, T>(
+    reader: &mut R,
+    len: u64,
+    inspect: impl FnOnce(&mut R, &[ZipPart<'_>], Option<&'static str>) -> T,
+) -> Result<Option<T>, ZipSeekError>
+where
+    R: std::io::Read + std::io::Seek,
+{
+    let mut inspect = Some(inspect);
+    walk_seekable_zip_parts(
+        reader,
+        len,
+        SeekableDispatch::FirstResolving(
+            |r: &mut R, parts: &[ZipPart<'_>], skipped_cap: Option<&'static str>| {
+                inspect.take().expect("FirstResolving runs once")(r, parts, skipped_cap)
+            },
+        ),
         |_| false,
     )
 }
@@ -1317,10 +1365,15 @@ pub(crate) fn with_seekable_zip_parts_fail_closed<R, T>(
 where
     R: std::io::Read + std::io::Seek,
 {
+    let mut inspect = inspect;
     walk_seekable_zip_parts(
         reader,
         len,
-        SeekableDispatch::SelectedReads(inspect),
+        SeekableDispatch::SelectedReads(
+            |r: &mut R, parts: &[ZipPart<'_>], _skipped_cap: Option<&'static str>| {
+                inspect(r, parts)
+            },
+        ),
         |_| false,
     )
 }
@@ -1339,10 +1392,15 @@ pub(crate) fn inspect_seekable_zip_fail_closed<R, E>(
 where
     R: std::io::Read + std::io::Seek,
 {
+    let mut inspect = inspect;
     walk_seekable_zip_parts(
         reader,
         len,
-        SeekableDispatch::FailClosed(inspect),
+        SeekableDispatch::FailClosed(
+            |r: &mut R, parts: &[ZipPart<'_>], _skipped_cap: Option<&'static str>| {
+                inspect(r, parts)
+            },
+        ),
         |outcome| match outcome {
             Ok(true) => true,
             Ok(false) => false,
@@ -1359,7 +1417,7 @@ fn walk_seekable_zip_parts<R, T, F>(
 ) -> Result<Option<T>, ZipSeekError>
 where
     R: std::io::Read + std::io::Seek,
-    F: FnMut(&mut R, &[ZipPart<'_>]) -> T,
+    F: FnMut(&mut R, &[ZipPart<'_>], Option<&'static str>) -> T,
 {
     let min_allowed_start = len.saturating_sub(SEEK_DIRECTORY_REGION_CAP as u64);
     // The cast is lossless: `min` bounds the length by the window constant.
@@ -1427,10 +1485,10 @@ where
                     SeekableStep::Resolved(parts) => match &mut dispatch {
                         SeekableDispatch::FirstResolving(inspect)
                         | SeekableDispatch::SelectedReads(inspect) => {
-                            return Ok(Some(inspect(reader, &parts)));
+                            return Ok(Some(inspect(reader, &parts, over_cap_reason)));
                         }
                         SeekableDispatch::FailClosed(inspect) => {
-                            let outcome = inspect(reader, &parts);
+                            let outcome = inspect(reader, &parts, over_cap_reason);
                             if over_cap_reason.is_none() || is_positive_or_io(&outcome) {
                                 return Ok(Some(outcome));
                             }
@@ -2407,7 +2465,7 @@ fn parse_cd_record<'a>(
     Some((
         record_end,
         ZipPart {
-            name,
+            name: Cow::Borrowed(name),
             method,
             encrypted: flags & 1 == 1,
             strong_encryption: flags & 0x40 != 0,

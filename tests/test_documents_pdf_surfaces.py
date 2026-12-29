@@ -382,6 +382,36 @@ class TestPdfFamilyBackendAndBudget:
         with pytest.raises(ValueError, match="(?i)unrecognized"):
             page_text_chars(data=b"junk bytes", max_bytes=0)
 
+    def test_max_image_bytes_argument_convention_on_page_images(self) -> None:
+        """The per-image decode cap's convention, ``max_bytes=``'s pins
+        mirrored on the image-cap knob: 0 and -1 are value problems
+        ("must be positive": a zero cap could never serve an image);
+        True, "4KB", and 1.5 are type problems naming
+        ``max_image_bytes=`` (True first, as a type: a bool launders
+        through an int extraction as 1); a 10**30 int is type-correct,
+        value-absurd: the too-large ValueError. The parse runs after the
+        capability check, so a convertible document carries the pin, and
+        the free function and the open handle's method share the one
+        parse."""
+        data = generate_docx_pgsz()
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match="max_image_bytes must be positive"):
+                page_images(data=data, max_image_bytes=bad)
+            with PdfDocument.open(data=generate_pdf_two_page()) as doc:
+                with pytest.raises(ValueError, match="max_image_bytes must be positive"):
+                    doc.page_images(max_image_bytes=bad)
+        for bad in (True, "4KB", 1.5):
+            with pytest.raises(TypeError, match="max_image_bytes must be an int"):
+                page_images(data=data, max_image_bytes=bad)
+            with PdfDocument.open(data=generate_pdf_two_page()) as doc:
+                with pytest.raises(TypeError, match="max_image_bytes must be an int"):
+                    doc.page_images(max_image_bytes=bad)
+        with pytest.raises(ValueError, match="max_image_bytes .* is too large"):
+            page_images(data=data, max_image_bytes=10**30)
+        with PdfDocument.open(data=generate_pdf_two_page()) as doc:
+            with pytest.raises(ValueError, match="max_image_bytes .* is too large"):
+                doc.page_images(max_image_bytes=10**30)
+
     def test_an_explicit_budget_binds_the_pdf_family_pre_read(self, tmp_path: Path) -> None:
         """The shared source-spine gate, extended to the pdf family: the
         two-page fixture (859 bytes) under ``max_bytes=1`` refuses on

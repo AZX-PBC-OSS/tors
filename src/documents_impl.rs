@@ -184,7 +184,7 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
 use self::vtt::{TranscriptDialect, looks_like_srt, looks_like_vtt};
-use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
+use self::xlsx::xlsx_markdown;
 use self::zip::{
     audit_anydoc_container, audit_oxide_container, sniff_zip_bounded, sniff_zip_parts,
 };
@@ -276,7 +276,13 @@ fn engine_name(engine: Engine) -> &'static str {
 /// One size for the ceiling refusal, legible at every scale: MiB where
 /// that rounding stays honest, raw bytes below it (a 52 KiB refusal used
 /// to round to "0.0 MiB … 0.0 MiB": two sizes, neither readable).
-fn render_size(size: usize) -> String {
+///
+/// `tors-documents` is the binding's production caller: its pre-read
+/// refusal and the core's post-read refusal must render identically, so
+/// the spelling lives here once, shared through the hidden seam (the
+/// [`to_markdown_with_cow`] convention).
+#[doc(hidden)]
+pub fn render_size(size: usize) -> String {
     let mib = size as f64 / (1024.0 * 1024.0);
     if mib < 0.1 {
         format!("{size} bytes")
@@ -1509,12 +1515,8 @@ fn office_markdown(bytes: Cow<'_, [u8]>, kind: Kind) -> Result<String, DocumentE
     };
     let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
-    if let Some(xlsx) = doc.as_xlsx()
-        && xlsx_has_sparse_empty_columns(xlsx)
-    {
-        let mut compacted = xlsx.clone();
-        compact_sparse_xlsx_columns(&mut compacted);
-        return Ok(compacted.to_markdown());
+    if let Some(xlsx) = doc.as_xlsx() {
+        return Ok(xlsx_markdown(xlsx));
     }
     Ok(doc.to_markdown())
 }

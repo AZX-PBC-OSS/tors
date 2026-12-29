@@ -1602,6 +1602,8 @@ fn unclosed_script_and_style_never_leak_and_non_html_contexts_stay_intact() {
         ),
         ("script", "<svg><foreignObject><script>", "var S3CR3T = 1;"),
         ("style", "<svg><foreignObject><style>", ".S3CR3T{color:red}"),
+        ("script", "<template><script>", "var S3CR3T = 1;"),
+        ("style", "<template><style>", ".S3CR3T{color:red}"),
     ];
     for (tag, open, payload) in cases {
         let html = format!(
@@ -1673,8 +1675,10 @@ fn unclosed_script_and_style_never_leak_and_non_html_contexts_stay_intact() {
     // drop subsequent body content.
     for benign in [
         "<html><body><!-- <script> --><p>kept</p></body></html>",
+        "<html><body><!--!>--><p>kept</p></body></html>",
         "<html><body><p title=\"<script>\">kept</p></body></html>",
         "<html><body><textarea><script></textarea><p>kept</p></body></html>",
+        "<html><body><template><script>x</script></template><p>kept</p></body></html>",
     ] {
         let md = to_markdown(
             benign.as_bytes().to_vec(),
@@ -1796,6 +1800,188 @@ fn unterminated_rawtext_closes_at_every_feed_boundary_shift() {
         close_unterminated_script_or_style(plain),
         Cow::Borrowed(_)
     ));
+}
+
+fn assert_eof_close_matches_reference(label: &str, html: &str, expected: &str) {
+    let fast = close_unterminated_script_or_style(html);
+    let reference = close_unterminated_script_or_style_reference(html);
+    assert_eq!(fast.as_ref(), expected, "fast path ({label}): {html:?}");
+    assert_eq!(
+        reference.as_ref(),
+        expected,
+        "reference path ({label}): {html:?}"
+    );
+    assert_eq!(
+        matches!(fast, Cow::Borrowed(_)),
+        matches!(reference, Cow::Borrowed(_)),
+        "borrow parity ({label}): {html:?}"
+    );
+}
+
+#[test]
+fn balanced_and_embedded_script_or_style_pages_skip_the_tokenizer_pass() {
+    for page in [
+        "<html><head><title>T</title><style>.a{color:red}</style></head>\
+         <body><script>var s = \"<script>\";</script><style>/* c */</style></body></html>",
+        "<SCRIPT type=\"module\">var s = 1;</SCRIPT >",
+        "<script>x</script foo=\" > \">",
+        "<style>.a{color:red}</style/>",
+        "<html><body><!-- <script> --><p>kept</p><!-- <style> --></body></html>",
+        "<html><body><!--!>--><p>kept</p></body></html>",
+        "<html><body><p title=\"<script>\">kept</p><div data-x='<style>'></div></body></html>",
+        "<html><body><textarea><script></textarea><script>x</script></body></html>",
+        "<noscript><script>foo</noscript><script>x</script>",
+        "<template><script>x</script></template><style>y</style>",
+        "<svg><path/><script>foreign</script></svg><script>x</script>",
+        "<html><body><svg><foreignObject><style>.a{}</style></foreignObject></svg></body></html>",
+    ] {
+        let before = script_style_tokenizer_passes();
+        let closed = close_unterminated_script_or_style(page);
+        assert_eq!(closed.as_ref(), page);
+        assert!(matches!(closed, Cow::Borrowed(_)));
+        assert_eq!(
+            script_style_tokenizer_passes(),
+            before,
+            "ordinary page ran the raw-text tokenizer pass: {page:?}"
+        );
+    }
+
+    // The exact tokenizer still runs, and runs exactly once, for a genuinely
+    // unterminated block.
+    let before = script_style_tokenizer_passes();
+    let closed = close_unterminated_script_or_style("<script>var secret = 1;");
+    assert_eq!(closed.as_ref(), "<script>var secret = 1;</script>");
+    assert_eq!(script_style_tokenizer_passes(), before + 1);
+}
+
+#[test]
+fn rawtext_eof_fast_path_matches_tokenizer_reference_across_contexts() {
+    let borrowed = [
+        ("balanced script", "<script>var secret = 1;</script>"),
+        (
+            "balanced uppercase style",
+            "<STYLE media=\"screen\">.a{color:red}</STYLE >",
+        ),
+        (
+            "balanced close tag with quoted attr",
+            "<script>x</script foo=\">\">",
+        ),
+        ("balanced close tag self-closing", "<style>x</style/>"),
+        ("script in comment", "<!-- <script> -->"),
+        ("unclosed-looking comment", "<!--!><script>x-->"),
+        (
+            "script in quoted attribute",
+            "<p title=\"<script>\">kept</p>",
+        ),
+        (
+            "style in single-quoted attribute",
+            "<div data-x='<style>'>kept</div>",
+        ),
+        ("script in textarea", "<textarea><script>x</textarea>"),
+        ("script in noscript", "<noscript><script>x</noscript>"),
+        ("script in title", "<title><script>x</title>"),
+        ("unterminated textarea at eof", "<textarea><script>x"),
+        ("plaintext to eof", "<plaintext><script>x"),
+        (
+            "balanced script in template",
+            "<template><script>x</script></template>",
+        ),
+        ("foreign script never rawtext", "<svg><script>x"),
+        (
+            "foreign script in closed template",
+            "<template><svg><script>x",
+        ),
+        (
+            "math annotation non-html encoding",
+            "<math><annotation-xml encoding=\"text/plain\"><script>x",
+        ),
+        (
+            "legacy script escape closes",
+            "<script><!--<script>x</script>--></script>",
+        ),
+        ("vertical tab tag name", "<script\u{0b}x"),
+        (
+            "cdata in html content",
+            "<!DOCTYPE html><![CDATA[<script>x]]>",
+        ),
+    ];
+    for (label, html) in borrowed {
+        assert_eof_close_matches_reference(label, html, html);
+        assert!(
+            matches!(close_unterminated_script_or_style(html), Cow::Borrowed(_)),
+            "{label} must borrow unchanged input"
+        );
+    }
+
+    for (label, html, suffix) in [
+        ("unterminated script", "<script>x", "</script>"),
+        ("unterminated style", "<style>x", "</style>"),
+        ("partial script close tag", "<script>x</script", "</script>"),
+        ("partial style close tag", "<style>x</style", "</style>"),
+        (
+            "comment abrupt bang close",
+            "<!-- --!><script>x",
+            "</script>",
+        ),
+        (
+            "comment bang continuation",
+            "<!--!>--><script>x",
+            "</script>",
+        ),
+        (
+            "nested comment spelling",
+            "<!-- <!-- --> <script>x",
+            "</script>",
+        ),
+        (
+            "script after quoted greater-than attr",
+            "<p title=\"a > b\"><script>x",
+            "</script>",
+        ),
+        (
+            "unterminated script in template",
+            "<template><script>x",
+            "</script>",
+        ),
+        (
+            "unterminated style in template",
+            "<template><style>x",
+            "</style>",
+        ),
+        (
+            "unterminated script in foreignObject",
+            "<svg><foreignObject><script>x",
+            "</script>",
+        ),
+        (
+            "unterminated style in foreignObject",
+            "<svg><foreignObject><style>x",
+            "</style>",
+        ),
+        (
+            "unterminated script in math mtext",
+            "<math><mtext><script>x",
+            "</script>",
+        ),
+        (
+            "unterminated script in annotation-xml html",
+            "<math><annotation-xml encoding=\"text/html\"><script>x",
+            "</script>",
+        ),
+        (
+            "unterminated legacy escaped script",
+            "<script><!--x",
+            "</script>",
+        ),
+        (
+            "unterminated double-escaped script",
+            "<script><!--<script>x</script>",
+            "</script>",
+        ),
+    ] {
+        let expected = format!("{html}{suffix}");
+        assert_eof_close_matches_reference(label, html, &expected);
+    }
 }
 
 #[test]

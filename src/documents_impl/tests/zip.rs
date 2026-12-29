@@ -900,7 +900,11 @@ fn zip_audit_directory_resolution_matches_zip_archive_oracle() {
                 .unwrap_or_else(|err| panic!("{label}[{idx}]: by_index failed: {err}"));
             let local = local_header(&bytes, part)
                 .unwrap_or_else(|err| panic!("{label}[{idx}]: local_header failed: {err:?}"));
-            assert_eq!(part.name, entry.name_raw(), "{label}[{idx}]: name_raw");
+            assert_eq!(
+                part.name.as_ref(),
+                entry.name_raw(),
+                "{label}[{idx}]: name_raw"
+            );
             let expected_method = match entry.compression() {
                 ::zip::CompressionMethod::Stored => 0,
                 ::zip::CompressionMethod::Deflated => 8,

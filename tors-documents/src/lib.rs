@@ -97,7 +97,7 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
 };
-use tors::documents_impl::{self, Backend, Converted, DocumentError};
+use tors::documents_impl::{self, Backend, Converted, DocumentError, render_size};
 
 mod furniture;
 mod images;
@@ -3699,32 +3699,16 @@ fn parse_image_decode(decode: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_i
 /// convention, `ZeroRefusal::Binding` (a zero cap could never serve an
 /// image; refused at the parse, naming the argument).
 fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
-    let Some(max_image_bytes) = max_image_bytes else {
-        return Ok(None);
-    };
-    if max_image_bytes.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "max_image_bytes must be an int (the per-image decode ceiling in bytes), not a bool",
-        ));
-    }
-    let Ok(limit) = max_image_bytes.extract::<i64>() else {
-        if max_image_bytes.cast::<PyInt>().is_ok() {
-            return Err(PyValueError::new_err(format!(
-                "max_image_bytes {} is too large",
-                py_repr(max_image_bytes)
-            )));
-        }
-        return Err(PyTypeError::new_err(format!(
-            "max_image_bytes must be an int (the per-image decode ceiling in bytes), not {}",
-            py_repr(max_image_bytes)
-        )));
-    };
-    if limit <= 0 {
-        return Err(PyValueError::new_err(format!(
-            "max_image_bytes must be positive (the per-image decode ceiling in bytes), not {limit}"
-        )));
-    }
-    Ok(Some(limit as u64))
+    // usize -> u64 is lossless on every supported (64-bit-only) wheel: the
+    // shared parse speaks `usize` (the core's count type), the decode cap
+    // is a byte ceiling the engine compares in `u64`.
+    Ok(parse_positive_count(
+        max_image_bytes,
+        "max_image_bytes",
+        "the per-image decode ceiling in bytes",
+        ZeroRefusal::Binding,
+    )?
+    .map(|limit| limit as u64))
 }
 
 /// `tors.documents.page_text_chars(path=None, data=None, format=None,
@@ -10824,21 +10808,6 @@ fn over_ceiling_refusal(max_bytes: Option<usize>, ceiling: usize) -> InputError 
         )
     };
     InputError::Refused(format!("the document {detail}"))
-}
-
-/// One size for a ceiling refusal, legible at every scale: the core's
-/// own `render_size` spelling (src/documents_impl.rs), mirrored here so
-/// the binding's pre-read refusal and the core's post-read refusal
-/// render identically (MiB where that rounding stays honest, raw bytes
-/// below it; a 52 KiB refusal must not round to "0.0 MiB vs 0.0 MiB",
-/// two sizes neither readable).
-fn render_size(size: usize) -> String {
-    let mib = size as f64 / (1024.0 * 1024.0);
-    if mib < 0.1 {
-        format!("{size} bytes")
-    } else {
-        format!("{mib:.1} MiB")
-    }
 }
 
 /// The stat kind of an irregular input, for the refusal message: the

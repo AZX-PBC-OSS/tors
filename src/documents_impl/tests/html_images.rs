@@ -872,6 +872,70 @@ fn source_cache_shares_payloads_and_charges_zero_on_hits() {
 }
 
 #[test]
+fn long_data_urls_share_by_exact_url_and_charge_the_total_budget_once() {
+    let payload = vec![b'p'; 32 * 1024];
+    let shared = percent_url("image/png", &payload);
+    let options = DocumentImagesOptions::default()
+        .with_max_image_bytes(payload.len())
+        .with_max_total_bytes(payload.len());
+    let result = extract_bytes(
+        format!("<img src=\"{shared}\"><img src=\"{shared}\">").as_bytes(),
+        &options,
+    );
+    assert_eq!(result.images.len(), 2);
+    assert_eq!(result.images[0].location.as_deref(), Some("img[0]"));
+    assert_eq!(result.images[1].location.as_deref(), Some("img[1]"));
+    assert_eq!(body_text(&result.images[0]), payload.as_slice());
+    assert_eq!(body_text(&result.images[1]), payload.as_slice());
+    assert!(
+        Arc::ptr_eq(
+            result.images[0].data.as_ref().expect("data"),
+            result.images[1].data.as_ref().expect("data")
+        ),
+        "identical long data URLs must share one admitted source"
+    );
+    assert!(!result.bytes_truncated);
+    assert!(!result.entries_truncated);
+    assert_eq!(result.unreadable_parts, Vec::<String>::new());
+
+    let distinct = format!("{shared}#frag");
+    let distinct_result = extract_bytes(
+        format!("<img src=\"{shared}\"><img src=\"{distinct}\">").as_bytes(),
+        &DocumentImagesOptions::default()
+            .with_max_image_bytes(payload.len())
+            .with_max_total_bytes(payload.len() * 2),
+    );
+    assert_eq!(distinct_result.images.len(), 2);
+    assert_eq!(body_text(&distinct_result.images[0]), payload.as_slice());
+    assert_eq!(body_text(&distinct_result.images[1]), payload.as_slice());
+    assert!(
+        !Arc::ptr_eq(
+            distinct_result.images[0].data.as_ref().expect("data"),
+            distinct_result.images[1].data.as_ref().expect("data")
+        ),
+        "distinct long data URLs must remain distinct cache entries"
+    );
+
+    let missing_comma = format!("data:image/png;base64#{}", "f".repeat(32 * 1024));
+    let repeated_malformed = extract_bytes(
+        format!("<img src=\"{missing_comma}\"><img src=\"{missing_comma}\">").as_bytes(),
+        &DocumentImagesOptions::default(),
+    );
+    assert!(repeated_malformed.images.is_empty());
+    assert_eq!(repeated_malformed.unreadable_parts.len(), 2);
+    assert!(repeated_malformed.unreadable_parts[0].starts_with("img[0]:"));
+    assert!(repeated_malformed.unreadable_parts[1].starts_with("img[1]:"));
+    assert!(
+        repeated_malformed
+            .unreadable_parts
+            .iter()
+            .all(|diagnostic| diagnostic.contains("missing the comma")),
+        "{:?}",
+        repeated_malformed.unreadable_parts
+    );
+}
+
+#[test]
 fn cached_oversized_and_unreadable_outcomes_charge_zero_and_keep_counters() {
     let oversized_url = "data:image/png,abc";
     let small = "data:image/png,A";

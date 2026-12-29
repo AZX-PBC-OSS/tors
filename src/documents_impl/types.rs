@@ -2082,10 +2082,12 @@ pub struct DocumentImagesOptions {
     /// binding layer's pre-read ceiling on a path, no default on caller-held
     /// data). Auto-detected path reads inspect at most the bounded 64 KiB
     /// prefix for non-ZIP capability refusals; for a ZIP prefix they walk the
-    /// central directory to resolve the kind and XLSB-workbook flag, then
-    /// reuse the prefix and parsed result for extraction while extraction
-    /// walks the directory again. An explicit `max_bytes` binds before ZIP
-    /// directory inspection or any authoritative read.
+    /// central directory once to resolve the kind and XLSB-workbook flag, and
+    /// reuse both the prefix and that parsed directory for extraction. If a
+    /// closer-to-EOF candidate exceeded a directory cap, extraction repeats
+    /// the walk to preserve fail-closed selected-read behavior. An explicit
+    /// `max_bytes` binds before ZIP directory inspection or any authoritative
+    /// read.
     pub max_bytes: Option<usize>,
     /// The placement count ceiling; `None` uses
     /// [`DEFAULT_MAX_DOCUMENT_IMAGES`], clamped to [`MAX_DOCUMENT_IMAGES`].

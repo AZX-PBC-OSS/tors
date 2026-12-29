@@ -26,9 +26,30 @@ fn xlsx_cell_has_content(cell: &office_oxide::xlsx::Cell) -> bool {
     !matches!(cell.value, office_oxide::xlsx::CellValue::Empty) || cell.formula().is_some()
 }
 
-/// Collect the raw column span and sorted, deduplicated non-empty column
-/// indices of one worksheet.
-fn xlsx_sheet_column_profile(ws: &office_oxide::xlsx::Worksheet) -> (usize, Vec<u32>) {
+/// One worksheet's column profile: the raw column span and the sorted,
+/// deduplicated populated column indices.
+struct XlsxColumnProfile {
+    /// One past the highest column index any cell occupies, styled-empty
+    /// cells included.
+    raw_width: usize,
+    /// The distinct column indices of cells with content, ascending.
+    populated: Vec<u32>,
+}
+
+impl XlsxColumnProfile {
+    /// True when the raw span holds more content-free columns (no cells, or
+    /// only styled-empty ones) than [`OXIDE_XLSX_MAX_EMPTY_COLS`] allows,
+    /// so compaction pays.
+    fn is_sparse(&self) -> bool {
+        self.raw_width.saturating_sub(self.populated.len()) > OXIDE_XLSX_MAX_EMPTY_COLS
+    }
+}
+
+/// Collect one worksheet's raw column span and sorted, deduplicated
+/// non-empty column indices.
+fn xlsx_sheet_column_profile(ws: &office_oxide::xlsx::Worksheet) -> XlsxColumnProfile {
+    #[cfg(test)]
+    note_profile_pass();
     let mut raw_width = 0usize;
     let mut populated = Vec::new();
     for row in &ws.rows {
@@ -41,43 +62,90 @@ fn xlsx_sheet_column_profile(ws: &office_oxide::xlsx::Worksheet) -> (usize, Vec<
     }
     populated.sort_unstable();
     populated.dedup();
-    (raw_width, populated)
+    XlsxColumnProfile {
+        raw_width,
+        populated,
+    }
 }
 
-pub(super) fn xlsx_has_sparse_empty_columns(doc: &office_oxide::xlsx::XlsxDocument) -> bool {
-    doc.worksheets.iter().any(|ws| {
-        if ws.rows.is_empty() {
-            return false;
-        }
-        let (raw_width, populated) = xlsx_sheet_column_profile(ws);
-        raw_width.saturating_sub(populated.len()) > OXIDE_XLSX_MAX_EMPTY_COLS
-    })
-}
-
-/// Compact all-empty columns in sparse worksheets to dense 0-based indices so
-/// `office_oxide`'s GFM table renderer only pads populated columns.
-pub(super) fn compact_sparse_xlsx_columns(doc: &mut office_oxide::xlsx::XlsxDocument) {
-    for ws in &mut doc.worksheets {
-        if ws.rows.is_empty() {
+/// The oxide lane's XLSX GFM markdown: worksheets whose column span holds more
+/// than [`OXIDE_XLSX_MAX_EMPTY_COLS`] all-empty columns are compacted to dense
+/// 0-based column indices first, so `office_oxide`'s table renderer pads only
+/// populated columns instead of emitting megabytes of empty `| |` cells.
+///
+/// The workbook reaches this as a borrow out of `office_oxide::Document`, and
+/// the pinned office_oxide 0.1.17 offers no way round one copy when compaction
+/// pays: `Document` exposes its XLSX document only through `as_xlsx(&self)`
+/// (no owning or mutable accessor), and its `with_parse_stack` parse guard is
+/// private, so reparsing into an owned `XlsxDocument` through
+/// `XlsxDocument::from_reader` would give up the guarded parse stack, the
+/// parse-slot bound, and `Document::from_reader`'s encrypted-OOXML refusal
+/// wording ("unsupported format: …" there, "unsupported feature: …" from the
+/// raw layer). A sparse workbook therefore pays one whole-workbook clone
+/// (dense workbooks pay none), so the compaction can mutate; each worksheet's
+/// column profile is computed once here and reused by the compaction pass.
+pub(super) fn xlsx_markdown(xlsx: &office_oxide::xlsx::XlsxDocument) -> String {
+    let profiles: Vec<XlsxColumnProfile> = xlsx
+        .worksheets
+        .iter()
+        .map(xlsx_sheet_column_profile)
+        .collect();
+    if !profiles.iter().any(XlsxColumnProfile::is_sparse) {
+        return xlsx.to_markdown();
+    }
+    #[cfg(test)]
+    note_workbook_clone();
+    let mut compacted = xlsx.clone();
+    for (ws, profile) in compacted.worksheets.iter_mut().zip(&profiles) {
+        if !profile.is_sparse() {
             continue;
         }
-        let (raw_width, populated) = xlsx_sheet_column_profile(ws);
-        if raw_width.saturating_sub(populated.len()) <= OXIDE_XLSX_MAX_EMPTY_COLS {
-            continue;
-        }
-        if populated.is_empty() {
+        if profile.populated.is_empty() {
+            // Every cell is styled-empty: the sheet renders no table either
+            // way, so drop the rows rather than renumber empty cells.
             ws.rows.clear();
             continue;
         }
         for row in &mut ws.rows {
             row.cells.retain(xlsx_cell_has_content);
             for cell in &mut row.cells {
-                if let Ok(dense_col) = populated.binary_search(&cell.reference.col) {
+                if let Ok(dense_col) = profile.populated.binary_search(&cell.reference.col) {
                     cell.reference.col = dense_col as u32;
                 }
             }
         }
     }
+    compacted.to_markdown()
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROFILE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WORKBOOK_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_profile_pass() {
+    PROFILE_PASSES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn note_workbook_clone() {
+    WORKBOOK_CLONES.with(|count| count.set(count.get() + 1));
+}
+
+/// Per-worksheet column profiles this thread has computed, and whole-workbook
+/// clones this thread has paid for sparse compaction. Used to pin that each
+/// profile is computed once per extraction and that dense workbooks pay no
+/// clone.
+#[cfg(test)]
+pub(super) fn xlsx_profile_passes() -> usize {
+    PROFILE_PASSES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn xlsx_workbook_clones() -> usize {
+    WORKBOOK_CLONES.with(std::cell::Cell::get)
 }
 
 /// The XLSX structure builder: sheets from the raw layer's OWN worksheet
