@@ -866,8 +866,7 @@ pub fn chunk_quality(
     // `Vec<(i64, i64)>`, which would size from a lying `__len__`, and
     // refuse bare `str` up front (it would otherwise iterate as single-char
     // sequences). The cap is the documents-scale `MAX_QUALITY_SPANS`, not
-    // the config-list `MAX_LIST_ITEMS`.
-    // a 50-codepoint budget is ~220,000 spans), and the walk itself
+    // the config-list `MAX_LIST_ITEMS`. The walk itself
     // never reads `__len__` nor reserves from one — the DoS class the
     // config-list cap exists for does not apply to a push-one-at-a-time
     // data walk, only the runaway-iterator backstop does.

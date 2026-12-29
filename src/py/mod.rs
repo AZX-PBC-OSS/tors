@@ -536,6 +536,7 @@ pub(crate) fn assert_gil_handoff<T>(operation: impl FnOnce(Python<'_>) -> PyResu
                 });
             })
         };
+        let baseline = ticks.load(Ordering::Relaxed);
         let outcome = catch_unwind(AssertUnwindSafe(|| operation(py)));
         let observed = ticks.load(Ordering::Relaxed);
         sys.call_method1("setswitchinterval", (previous,))
@@ -546,8 +547,8 @@ pub(crate) fn assert_gil_handoff<T>(operation: impl FnOnce(Python<'_>) -> PyResu
             Ok(result) => {
                 result.expect("marshalling succeeds");
                 assert!(
-                    observed > 0,
-                    "the heartbeat advanced only if marshalling explicitly released the GIL"
+                    observed > baseline,
+                    "the heartbeat advanced during marshalling only if it explicitly released the GIL"
                 );
             }
             Err(payload) => resume_unwind(payload),
