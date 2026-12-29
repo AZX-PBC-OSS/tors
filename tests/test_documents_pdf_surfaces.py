@@ -385,7 +385,7 @@ class TestPdfFamilyBackendAndBudget:
     def test_max_image_bytes_argument_convention_on_page_images(self) -> None:
         """The per-image decode cap's convention, ``max_bytes=``'s pins
         mirrored on the image-cap knob: 0 and -1 are value problems
-        ("must be positive" — a zero cap could never serve an image);
+        ("must be positive": a zero cap could never serve an image);
         True, "4KB", and 1.5 are type problems naming
         ``max_image_bytes=`` (True first, as a type: a bool launders
         through an int extraction as 1); a 10**30 int is type-correct,

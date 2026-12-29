@@ -75,14 +75,14 @@ fn xlsx_sheet_column_profile(ws: &office_oxide::xlsx::Worksheet) -> XlsxColumnPr
 ///
 /// The workbook reaches this as a borrow out of `office_oxide::Document`, and
 /// the pinned office_oxide 0.1.17 offers no way round one copy when compaction
-/// pays: `Document` exposes its XLSX document only through `as_xlsx(&self)` —
-/// no owning or mutable accessor — and its `with_parse_stack` parse guard is
+/// pays: `Document` exposes its XLSX document only through `as_xlsx(&self)`
+/// (no owning or mutable accessor), and its `with_parse_stack` parse guard is
 /// private, so reparsing into an owned `XlsxDocument` through
 /// `XlsxDocument::from_reader` would give up the guarded parse stack, the
 /// parse-slot bound, and `Document::from_reader`'s encrypted-OOXML refusal
 /// wording ("unsupported format: …" there, "unsupported feature: …" from the
-/// raw layer). A sparse workbook therefore pays one whole-workbook clone —
-/// dense workbooks pay none — so the compaction can mutate; each worksheet's
+/// raw layer). A sparse workbook therefore pays one whole-workbook clone
+/// (dense workbooks pay none), so the compaction can mutate; each worksheet's
 /// column profile is computed once here and reused by the compaction pass.
 pub(super) fn xlsx_markdown(xlsx: &office_oxide::xlsx::XlsxDocument) -> String {
     let profiles: Vec<XlsxColumnProfile> = xlsx

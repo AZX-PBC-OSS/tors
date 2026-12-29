@@ -4,8 +4,8 @@
 //! reaches EOF outside a raw-text `<script>`/`<style>` element (skipping
 //! comments, attribute values, other raw-text elements, and foreign/template
 //! context), so the common case never runs a second full `html5ever`
-//! tokenization pass. Anything the probe cannot prove safe — an unterminated
-//! script/style, CDATA, or attribute-dependent foreign content — falls back to
+//! tokenization pass. Anything the probe cannot prove safe (an unterminated
+//! script/style, CDATA, or attribute-dependent foreign content) falls back to
 //! the exact WHATWG tokenizer sink.
 
 use std::borrow::Cow;
@@ -128,8 +128,8 @@ fn handle_html_start(
 /// attribute values via the shared [`scan_tag`]), comment and declaration
 /// endings, other raw-text/RCDATA elements, and the shared
 /// [`HtmlContextStack`] foreign-content/template state. It is conservative:
-/// anything unusual that could hide or alter a script/style element — CDATA,
-/// vertical-tab tag-name whitespace, or attribute-dependent foreign content —
+/// anything unusual that could hide or alter a script/style element (CDATA,
+/// vertical-tab tag-name whitespace, or attribute-dependent foreign content)
 /// returns [`ProbeOutcome::NeedsTokenizer`].
 fn probe_rawtext_eof(html: &str) -> ProbeOutcome {
     let bytes = html.as_bytes();
