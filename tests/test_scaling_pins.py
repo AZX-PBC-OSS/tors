@@ -60,7 +60,6 @@ from loop_harness import (
     min_process_cpu_ms,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
-    min_wall_ms,
     min_wall_pair_ms,
 )
 
@@ -4266,8 +4265,8 @@ class TestGroundingBatchScaling:
 # method runs an exact in-call prefix filter over sorted shingle vectors,
 # linear on a disjoint corpus and degrading to the same O(n^2) wall when
 # pairs share prefix shingles. The pin here holds that documented cost
-# CLASS: nothing WORSE than quadratic, with an explicit absolute wall
-# budget for the documented candidate-set size.
+# CLASS: nothing WORSE than quadratic, with an explicit absolute
+# calling-thread CPU budget for the documented candidate-set size.
 
 
 def _dedup_corpus(n: int) -> list:
@@ -4361,24 +4360,25 @@ class TestDedupNearDupPairSweepScaling:
         first_clean_ratio(measure, check, samples=3, label="the dedup pair-sweep class pin")
 
     @pytest.mark.timing
-    def test_documented_candidate_set_has_an_explicit_wall_budget(self) -> None:
+    def test_documented_candidate_set_has_an_explicit_cpu_budget(self) -> None:
         """The budget pin, absolute, not relative: the documented
         small-candidate-set shape (1k documents, the size the API docs
         name as the comfortable ceiling) must complete in well under a
         second for every method. On this disjoint-vocabulary corpus the
-        measured walls are ~7ms (simhash), ~10ms (the shingle method's
-        exact in-call prefix filter, its linear case), and ~20ms
-        (minhash); 2.0s is an order of magnitude over the slowest and
+        measured calling-thread CPU is ~6ms (simhash), ~9ms (the shingle
+        method's exact in-call prefix filter, its linear case), and ~19ms
+        (minhash); 2.0s is two orders of magnitude over the slowest and
         still an honest 'sub-second-scale call' contract, so a regression
-        past it is a defect, not noise."""
+        past it is a defect, not noise. Thread CPU rather than wall keeps
+        runner descheduling out of the absolute budget."""
         corpus = _dedup_corpus(1_000)
-        assert min_wall_ms(
+        assert min_thread_cpu_ms(
             lambda: tors.dedup_near_dup(corpus, method="simhash"), samples=5
         ) < 2_000.0
-        assert min_wall_ms(
+        assert min_thread_cpu_ms(
             lambda: tors.dedup_near_dup(corpus, method="shingle"), samples=5
         ) < 2_000.0
-        assert min_wall_ms(
+        assert min_thread_cpu_ms(
             lambda: tors.dedup_near_dup(corpus, method="minhash"), samples=5
         ) < 2_000.0
 
@@ -4500,15 +4500,18 @@ class TestLshCandidatesScaling:
         )
 
     @pytest.mark.timing
-    def test_documented_corpus_shape_has_an_explicit_wall_budget(self) -> None:
+    def test_documented_corpus_shape_has_an_explicit_cpu_budget(self) -> None:
         """The budget pin, absolute, not relative: the documented
         corpus-scale shape (20k signatures x 128 rows, bands=32/rows=4)
-        must complete in well under a second -- measured ~40ms of
-        hashing plus extraction. 1.0s is ~25x the measured band and
-        still pins the 'one fast pass' contract; a regression past it is
-        a defect, not noise."""
+        must complete in well under a second -- measured ~125ms of
+        calling-thread CPU (hashing plus the Python signature extraction).
+        1.0s is ~8x the measured band and still pins the 'one fast pass'
+        contract; a regression past it is a defect, not noise. Thread CPU
+        rather than wall keeps runner descheduling out of the absolute
+        budget (a loaded runner previously pushed the 5-sample wall
+        minimum past 1.2s with unchanged work)."""
         sigs = _lsh_signatures(20_000, num_perm=128)
-        assert min_wall_ms(
+        assert min_thread_cpu_ms(
             lambda: tors.lsh_candidates(sigs, bands=32, rows=4), samples=5
         ) < 1_000.0
 # --- minhash: the SuperMinHash and weighted (ICWS) engines --------------------------

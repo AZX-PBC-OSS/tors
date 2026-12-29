@@ -609,6 +609,72 @@ def _classifier_anchors(selected: tuple[str, ...]) -> reference._PreservedAnchor
     )
 
 
+def _classifier_quoted_credential_start_changes(
+    text: str,
+    abs_value_start: int,
+    raw_value_start: int,
+    frame_start: int,
+    frame: tuple[str, str],
+    credential_start: int,
+    bare_kind: str,
+    anchors: reference._PreservedAnchors,
+    memo: reference._AnchorScanMemo,
+    enclosing_wrapper: reference._QuoteFrame | None,
+) -> bool:
+    """Whether a quoted frame closing at the unknown scheme's credential
+    start is reinterpreted by the production quote scan plus wrapper clamp."""
+    kind, quote = frame
+    outcome, pos = reference._scan_auth_quote_closer(
+        text,
+        credential_start,
+        kind,
+        quote,
+        reference._bare_query_field(bare_kind),
+        memo.quote_closer,
+    )
+    if kind in ("quoted", "wrapper_quoted") or outcome in ("closed", "unclosed"):
+        frame_end = pos
+    else:
+        frame_end = len(text)
+        for break_char in ("\r", "\n"):
+            index = text.find(break_char, pos)
+            if index != -1:
+                frame_end = min(frame_end, index)
+    open_len = {
+        "quoted": 1,
+        "escaped_quoted": 2,
+        "double_escaped_quoted": 3,
+    }.get(kind)
+    frame_body_start = abs_value_start
+    if open_len is not None:
+        candidate = raw_value_start + open_len
+        if (
+            reference._value_derived_frame_open_len(text, candidate, kind, quote)
+            is not None
+        ):
+            frame_body_start = candidate
+    frame_end = reference._clamp_enclosing_wrapper_end(
+        text,
+        frame_body_start,
+        frame_start,
+        frame,
+        frame_end,
+        bare_kind,
+        anchors,
+        memo,
+        enclosing_wrapper,
+    )
+    if credential_start >= frame_end:
+        return False
+    credential = text[credential_start:frame_end]
+    return credential != "***" and _unknown_scheme_credential_proof(
+        credential,
+        0,
+        allow_nested_known=True,
+        stop_at_amp=False,
+    )
+
+
 def _has_new_non_strict_auth_behavior(
     text: str,
     rules: str | collections.abc.Sequence[str] | None = None,
@@ -661,10 +727,10 @@ def _has_new_non_strict_auth_behavior(
         (
             frame,
             value_start,
-            _raw_value_start,
+            raw_value_start,
             _key_q,
             empty_wrapper_closer,
-            _enclosing_wrapper,
+            enclosing_wrapper,
         ) = reference._auth_value_frame_at(
             text,
             name_start,
@@ -696,6 +762,7 @@ def _has_new_non_strict_auth_behavior(
         )
         if value_end < value_start:
             continue
+        abs_value_start = value_start
         value = text[value_start:value_end]
         stop_at_amp = delimiter == "=" and frame[0] == "bare"
         value_start = 0
@@ -727,12 +794,37 @@ def _has_new_non_strict_auth_behavior(
         credential_start, had_hspace = _unknown_scheme_hspace_end(
             value, scheme_end
         )
-        if not had_hspace or credential_start >= len(value):
+        if not had_hspace:
             continue
         scheme = value[value_start:scheme_end].lower()
         if scheme in _KNOWN_AUTH_SCHEMES_LOWER and not preserved_prefix:
             if scheme in ("bearer", "token", "basic") or not legacy_lane:
                 continue
+        if credential_start >= len(value):
+            if (
+                credential_start == len(value)
+                and frame[0]
+                in (
+                    "quoted",
+                    "wrapper_quoted",
+                    "escaped_quoted",
+                    "double_escaped_quoted",
+                )
+                and _classifier_quoted_credential_start_changes(
+                    text,
+                    abs_value_start,
+                    raw_value_start,
+                    name_start,
+                    frame,
+                    abs_value_start + credential_start,
+                    bare_kind,
+                    anchors,
+                    memo,
+                    enclosing_wrapper,
+                )
+            ):
+                return True
+            continue
         if _unknown_scheme_credential_proof(
             value,
             credential_start,
@@ -3113,6 +3205,7 @@ class TestHypothesisDifferential:
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
 
+    @example(pieces=["\\'", "Authorization: "])
     @example(pieces=['"Authorization": "', "Bearer", "Bearer ", '"Authorization": "'])
     @example(
         pieces=[
@@ -3499,6 +3592,7 @@ class TestHypothesisDifferential:
     @example(text='\\"Authorization: \\"Basic secret123')
     @example(text="'Authorization: 'Basic secret123")
     @example(text=r'\"Authorization\": \"CustomScheme "secret"\"')
+    @example(text='\\\\"Authorization: CustomScheme "secret""')
     @example(text="Authorization: Bearer X-Authorization: Basic secret123")
     @example(text="Authorization: Bearer Author\u0130zation: Basic secret123")
     @example(text="Authorization: Bearer Proxy-Authorization=Basic secret123")

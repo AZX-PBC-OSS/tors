@@ -9248,7 +9248,7 @@ def _value_derived_frame_open_len(
         "escaped_quoted": 2,
         "double_escaped_quoted": 3,
     }.get(kind)
-    if open_len is None or value_start < open_len:
+    if open_len is None or value_start < open_len or value_start > len(text):
         return None
     expected = {
         "quoted": quote,

@@ -1990,14 +1990,15 @@ fn folded_round_reuses_fold_on_raw_only_round_and_defers_last_stage_refold() {
 }
 
 #[test]
+#[cfg(feature = "fold")]
 fn folded_only_strict_auth_frames_do_not_suppress_raw_companions_in_divergence() {
     let mode = fold_impl::Mode::NfkcDefaultIgnorable;
     let mut late = prefix("late", &["zzz-"], 4);
     late.stage = 1;
     let redactor = with_rounds(
         vec![
-            builtin_spec("strict", "log:auth_headers_strict"),
-            builtin_spec("companion", "log:auth_headers"),
+            builtin_rule("strict", "log:auth_headers_strict"),
+            builtin_rule("companion", "log:auth_headers"),
             late,
         ],
         2,
@@ -2065,14 +2066,15 @@ fn folded_only_strict_auth_frames_do_not_suppress_raw_companions_in_divergence()
 }
 
 #[test]
+#[cfg(feature = "fold")]
 fn folded_divergence_keeps_deferred_api_key_claims() {
     let mode = fold_impl::Mode::NfkcDefaultIgnorable;
     let make_redactor = |max_rounds| {
-        let mut keys = builtin_spec("keys", "log:api_key_headers");
+        let mut keys = builtin_rule("keys", "log:api_key_headers");
         keys.allow_prefixes = vec!["sk-".to_owned()];
         keys.replace = Some(Replace::Literal("REDACTED".to_owned()));
         keys.stage = 0;
-        let mut query = builtin_spec("query", "log:uri_query_creds_extended");
+        let mut query = builtin_rule("query", "log:uri_query_creds_extended");
         query.stage = 1;
         with_rounds(vec![keys, query], max_rounds)
     };
@@ -2143,9 +2145,9 @@ fn folded_divergence_keeps_deferred_api_key_claims() {
 #[test]
 fn folded_anchor_reconciliation_stays_separate_from_raw_containment_in_divergence() {
     let mode = fold_impl::Mode::AsciiPrintable;
-    let mut auth = builtin_spec("auth", "log:auth_headers");
+    let mut auth = builtin_rule("auth", "log:auth_headers");
     auth.stage = 0;
-    let mut keys = builtin_spec("keys", "log:api_key_headers");
+    let mut keys = builtin_rule("keys", "log:api_key_headers");
     keys.stage = 1;
     let redactor = with_rounds(vec![auth, keys], 2);
     let text = "Authorization: Bearer x-api-\u{200b}key: secret123";

@@ -18150,10 +18150,8 @@ fn value_derived_frame_open_len(
         AuthValueFrame::DoubleEscapedQuoted(_) => 3,
         AuthValueFrame::WrapperQuoted(_) | AuthValueFrame::Bare { .. } => return None,
     };
-    if value_start < open_len {
-        return None;
-    }
-    let opener = &bytes[value_start - open_len..value_start];
+    let start = value_start.checked_sub(open_len)?;
+    let opener = bytes.get(start..value_start)?;
     let matches_opener = match frame {
         AuthValueFrame::Quoted(quote) => opener == [quote],
         AuthValueFrame::EscapedQuoted(quote) => opener == [b'\\', quote],
@@ -44080,6 +44078,36 @@ mod tests {
                 .all(|pair| pair[0].1 <= pair[1].0),
             "strict frames overlap: {:?}",
             frames.as_slice()
+        );
+    }
+
+    #[test]
+    fn truncated_escaped_wrapper_header_does_not_panic_or_mask() {
+        let text = "\\'Authorization: ";
+        for rules in [
+            RuleSet::DEFAULT,
+            RuleSet::AUTH_HEADERS,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+        ] {
+            assert_fixed_point(text, rules, text);
+        }
+    }
+
+    #[test]
+    fn non_strict_unknown_scheme_masks_tail_after_empty_wrapper_credential() {
+        let text = "\\\\\"Authorization: CustomScheme \"secret\"\"";
+        for rules in [
+            RuleSet::DEFAULT,
+            RuleSet::AUTH_HEADERS,
+            RuleSet::AUTH_HEADERS_EXTENDED,
+            RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_EXTENDED,
+        ] {
+            assert_fixed_point(text, rules, "\\\\\"Authorization: CustomScheme ***\"");
+        }
+        assert_fixed_point(
+            text,
+            RuleSet::AUTH_HEADERS_STRICT,
+            "\\\\\"Authorization: ***\"",
         );
     }
 

@@ -64,12 +64,12 @@ pinned in tests/test_gil_release.py.
 from __future__ import annotations
 
 import itertools
-from time import monotonic
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from loop_harness import assert_grows_within
 from reference import reference_replace_many
 from tors import find_patterns, replace_many, replace_many_masked
 
@@ -707,26 +707,6 @@ class TestReplaceManyMasked:
             replace_many_masked("abc", {"a": "b"}, mask=not_str)  # type: ignore[arg-type]
 
 
-def _min_wall_ms(n: int, *, samples: int = 3) -> float:
-    """Min-of-N wall milliseconds for the masked-splice bomb at size n
-    (one warmup call first: allocator and Aho-Corasick automaton), the
-    text and the replacement map built before the clock starts so only
-    the splice itself is timed. The minimum of several draws is the
-    uncontended cost, so a scheduling hiccup in one draw cannot fail the
-    ratio gate below; the same min-of-N discipline tests/loop_harness.py's
-    min_wall_ms carries (test_grounded_performance.py's ratio cells apply
-    it too)."""
-    text = "a" * n
-    replacements = {"a": "x" * n}
-    replace_many_masked(text, replacements, "*")
-    best = float("inf")
-    for _ in range(samples):
-        started = monotonic()
-        replace_many_masked(text, replacements, "*")
-        best = min(best, monotonic() - started)
-    return best * 1e3
-
-
 class TestReplaceManyMaskedScaling:
     """The masked splice's cost model: each value's character count is a
     per-value fact (computed once per call), and the per-match work reads
@@ -749,29 +729,35 @@ class TestReplaceManyMaskedScaling:
     @pytest.mark.timing
     def test_a_short_key_with_a_huge_value_stays_linear_in_the_input(self) -> None:
         """The ratio gate (never an absolute time): 4x the input must not
-        cost 8x the wall. The pathological shape is a one-char key over
-        an all-key text with an n-char value: n matches, each truncated
-        to one output character, so the whole call is O(n) with the
-        count hoisted; pre-fix the count ran per match
+        cost 8x the calling-thread CPU. The pathological shape is a
+        one-char key over an all-key text with an n-char value: n matches,
+        each truncated to one output character, so the whole call is O(n)
+        with the count hoisted; pre-fix the count ran per match
         (``value.chars().count()`` inside the match loop), n matches x an
         n-char value, so 4x the input is 16x the counting work: past the
         gate on arithmetic alone (a quadratic in exactly the two factors
-        the shape varies). Measured green, min of 3 after warmup, three
-        consecutive cell runs on this box, three builds of the tree:
-        3.8-4.1 ms at 100k, 15.2-16.4 ms at 400k, ratio 3.96-4.04x,
-        flat; the 8x gate sits ~2x above the linear 4x and 2x inside the
-        quadratic 16x, the log-midpoint between the two cost models."""
+        the shape varies). Measured green on calling-thread CPU over 5
+        draws: ~1.0ms at 100k, ~4.9ms at 400k, ratio ~4.7x; the 8x gate
+        sits ~1.7x above the linear 4x and 2x inside the quadratic 16x,
+        the log-midpoint between the two cost models."""
         # The in-cell verdict, the shape the timer runs: every match
         # splices exactly one character, so the whole text comes back
         # masked (the anchor above pins the same rule on mixed text).
         assert replace_many_masked("a" * 100_000, {"a": "x" * 100_000}, "*") == "x" * 100_000
-        small = _min_wall_ms(100_000)
-        big = _min_wall_ms(400_000)
-        ratio = big / max(small, 1e-9)
-        assert ratio < 8, (
-            f"4x the input cost {ratio:.1f}x the wall ({big:.1f}ms vs "
-            f"{small:.1f}ms, min of 3 each): the masked splice is paying "
-            "per-match work that scales with the value length"
+        small_text = "a" * 100_000
+        small_replacements = {"a": "x" * 100_000}
+        large_text = "a" * 400_000
+        large_replacements = {"a": "x" * 400_000}
+        assert_grows_within(
+            lambda: replace_many_masked(small_text, small_replacements, "*"),
+            lambda: replace_many_masked(large_text, large_replacements, "*"),
+            allowed=8.0,
+            label="the masked splice scaling pin",
+            claim=(
+                "the masked splice is paying per-match work that scales "
+                "with the value length"
+            ),
+            samples=5,
         )
 
 

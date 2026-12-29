@@ -12007,9 +12007,10 @@ pins hold. It builds and drops that posting map inside the call — no
 persistent index, and never an approximate LSH band. All three hold
 O(total input) of per-text state; the LSH banding table a corpus-scale
 pipeline builds on these signatures is caller state — docs/design.md's
-scope cut, the same boundary `bm25_rank` sits on. The worst-case wall is
-pinned with an explicit budget in `tests/test_scaling_pins.py` and
-benchmarked at n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of
+scope cut, the same boundary `bm25_rank` sits on. The documented
+candidate-set shape has an explicit calling-thread CPU budget in
+`tests/test_scaling_pins.py`, and the methods are benchmarked at
+n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of
 thousands of candidates, generate candidates from `minhash_signature`
 output with `lsh_candidates` and score them here.
 
