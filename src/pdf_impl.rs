@@ -5764,6 +5764,29 @@ fn filter_name(filter: &PdfFilter) -> String {
     }
 }
 
+/// The chain classification the decode routes on, matched on the TYPED
+/// `PdfFilter` variants (no intermediate name strings). Exactness: the
+/// engine's `PdfFilter::from_name` normalizes every known spelling —
+/// abbreviations included (`DCT`, `CCF`, `AHx`) — into the typed
+/// variants, so a known filter never arrives as `Other`; `Other`
+/// carries only unknown names and keeps its raw spelling for the
+/// output list ([`filter_name`]).
+///
+/// A DCT filter anywhere in the chain (the engine's container rule).
+fn chain_has_dct(chain: &[PdfFilter]) -> bool {
+    chain.iter().any(|f| matches!(f, PdfFilter::DCTDecode))
+}
+
+/// A bare `[/JPXDecode]` chain — one JPX filter, nothing else.
+fn chain_is_bare_jpx(chain: &[PdfFilter]) -> bool {
+    matches!(chain, [PdfFilter::JPXDecode])
+}
+
+/// A CCITT filter anywhere in the chain (the packed-bit estimate).
+fn chain_is_ccitt(chain: &[PdfFilter]) -> bool {
+    chain.iter().any(|f| matches!(f, PdfFilter::CCITTFaxDecode))
+}
+
 /// The resolved color space's stable spelled name
 /// ([`PageImageEntry::color_space`]).
 fn color_space_name(color_space: &ColorSpace) -> String {
@@ -5842,18 +5865,17 @@ fn sniff_jpx_container(bytes: &[u8]) -> Option<ContainerFormat> {
 /// (a wrapping `u64` multiply would wrap 2^31² CMYK to ≈0 and serve the
 /// decode unchecked).
 fn decode_estimate(handle: &PdfImageHandle<'_>) -> u64 {
-    let filters: Vec<String> = handle.filter_chain.iter().map(filter_name).collect();
+    let chain = &handle.filter_chain;
     // DCT anywhere: the decode returns the container, never pixels.
-    if filters.iter().any(|name| name == "DCTDecode") {
+    if chain_has_dct(chain) {
         return handle.byte_size_compressed;
     }
     // Bare JPX: the container path's cost is the stream itself.
-    if filters.len() == 1 && filters[0] == "JPXDecode" {
+    if chain_is_bare_jpx(chain) {
         return handle.byte_size_compressed;
     }
     let dims = u64::from(handle.width.max(1)).saturating_mul(u64::from(handle.height.max(1)));
-    let is_ccitt = filters.iter().any(|name| name == "CCITTFaxDecode");
-    if is_ccitt {
+    if chain_is_ccitt(chain) {
         // Stays packed: 1-bit fax samples, the packed-bit estimate.
         return dims.div_ceil(8);
     }
@@ -5946,6 +5968,20 @@ fn actual_size_cap(actual: u64, max_image_bytes: u64, spent: u64) -> Option<Imag
     None
 }
 
+/// One handle's decode, the caps' labour behind [`page_images`]: the
+/// containers-only selection, the chain-aware estimate against both
+/// caps, the decode itself, and the same caps on the ACTUAL output
+/// before the bytes are served ([`actual_size_cap`]).
+///
+/// Memory shape: the pinned pdf_oxide 0.3.78 serves a decode only by
+/// borrow — `PdfImage::data(&self) -> &ImageData` (the `data` field is
+/// private; no owned accessor exists within this repository's MSRV) —
+/// so the decoded buffer is CLONED into the payload and one decode
+/// transiently peaks at twice that image's decoded size (the engine's
+/// buffer and the copy coexist for the clone). The decoded `PdfImage`
+/// is dropped with the match arm — the shortest hold the borrow-only
+/// API allows — and both caps refuse on actuals BEFORE the clone runs,
+/// so an over-cap decode never pays it.
 fn image_bytes_for(
     handle: &PdfImageHandle<'_>,
     doc: &PdfDocument,
@@ -5953,9 +5989,9 @@ fn image_bytes_for(
     max_image_bytes: u64,
     spent: &mut u64,
 ) -> ImageBytes {
-    let filters: Vec<String> = handle.filter_chain.iter().map(filter_name).collect();
-    let has_dct = filters.iter().any(|name| name == "DCTDecode");
-    let bare_jpx = filters.len() == 1 && filters[0] == "JPXDecode";
+    let chain = &handle.filter_chain;
+    let has_dct = chain_has_dct(chain);
+    let bare_jpx = chain_is_bare_jpx(chain);
     // The containers-only selection: images whose chain the engine
     // classifies as a container (DCT anywhere — the engine's has_dct
     // rule) or a bare JPX stream; the rest keep `NotRequested` (the
@@ -5996,11 +6032,17 @@ fn image_bytes_for(
                 }
                 *spent = spent.saturating_add(bytes.len() as u64);
                 ImageBytes::Container {
+                    // The container copy — the arm's last use of the
+                    // decoded image, released with the arm (the peak
+                    // note at this function's doc).
                     bytes: bytes.clone(),
                     container: ContainerFormat::Jpeg,
                 }
             }
             ImageData::Raw { pixels, format } => {
+                // The refusal fires on the decode's ACTUAL bytes BEFORE
+                // the buffer copy: an over-cap decode is refused typed
+                // and the clone never runs.
                 if let Some(cap) = actual_size_cap(pixels.len() as u64, max_image_bytes, *spent) {
                     return ImageBytes::Error(cap);
                 }
@@ -6019,7 +6061,6 @@ fn image_bytes_for(
                     image.color_space().components()
                 };
                 ImageBytes::Raw {
-                    pixels: pixels.clone(),
                     width_px: image.width(),
                     height_px: image.height(),
                     components: u8::try_from(components).unwrap_or(u8::MAX),
@@ -6029,6 +6070,11 @@ fn image_bytes_for(
                     decode_folded_in: image.decode_folded_in(),
                     icc: image.icc_profile().is_some(),
                     ccitt: image.ccitt_params().cloned(),
+                    // The buffer copy — the arm's LAST use of the decoded
+                    // image, released with the arm (the shortest hold the
+                    // borrow-only upstream API allows; the peak note at
+                    // this function's doc).
+                    pixels: pixels.clone(),
                 }
             }
         },
@@ -6112,9 +6158,16 @@ fn image_bytes_for(
 /// `SizeCap{scope, limit, needed}` — refused, never truncated. The call
 /// budget is a budget checked at decode time: an under-estimated chain
 /// can push the call past it by at most one image's inflation (that
-/// entry refuses, scope `Call`; entries already served stand).
-/// `max_image_bytes` overrides the per-image ceiling; raising it past
-/// the engine's env-read `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/
+/// entry refuses, scope `Call`; entries already served stand). The caps
+/// bind the SERVED bytes, not the decode's transient peak: the pinned
+/// pdf_oxide serves a decode only by borrow (no owned accessor), so
+/// serving a decoded image clones its buffer into the payload and
+/// transiently peaks at twice the decoded size — with the default
+/// per-image cap, up to ~768 MiB (256 MiB already served plus the last
+/// image's 256 MiB decoded buffer and its 256 MiB copy).
+/// `max_image_bytes` overrides the per-image ceiling, and raising it can
+/// increase that peak; raising it past the engine's env-read
+/// `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/
 /// Indexed ceilings it governs) cannot make the ENGINE decode more — the
 /// over-ceiling refusal just moves into the engine's own error.
 ///
@@ -14627,6 +14680,226 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The chain classification routes on the TYPED `PdfFilter` variants
+    /// (no name strings built), and the output `filters` list keeps the
+    /// single `filter_name` pass's spelled names — per chain shape:
+    /// a DCT filter anywhere (bare, behind Flate, or spelled with the
+    /// `/DCT` abbreviation) is the engine's container with the STORED
+    /// bytes' estimate; a bare JPX stream is the sniffed container; a
+    /// JPX filter behind Flate is NOT a container (`not_requested` —
+    /// the chain is not bare); a CCITT filter stays packed (the
+    /// dims÷8 estimate); an unknown filter is no container and follows
+    /// the generic component arithmetic. Every chain's output list is
+    /// pinned verbatim.
+    #[test]
+    fn images_filter_chain_classification_matches_typed_variants() {
+        // DCT: the container arm; the estimate is the STORED size —
+        // /Length 4 refuses (pre-decode) with needed 4 under an override
+        // below it.
+        let dct_dict = "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
+         /ColorSpace /DeviceRGB /BitsPerComponent 8";
+        let container = b"\xFF\xD8\xFF\xE0";
+        let dct_pdf = images_pdf(
+            "q 100 0 0 100 50 600 cm /Im1 Do Q",
+            "",
+            &[image_xobject(
+                &format!("{dct_dict} /Filter /DCTDecode"),
+                container,
+            )],
+        );
+        let entry = first_image(dct_pdf.clone(), ImageDecode::Container);
+        assert_eq!(entry.filters, ["DCTDecode"]);
+        assert!(matches!(
+            entry.data,
+            ImageBytes::Container {
+                container: ContainerFormat::Jpeg,
+                ..
+            }
+        ));
+        let entry = page_images(dct_pdf, None, None, "pdf", ImageDecode::Container, Some(3))
+            .unwrap()
+            .remove(0)
+            .images
+            .remove(0);
+        match &entry.data {
+            ImageBytes::Error(ImageDataError::SizeCap {
+                scope,
+                limit_bytes,
+                needed_bytes,
+            }) => {
+                assert_eq!(*scope, CapScope::Image);
+                assert_eq!(*limit_bytes, 3);
+                assert_eq!(*needed_bytes, 4, "the STORED size, the DCT arm's estimate");
+            }
+            other => panic!("expected the DCT estimate's SizeCap, got {other:?}"),
+        }
+        // The /DCT abbreviation normalizes into the typed variant: the
+        // output list spells the canonical name (a known filter never
+        // arrives as `Other`), and the container selection admits the
+        // chain (has_dct via the typed variant). The SERVED arm is the
+        // engine's own decode answer: pdf_oxide's extractor has_dct reads
+        // the RAW /Filter names while only the handle chain normalizes,
+        // so an abbreviated stream is not the engine's container
+        // shortcut — this pinned build's decode answers Raw.
+        let entry = first_image(
+            images_pdf(
+                "q 100 0 0 100 50 600 cm /Im1 Do Q",
+                "",
+                &[image_xobject(
+                    &format!("{dct_dict} /Filter /DCT"),
+                    container,
+                )],
+            ),
+            ImageDecode::Container,
+        );
+        assert_eq!(entry.filters, ["DCTDecode"], "the canonical spelling");
+        assert!(matches!(entry.data, ImageBytes::Raw { .. }));
+        // Flate→DCT: still the DCT-anywhere container arm, the chain
+        // spelled in order.
+        let entry = first_image(
+            images_pdf(
+                "q 100 0 0 100 50 600 cm /Im1 Do Q",
+                "",
+                &[image_xobject(
+                    &format!("{dct_dict} /Filter [/FlateDecode /DCTDecode]"),
+                    &zlib_flow(container),
+                )],
+            ),
+            ImageDecode::Container,
+        );
+        assert_eq!(entry.filters, ["FlateDecode", "DCTDecode"]);
+        assert!(matches!(
+            entry.data,
+            ImageBytes::Container {
+                container: ContainerFormat::Jpeg,
+                ..
+            }
+        ));
+        // Bare JPX: the sniffed container arm.
+        let entry = first_image(
+            images_pdf(
+                "q 100 0 0 100 50 600 cm /Im1 Do Q",
+                "",
+                &[image_xobject(
+                    &format!("{dct_dict} /Filter /JPXDecode"),
+                    &jp2_signature_bytes(),
+                )],
+            ),
+            ImageDecode::Container,
+        );
+        assert_eq!(entry.filters, ["JPXDecode"]);
+        assert!(matches!(
+            entry.data,
+            ImageBytes::Container {
+                container: ContainerFormat::Jp2,
+                ..
+            }
+        ));
+        // JPX behind Flate: NOT a container (the chain is not bare) —
+        // `not_requested`, the filters list saying why.
+        let entry = first_image(
+            images_pdf(
+                "q 100 0 0 100 50 600 cm /Im1 Do Q",
+                "",
+                &[image_xobject(
+                    &format!("{dct_dict} /Filter [/FlateDecode /JPXDecode]"),
+                    &zlib_flow(&jp2_signature_bytes()),
+                )],
+            ),
+            ImageDecode::Container,
+        );
+        assert_eq!(entry.filters, ["FlateDecode", "JPXDecode"]);
+        assert_eq!(entry.data, ImageBytes::NotRequested);
+        // CCITT: no container arm at all — `not_requested` in container
+        // mode; in pixels mode the packed-bit estimate (64 bits ÷ 8 = 8)
+        // refuses BEFORE the labour under an override below it.
+        let ccitt_dict = "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
+         /ColorSpace /DeviceGray /BitsPerComponent 1 \
+         /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 8 /Rows 8 >>";
+        let ccitt_payload: &[u8] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08";
+        let ccitt_pdf = images_pdf(
+            "q 100 0 0 100 50 600 cm /Im1 Do Q",
+            "",
+            &[image_xobject(ccitt_dict, ccitt_payload)],
+        );
+        let entry = first_image(ccitt_pdf.clone(), ImageDecode::Container);
+        assert_eq!(entry.filters, ["CCITTFaxDecode"]);
+        assert_eq!(entry.data, ImageBytes::NotRequested);
+        let entry = page_images(
+            ccitt_pdf.clone(),
+            None,
+            None,
+            "pdf",
+            ImageDecode::Pixels,
+            Some(7),
+        )
+        .unwrap()
+        .remove(0)
+        .images
+        .remove(0);
+        match &entry.data {
+            ImageBytes::Error(ImageDataError::SizeCap {
+                scope,
+                limit_bytes,
+                needed_bytes,
+            }) => {
+                assert_eq!(*scope, CapScope::Image);
+                assert_eq!(*limit_bytes, 7);
+                assert_eq!(*needed_bytes, 8, "the packed-bit estimate, dims ÷ 8");
+            }
+            other => panic!("expected the CCITT estimate's SizeCap, got {other:?}"),
+        }
+        // The override AT the estimate (8) admits the pre-decode check;
+        // the decode returns the packed stream VERBATIM (9 bytes) and
+        // the post-decode ACTUAL check refuses BEFORE the buffer copy —
+        // the over-cap decode's bytes never enter the payload.
+        let entry = page_images(ccitt_pdf, None, None, "pdf", ImageDecode::Pixels, Some(8))
+            .unwrap()
+            .remove(0)
+            .images
+            .remove(0);
+        match &entry.data {
+            ImageBytes::Error(ImageDataError::SizeCap {
+                scope,
+                limit_bytes,
+                needed_bytes,
+            }) => {
+                assert_eq!(*scope, CapScope::Image);
+                assert_eq!(*limit_bytes, 8);
+                assert_eq!(*needed_bytes, 9, "the ACTUAL packed bytes, post-decode");
+            }
+            other => panic!("expected the post-decode actual's SizeCap, got {other:?}"),
+        }
+        // An unknown filter: no container arm, the raw spelling kept for
+        // the output list, and the generic component arithmetic's exact
+        // product (20000² × 3) refused — not a DCT/JPX/CCITT estimate.
+        let unknown_pdf = images_pdf(
+            "q 100 0 0 100 50 600 cm /Im1 Do Q",
+            "",
+            &[image_xobject(
+                "/Type /XObject /Subtype /Image /Width 20000 /Height 20000 \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FooBarDecode",
+                b"\x00\x01\x02",
+            )],
+        );
+        let entry = first_image(unknown_pdf.clone(), ImageDecode::Container);
+        assert_eq!(entry.filters, ["FooBarDecode"]);
+        assert_eq!(entry.data, ImageBytes::NotRequested);
+        let entry = first_image(unknown_pdf, ImageDecode::Pixels);
+        match &entry.data {
+            ImageBytes::Error(ImageDataError::SizeCap {
+                scope,
+                limit_bytes,
+                needed_bytes,
+            }) => {
+                assert_eq!(*scope, CapScope::Image);
+                assert_eq!(*limit_bytes, DEFAULT_MAX_IMAGE_BYTES);
+                assert_eq!(*needed_bytes, 20_000u64 * 20_000 * 3);
+            }
+            other => panic!("expected the generic arithmetic's SizeCap, got {other:?}"),
+        }
     }
 
     /// The call budget is a decode-time budget on ACTUALS: the pure

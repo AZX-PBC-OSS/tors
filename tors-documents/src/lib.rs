@@ -3526,8 +3526,15 @@ impl PageTables {
 /// checked before each decode, actuals accumulated after), the over-cap
 /// image a typed `size_cap` entry (`scope: "image" | "call"`,
 /// `limit_bytes`, `needed_bytes`) — refused, never truncated.
-/// `max_image_bytes=` overrides the per-image ceiling; raising it past the
-/// engine's env-read `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/Indexed
+/// The caps bind the served bytes, not the decode's transient peak:
+/// the pinned pdf_oxide serves a decode only by borrow (no owned
+/// accessor), so serving a decoded image copies its buffer into the
+/// payload and transiently peaks at twice the decoded size — with the
+/// default per-image cap, up to ~768 MiB (256 MiB already served plus the
+/// last image's 256 MiB decoded buffer and its 256 MiB copy).
+/// `max_image_bytes=` overrides the per-image ceiling, and raising it can
+/// increase that peak; raising it past the engine's env-read
+/// `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/Indexed
 /// ceilings it governs) cannot make the engine decode more — the
 /// over-ceiling refusal moves into the engine's own error.
 ///

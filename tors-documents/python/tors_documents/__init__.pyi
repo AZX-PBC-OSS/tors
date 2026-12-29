@@ -1777,7 +1777,14 @@ def page_images(
     ``needed_bytes``) — refused, never truncated; ``max_image_bytes=``
     overrides the per-image ceiling (raising it past the engine's
     env-read ``PDF_OXIDE_MAX_DECOMPRESS_MB`` cannot make the ENGINE
-    decode more). Honesty: an image with missing/non-positive
+    decode more). The caps bind the served bytes, not the decode's
+    transient peak: the PDF engine serves a decode only by borrow (no
+    owned accessor), so serving a decoded image copies its buffer into
+    the payload and transiently peaks at twice the decoded size — with
+    the default per-image cap, up to ~768 MiB (256 MiB already
+    served plus the last image's 256 MiB decoded buffer and its 256 MiB
+    copy). Raising ``max_image_bytes`` can increase this peak.
+    Honesty: an image with missing/non-positive
     /Width-/Height yields NO handle (this surface cannot see it); a
     missing/unparseable /ColorSpace reports ``DeviceRGB`` with
     ``color_space_declared`` False; a non-budget Form-subtree error is dropped

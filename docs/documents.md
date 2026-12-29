@@ -1600,6 +1600,12 @@ call past it by at most one image's inflation (that entry refuses, scope
 `call`; entries already served stand); `max_image_bytes=`
 overrides the per-image ceiling (raising it past the engine's env-read
 `PDF_OXIDE_MAX_DECOMPRESS_MB` cannot make the ENGINE decode more). The
+caps bind the served bytes, not the decode's transient peak: the PDF
+engine serves a decode only by borrow (no owned accessor), so serving a
+decoded image copies its buffer into the payload and transiently peaks at
+twice the decoded size — with the default per-image cap, up to ~768 MiB
+(256 MiB already served plus the last image's 256 MiB decoded buffer and
+its 256 MiB copy). Raising `max_image_bytes` can increase this peak. The
 payload describes itself (`components`/`bpc` are the buffer's stride;
 `pixel_format` is a display tag that can lie; `samples_are_raw` TRUE is the
 common case — "nothing transformed this buffer", never "undecoded"; `ccitt`
