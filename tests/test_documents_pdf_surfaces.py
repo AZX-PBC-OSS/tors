@@ -43,8 +43,10 @@ from documents import (
     generate_pdf_layout_article,
     generate_pdf_layout_bullets,
     generate_pdf_layout_columns,
+    generate_pdf_layout_dangling_mediabox,
     generate_pdf_layout_grid,
     generate_pdf_layout_margin_stamp_beside_prose,
+    generate_pdf_layout_missing_mediabox,
     generate_pdf_layout_paragraph_flow,
     generate_pdf_layout_prose_and_table,
     generate_pdf_layout_rail,
@@ -53,10 +55,14 @@ from documents import (
     generate_pdf_layout_title_beside_sideways_table,
     generate_pdf_layout_wide_schedule,
     generate_pdf_layout_wrapped_table,
+    generate_pdf_layout_zero_mediabox,
     generate_pdf_mixed,
     generate_pdf_pages,
     generate_pdf_scanned_pages,
     generate_pdf_table_ruled,
+    generate_pdf_table_sideways_ruled,
+    generate_pdf_table_symmetric,
+    generate_pdf_table_text_only,
     generate_pdf_two_page,
     generate_pdf_zero_pages,
     materialize_engine,
@@ -3544,3 +3550,116 @@ class TestAssembledPdfInspectionDocument:
             assert page_text == expected_page_text
 
         asyncio.run(scenario())
+
+
+class TestAssembledPdfSurfaceParity:
+    """Assembled end-to-end parity across the standalone entries and the
+    reusable handle: the page_tables frame-coherence gate over every rotation
+    class, and the per-surface degenerate/unreadable geometry policies."""
+
+    def test_page_tables_rotation_parity_on_standalone_and_handle(self) -> None:
+        cases = (
+            ("ruled-rot0", generate_pdf_table_ruled(), 0, False, [["A", "B", "C", "D"]]),
+            (
+                "ruled-rot90",
+                generate_pdf_table_ruled(rotate=90),
+                90,
+                False,
+                [["A", "B", "C", "D"]],
+            ),
+            ("ruled-rot180", generate_pdf_table_ruled(rotate=180), 180, True, []),
+            ("symmetric-rot180", generate_pdf_table_symmetric(rotate=180), 180, True, []),
+            (
+                "sideways-ruled-rot90",
+                generate_pdf_table_sideways_ruled(90),
+                90,
+                True,
+                [],
+            ),
+            (
+                "text-only-rot90",
+                generate_pdf_table_text_only(rotate=90),
+                90,
+                False,
+                [["Region", "Value", "North", "120", "South", "340", "East", "560"]],
+            ),
+            (
+                "text-only-rot180",
+                generate_pdf_table_text_only(rotate=180),
+                180,
+                False,
+                [["560", "East", "340", "South", "120", "North", "Value", "Region"]],
+            ),
+            (
+                "text-only-rot270",
+                generate_pdf_table_text_only(rotate=270),
+                270,
+                False,
+                [["Region", "Value", "North", "120", "South", "340", "East", "560"]],
+            ),
+        )
+        for label, data, rotation, refused, table_cells in cases:
+            standalone = page_tables(data=data)
+            assert len(standalone) == 1, label
+            entry = standalone[0]
+            assert entry.geometry is not None and entry.geometry.rotation == rotation, label
+            assert entry.tables_refused is refused, label
+            assert [
+                [cell.text for row in table.rows for cell in row.cells]
+                for table in entry.tables
+            ] == table_cells, label
+            with PdfDocument.open(data=data) as doc:
+                assert doc.page_tables() == standalone, label
+
+    def test_degenerate_and_unreadable_geometry_policies_stay_distinct(self) -> None:
+        """A valid degenerate MediaBox answers geometry None on every surface
+        while page_images still enumerates and decodes its image; a missing or
+        dangling MediaBox fails closed only on page_layout while the other
+        surfaces collapse to None/empty entries. The handle's five reads match
+        their standalone twins exactly in both classes."""
+        degenerate = generate_pdf_layout_zero_mediabox()
+        assert page_geometry(data=degenerate) == [None]
+        layout = page_layout(data=degenerate)[0]
+        assert layout.geometry is None
+        assert (layout.spans, layout.lines, layout.images) == ([], [], [])
+        tables = page_tables(data=degenerate)[0]
+        assert (tables.geometry, tables.tables, tables.tables_refused) == (None, [], False)
+        chars = page_text_chars(data=degenerate)[0]
+        assert (chars.geometry, chars.chars) == (None, [])
+        images = page_images(data=degenerate, decode="pixels")[0]
+        assert images.geometry is None
+        assert len(images.images) == 1
+        image = images.images[0]
+        assert image.bbox is None
+        assert image.data.kind == "raw" and image.data.pixels == b"\xff\x00\x00"
+        with PdfDocument.open(data=degenerate) as doc:
+            assert doc.page_geometry() == page_geometry(data=degenerate)
+            assert doc.page_layout() == page_layout(data=degenerate)
+            assert doc.page_tables() == page_tables(data=degenerate)
+            assert doc.page_images(decode="pixels") == [images]
+            assert doc.page_text_chars() == page_text_chars(data=degenerate)
+
+        for fixture in (
+            generate_pdf_layout_missing_mediabox(),
+            generate_pdf_layout_dangling_mediabox(),
+        ):
+            assert page_geometry(data=fixture) == [None]
+            with pytest.raises(ValueError, match=r"page 0 \(media box\)"):
+                page_layout(data=fixture)
+            missing_tables = page_tables(data=fixture)[0]
+            assert (
+                missing_tables.geometry,
+                missing_tables.tables,
+                missing_tables.tables_refused,
+            ) == (None, [], False)
+            missing_chars = page_text_chars(data=fixture)[0]
+            assert (missing_chars.geometry, missing_chars.chars) == (None, [])
+            missing_images = page_images(data=fixture)[0]
+            assert (missing_images.geometry, missing_images.images) == (None, [])
+            with PdfDocument.open(data=fixture) as doc:
+                assert doc.page_geometry() == page_geometry(data=fixture)
+                with pytest.raises(ValueError, match=r"page 0 \(media box\)"):
+                    doc.page_layout()
+                assert doc.page_tables() == page_tables(data=fixture)
+                assert doc.page_images() == page_images(data=fixture)
+                assert doc.page_text_chars() == page_text_chars(data=fixture)

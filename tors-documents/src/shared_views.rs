@@ -18,8 +18,8 @@
 //!
 //! Getters then clone handles or copy plain values instead of payloads. A leaf
 //! that needs no separate sharing is the core type itself, held as
-//! `Arc<CoreType>` or stored by value when it is small and `Copy`, so the
-//! mirrors stay a container-only concern.
+//! `Arc<CoreType>` or stored by value when it is small and has no owned heap
+//! payload, so the mirrors stay a container-only concern.
 //!
 //! The trade is one shared-count header (and one allocator rounding) per shared
 //! leaf, paid once here instead of a payload copy per attribute access: container
@@ -108,6 +108,205 @@ impl From<pdf_impl::PageImageEntry> for SharedImageEntry {
             filters: shared_strs(entry.filters),
             is_inline: entry.is_inline,
             data: Arc::new(entry.data),
+        }
+    }
+}
+
+/// One `page_layout` text span: [`pdf_impl::LayoutSpan`] with its owned
+/// strings shared and its scalar evidence copied.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedLayoutSpan {
+    pub(crate) text: Arc<str>,
+    pub(crate) bbox: (f32, f32, f32, f32),
+    pub(crate) font_size: f32,
+    pub(crate) font_name: Arc<str>,
+    pub(crate) is_bold: bool,
+    pub(crate) is_italic: bool,
+    pub(crate) rotation_degrees: f32,
+    pub(crate) is_artifact: bool,
+}
+
+impl From<pdf_impl::LayoutSpan> for SharedLayoutSpan {
+    fn from(span: pdf_impl::LayoutSpan) -> Self {
+        Self {
+            text: Arc::from(span.text),
+            bbox: span.bbox,
+            font_size: span.font_size,
+            font_name: Arc::from(span.font_name),
+            is_bold: span.is_bold,
+            is_italic: span.is_italic,
+            rotation_degrees: span.rotation_degrees,
+            is_artifact: span.is_artifact,
+        }
+    }
+}
+
+/// One word inside a [`SharedLayoutLine`]: [`pdf_impl::LayoutWord`] with its
+/// text shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedLayoutWord {
+    pub(crate) text: Arc<str>,
+    pub(crate) bbox: (f32, f32, f32, f32),
+}
+
+impl From<pdf_impl::LayoutWord> for SharedLayoutWord {
+    fn from(word: pdf_impl::LayoutWord) -> Self {
+        Self {
+            text: Arc::from(word.text),
+            bbox: word.bbox,
+        }
+    }
+}
+
+/// One `page_layout` text line: [`pdf_impl::LayoutLine`] with its text and
+/// words each independently shared, so retaining one word never retains its
+/// line or sibling words.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedLayoutLine {
+    pub(crate) text: Arc<str>,
+    pub(crate) bbox: (f32, f32, f32, f32),
+    pub(crate) words: Arc<[Arc<SharedLayoutWord>]>,
+}
+
+impl From<pdf_impl::LayoutLine> for SharedLayoutLine {
+    fn from(line: pdf_impl::LayoutLine) -> Self {
+        Self {
+            text: Arc::from(line.text),
+            bbox: line.bbox,
+            words: shared_leaves(line.words.into_iter().map(SharedLayoutWord::from)),
+        }
+    }
+}
+
+/// One analyzed `page_layout` entry: [`pdf_impl::AnalyzedPageLayout`] with its
+/// format, spans, lines, and visual order independently shared and its image
+/// boxes plain values.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPageLayout {
+    pub(crate) page_index: usize,
+    pub(crate) format: Arc<str>,
+    pub(crate) geometry: Option<pdf_impl::PageBox>,
+    pub(crate) spans: Arc<[Arc<SharedLayoutSpan>]>,
+    pub(crate) lines: Arc<[Arc<SharedLayoutLine>]>,
+    pub(crate) images: Arc<[pdf_impl::LayoutImage]>,
+    pub(crate) columns: Option<pdf_impl::ColumnLayout>,
+    pub(crate) visual_order: Option<Arc<[usize]>>,
+}
+
+impl From<pdf_impl::AnalyzedPageLayout> for SharedPageLayout {
+    fn from(entry: pdf_impl::AnalyzedPageLayout) -> Self {
+        let layout = entry.layout;
+        Self {
+            page_index: layout.page_index,
+            format: Arc::from(layout.format),
+            geometry: layout.geometry,
+            spans: shared_leaves(layout.spans.into_iter().map(SharedLayoutSpan::from)),
+            lines: shared_leaves(layout.lines.into_iter().map(SharedLayoutLine::from)),
+            images: layout.images.into(),
+            columns: entry.columns,
+            visual_order: entry.visual_order.map(Arc::from),
+        }
+    }
+}
+
+/// One cell in a [`SharedRow`]: [`pdf_impl::Cell`] with its text shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedCell {
+    pub(crate) text: Arc<str>,
+    pub(crate) bbox: Option<(f32, f32, f32, f32)>,
+    pub(crate) colspan: u32,
+    pub(crate) rowspan: u32,
+}
+
+impl From<pdf_impl::Cell> for SharedCell {
+    fn from(cell: pdf_impl::Cell) -> Self {
+        Self {
+            text: Arc::from(cell.text),
+            bbox: cell.bbox,
+            colspan: cell.colspan,
+            rowspan: cell.rowspan,
+        }
+    }
+}
+
+/// One row in a [`SharedTable`]: [`pdf_impl::Row`] with its cells shared
+/// element-wise, so retaining one cell never retains its row or siblings.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedRow {
+    pub(crate) cells: Arc<[Arc<SharedCell>]>,
+    pub(crate) is_header: bool,
+}
+
+impl From<pdf_impl::Row> for SharedRow {
+    fn from(row: pdf_impl::Row) -> Self {
+        Self {
+            cells: shared_leaves(row.cells.into_iter().map(SharedCell::from)),
+            is_header: row.is_header,
+        }
+    }
+}
+
+/// One detected table: [`pdf_impl::TableEntry`] with its rows shared
+/// element-wise, so retaining one row never retains its table or siblings.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedTable {
+    pub(crate) rows: Arc<[Arc<SharedRow>]>,
+    pub(crate) has_header: bool,
+    pub(crate) col_count: usize,
+    pub(crate) bbox: Option<(f32, f32, f32, f32)>,
+}
+
+impl From<pdf_impl::TableEntry> for SharedTable {
+    fn from(table: pdf_impl::TableEntry) -> Self {
+        Self {
+            rows: shared_leaves(table.rows.into_iter().map(SharedRow::from)),
+            has_header: table.has_header,
+            col_count: table.col_count,
+            bbox: table.bbox,
+        }
+    }
+}
+
+/// One `page_tables` entry: [`pdf_impl::PageTablesData`] with its format and
+/// tables independently shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPageTables {
+    pub(crate) page_index: usize,
+    pub(crate) format: Arc<str>,
+    pub(crate) geometry: Option<pdf_impl::PageBox>,
+    pub(crate) tables: Arc<[Arc<SharedTable>]>,
+    pub(crate) tables_refused: bool,
+}
+
+impl From<pdf_impl::PageTablesData> for SharedPageTables {
+    fn from(entry: pdf_impl::PageTablesData) -> Self {
+        Self {
+            page_index: entry.page_index,
+            format: Arc::from(entry.format),
+            geometry: entry.geometry,
+            tables: shared_leaves(entry.tables.into_iter().map(SharedTable::from)),
+            tables_refused: entry.tables_refused,
+        }
+    }
+}
+
+/// One `page_text_chars` entry: [`pdf_impl::PageCharsData`] with its format
+/// shared and its plain char leaves a shared slice.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPageCharsData {
+    pub(crate) page_index: usize,
+    pub(crate) format: Arc<str>,
+    pub(crate) geometry: Option<pdf_impl::PageBox>,
+    pub(crate) chars: Arc<[pdf_impl::TextCharBox]>,
+}
+
+impl From<pdf_impl::PageCharsData> for SharedPageCharsData {
+    fn from(entry: pdf_impl::PageCharsData) -> Self {
+        Self {
+            page_index: entry.page_index,
+            format: Arc::from(entry.format),
+            geometry: entry.geometry,
+            chars: entry.chars.into(),
         }
     }
 }
@@ -1118,23 +1317,14 @@ mod tests {
         ));
     }
 
-    fn form_pdf() -> Vec<u8> {
-        let objects: [&[u8]; 7] = [
-            b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
-            b"<< /Fields [5 0 R] >>",
-            b"<< /T (f) /FT /Tx /V (secret) /Kids [6 0 R 7 0 R] >>",
-            b"<< /Rect [0 0 10 10] /P 3 0 R >>",
-            b"<< /Rect [0 0 20 20] /P 3 0 R >>",
-        ];
+    fn pdf_from_objects<T: AsRef<[u8]>>(objects: &[T]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.4\n");
         let mut offsets = vec![0usize];
         for (number, body) in objects.iter().enumerate() {
             offsets.push(out.len());
             out.extend_from_slice(format!("{} 0 obj\n", number + 1).as_bytes());
-            out.extend_from_slice(body);
+            out.extend_from_slice(body.as_ref());
             out.extend_from_slice(b"\nendobj\n");
         }
         let xref_at = out.len();
@@ -1151,6 +1341,19 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    fn form_pdf() -> Vec<u8> {
+        let objects: [&[u8]; 7] = [
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Fields [5 0 R] >>",
+            b"<< /T (f) /FT /Tx /V (secret) /Kids [6 0 R 7 0 R] >>",
+            b"<< /Rect [0 0 10 10] /P 3 0 R >>",
+            b"<< /Rect [0 0 20 20] /P 3 0 R >>",
+        ];
+        pdf_from_objects(&objects)
     }
 
     #[test]
@@ -2009,6 +2212,530 @@ mod tests {
                 ("format", |p| p.format = "pdf_v2".to_string()),
                 ("geometry", |p| p.geometry = None),
                 ("images", |p| p.images.clear()),
+            ],
+        );
+    }
+
+    fn layout_pdf() -> Vec<u8> {
+        let mut ops = vec![
+            "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET".to_string(),
+            "BT /F1 10 Tf 187 720 Td (engineering program across both columns and the appendix) Tj ET"
+                .to_string(),
+        ];
+        for (row, suffix) in ["one", "two", "three", "four", "five", "six"]
+            .iter()
+            .enumerate()
+        {
+            let y = 700 - 12 * row;
+            ops.push(format!(
+                "BT /F1 10 Tf 50 {y} Td (left column body line number {suffix}) Tj ET"
+            ));
+            ops.push(format!(
+                "BT /F1 10 Tf 230 {y} Td (right column text line number {suffix}) Tj ET"
+            ));
+        }
+        let content = ops.join("\n").into_bytes();
+        let stream = [
+            format!("<< /Length {} >>\nstream\n", content.len()).into_bytes(),
+            content,
+            b"\nendstream".to_vec(),
+        ]
+        .concat();
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+              /MediaBox [0 0 612 792] /Contents 5 0 R >>"
+                .to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            stream,
+        ];
+        pdf_from_objects(&objects)
+    }
+
+    fn analyzed_layout() -> pdf_impl::AnalyzedPageLayout {
+        pdf_impl::page_layout_with_analysis(layout_pdf(), None, None, "pdf")
+            .expect("the layout fixture parses")
+            .into_iter()
+            .next()
+            .expect("the layout fixture has one page")
+    }
+
+    fn layout_span(text: &str, font_name: &str) -> pdf_impl::LayoutSpan {
+        pdf_impl::LayoutSpan {
+            text: text.to_string(),
+            bbox: (1.0, 2.0, 3.0, 4.0),
+            font_size: 12.0,
+            font_name: font_name.to_string(),
+            is_bold: false,
+            is_italic: false,
+            rotation_degrees: 0.0,
+            is_artifact: false,
+        }
+    }
+
+    fn layout_word(text: &str) -> pdf_impl::LayoutWord {
+        pdf_impl::LayoutWord {
+            text: text.to_string(),
+            bbox: (5.0, 6.0, 7.0, 8.0),
+        }
+    }
+
+    fn layout_line(text: &str, words: Vec<pdf_impl::LayoutWord>) -> pdf_impl::LayoutLine {
+        pdf_impl::LayoutLine {
+            text: text.to_string(),
+            bbox: (9.0, 10.0, 11.0, 12.0),
+            words,
+        }
+    }
+
+    fn layout_image(paint_order: u32) -> pdf_impl::LayoutImage {
+        pdf_impl::LayoutImage {
+            bbox: (13.0, 14.0, 15.0, 16.0),
+            width_px: 1,
+            height_px: 2,
+            rotation_degrees: 0.0,
+            paint_order,
+        }
+    }
+
+    fn shared_page_layout() -> Arc<SharedPageLayout> {
+        Arc::new(SharedPageLayout {
+            page_index: 0,
+            format: Arc::from("pdf"),
+            geometry: None,
+            spans: shared_leaves(vec![
+                SharedLayoutSpan::from(layout_span("kept span", "Helvetica")),
+                SharedLayoutSpan::from(layout_span("sibling span", "Courier")),
+            ]),
+            lines: shared_leaves(vec![
+                SharedLayoutLine::from(layout_line(
+                    "kept line",
+                    vec![layout_word("kept word"), layout_word("sibling word")],
+                )),
+                SharedLayoutLine::from(layout_line("sibling line", vec![layout_word("other")])),
+            ]),
+            images: vec![layout_image(0), layout_image(1)].into(),
+            columns: None,
+            visual_order: None,
+        })
+    }
+
+    #[test]
+    fn layout_span_getter_releases_page_lines_and_siblings() {
+        let shared = shared_page_layout();
+        let parent = Arc::downgrade(&shared);
+        let kept_span = Arc::downgrade(&shared.spans[0]);
+        let sibling_span = Arc::downgrade(&shared.spans[1]);
+        let line = Arc::downgrade(&shared.lines[0]);
+        let word = Arc::downgrade(&shared.lines[0].words[0]);
+        let page = crate::PageLayout { inner: shared };
+        let mut spans = page.spans();
+        let span = spans.remove(0);
+        drop(spans);
+
+        drop(page);
+
+        assert_dropped("the page layout", &parent);
+        assert_dropped("the sibling layout span", &sibling_span);
+        assert_dropped("the layout line", &line);
+        assert_dropped("the layout word", &word);
+        assert_eq!(span.text(), "kept span");
+        assert_eq!(span.font_name(), "Helvetica");
+        drop(span);
+        assert_dropped("the retained layout span", &kept_span);
+    }
+
+    #[test]
+    fn layout_line_getter_releases_page_and_sibling_lines() {
+        let shared = shared_page_layout();
+        let parent = Arc::downgrade(&shared);
+        let kept_line = Arc::downgrade(&shared.lines[0]);
+        let sibling_line = Arc::downgrade(&shared.lines[1]);
+        let kept_word = Arc::downgrade(&shared.lines[0].words[0]);
+        let page = crate::PageLayout { inner: shared };
+        let mut lines = page.lines();
+        let line = lines.remove(0);
+        drop(lines);
+
+        drop(page);
+
+        assert_dropped("the page layout", &parent);
+        assert_dropped("the sibling layout line", &sibling_line);
+        let words = line.words();
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text(), "kept word");
+        drop(words);
+        drop(line);
+        assert_dropped("the retained layout line", &kept_line);
+        assert_dropped("a word of the retained layout line", &kept_word);
+    }
+
+    #[test]
+    fn layout_word_getter_releases_page_line_and_sibling_words() {
+        let shared = shared_page_layout();
+        let parent = Arc::downgrade(&shared);
+        let kept_word = Arc::downgrade(&shared.lines[0].words[0]);
+        let line_weak = Arc::downgrade(&shared.lines[0]);
+        let sibling_word = Arc::downgrade(&shared.lines[0].words[1]);
+        let page = crate::PageLayout { inner: shared };
+        let line = page.lines().remove(0);
+        let mut words = line.words();
+        let word = words.remove(0);
+        drop(words);
+        drop(line);
+
+        drop(page);
+
+        assert_dropped("the page layout", &parent);
+        assert_dropped("the layout line", &line_weak);
+        assert_dropped("the sibling layout word", &sibling_word);
+        assert_eq!(word.text(), "kept word");
+        assert_eq!(word.bbox(), (5.0, 6.0, 7.0, 8.0));
+        drop(word);
+        assert_dropped("the retained layout word", &kept_word);
+    }
+
+    #[test]
+    fn layout_views_project_every_field_for_equality() {
+        assert_field_mutations_break_equality::<_, SharedLayoutSpan>(
+            "LayoutSpan",
+            layout_span("Hello", "Helvetica"),
+            vec![
+                ("text", |s| s.text = "Other".to_string()),
+                ("bbox", |s| s.bbox = (0.0, 0.0, 0.0, 0.0)),
+                ("font_size", |s| s.font_size = 24.0),
+                ("font_name", |s| s.font_name = "Courier".to_string()),
+                ("is_bold", |s| s.is_bold = true),
+                ("is_italic", |s| s.is_italic = true),
+                ("rotation_degrees", |s| s.rotation_degrees = 45.0),
+                ("is_artifact", |s| s.is_artifact = true),
+            ],
+        );
+        assert_field_mutations_break_equality::<_, SharedLayoutWord>(
+            "LayoutWord",
+            layout_word("Hello"),
+            vec![
+                ("text", |w| w.text = "Other".to_string()),
+                ("bbox", |w| w.bbox = (0.0, 0.0, 0.0, 0.0)),
+            ],
+        );
+        assert_field_mutations_break_equality::<_, SharedLayoutLine>(
+            "LayoutLine",
+            layout_line(
+                "Hello world",
+                vec![layout_word("Hello"), layout_word("world")],
+            ),
+            vec![
+                ("text", |l| l.text = "Other".to_string()),
+                ("bbox", |l| l.bbox = (0.0, 0.0, 0.0, 0.0)),
+                ("words", |l| l.words.clear()),
+            ],
+        );
+
+        let layout = analyzed_layout();
+        assert!(
+            layout.columns.is_some(),
+            "the fixture must carry column evidence"
+        );
+        assert!(
+            layout.visual_order.is_some(),
+            "the fixture must carry a visual order"
+        );
+        assert!(!layout.layout.spans.is_empty());
+        assert!(!layout.layout.lines.is_empty());
+        assert_field_mutations_break_equality::<_, SharedPageLayout>(
+            "PageLayout",
+            layout,
+            vec![
+                ("page_index", |p| p.layout.page_index += 1),
+                ("format", |p| p.layout.format = "docx".to_string()),
+                ("geometry", |p| p.layout.geometry = None),
+                ("spans", |p| p.layout.spans.clear()),
+                ("lines", |p| p.layout.lines.clear()),
+                ("images", |p| p.layout.images.push(layout_image(0))),
+                ("columns", |p| p.columns = None),
+                ("visual_order", |p| p.visual_order = None),
+            ],
+        );
+    }
+
+    fn table_cell(text: &str) -> pdf_impl::Cell {
+        pdf_impl::Cell {
+            text: text.to_string(),
+            bbox: Some((1.0, 2.0, 3.0, 4.0)),
+            colspan: 1,
+            rowspan: 1,
+        }
+    }
+
+    fn table_row(cells: Vec<pdf_impl::Cell>, is_header: bool) -> pdf_impl::Row {
+        pdf_impl::Row { cells, is_header }
+    }
+
+    fn table_entry(
+        rows: Vec<pdf_impl::Row>,
+        has_header: bool,
+        col_count: usize,
+    ) -> pdf_impl::TableEntry {
+        pdf_impl::TableEntry {
+            rows,
+            has_header,
+            col_count,
+            bbox: Some((5.0, 6.0, 7.0, 8.0)),
+        }
+    }
+
+    fn shared_page_tables() -> Arc<SharedPageTables> {
+        Arc::new(SharedPageTables {
+            page_index: 0,
+            format: Arc::from("pdf"),
+            geometry: None,
+            tables: shared_leaves(vec![
+                SharedTable::from(table_entry(
+                    vec![
+                        table_row(
+                            vec![table_cell("kept cell"), table_cell("sibling cell")],
+                            false,
+                        ),
+                        table_row(vec![table_cell("sibling row")], false),
+                    ],
+                    false,
+                    2,
+                )),
+                SharedTable::from(table_entry(
+                    vec![table_row(vec![table_cell("sibling table")], false)],
+                    false,
+                    1,
+                )),
+            ]),
+            tables_refused: false,
+        })
+    }
+
+    #[test]
+    fn table_cell_getter_releases_page_table_row_and_siblings() {
+        let shared = shared_page_tables();
+        let parent = Arc::downgrade(&shared);
+        let kept_cell = Arc::downgrade(&shared.tables[0].rows[0].cells[0]);
+        let sibling_cell = Arc::downgrade(&shared.tables[0].rows[0].cells[1]);
+        let row_weak = Arc::downgrade(&shared.tables[0].rows[0]);
+        let table_weak = Arc::downgrade(&shared.tables[0]);
+        let page = crate::PageTables { inner: shared };
+        let mut tables = page.tables();
+        let table = tables.remove(0);
+        drop(tables);
+        let mut rows = table.rows();
+        let row = rows.remove(0);
+        drop(rows);
+        let mut cells = row.cells();
+        let cell = cells.remove(0);
+        drop(cells);
+        drop(row);
+        drop(table);
+
+        drop(page);
+
+        assert_dropped("the page tables", &parent);
+        assert_dropped("the table", &table_weak);
+        assert_dropped("the row", &row_weak);
+        assert_dropped("the sibling cell", &sibling_cell);
+        assert_eq!(cell.text(), "kept cell");
+        assert_eq!(cell.bbox(), Some((1.0, 2.0, 3.0, 4.0)));
+        drop(cell);
+        assert_dropped("the retained cell", &kept_cell);
+    }
+
+    #[test]
+    fn table_row_getter_releases_page_table_and_sibling_rows() {
+        let shared = shared_page_tables();
+        let parent = Arc::downgrade(&shared);
+        let kept_row = Arc::downgrade(&shared.tables[0].rows[0]);
+        let sibling_row = Arc::downgrade(&shared.tables[0].rows[1]);
+        let table_weak = Arc::downgrade(&shared.tables[0]);
+        let page = crate::PageTables { inner: shared };
+        let mut tables = page.tables();
+        let table = tables.remove(0);
+        drop(tables);
+        let mut rows = table.rows();
+        let row = rows.remove(0);
+        drop(rows);
+        drop(table);
+
+        drop(page);
+
+        assert_dropped("the page tables", &parent);
+        assert_dropped("the table", &table_weak);
+        assert_dropped("the sibling row", &sibling_row);
+        let cells = row.cells();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].text(), "kept cell");
+        drop(cells);
+        drop(row);
+        assert_dropped("the retained row", &kept_row);
+    }
+
+    #[test]
+    fn table_getter_releases_page_and_sibling_tables() {
+        let shared = shared_page_tables();
+        let parent = Arc::downgrade(&shared);
+        let kept_table = Arc::downgrade(&shared.tables[0]);
+        let sibling_table = Arc::downgrade(&shared.tables[1]);
+        let page = crate::PageTables { inner: shared };
+        let mut tables = page.tables();
+        let table = tables.remove(0);
+        drop(tables);
+
+        drop(page);
+
+        assert_dropped("the page tables", &parent);
+        assert_dropped("the sibling table", &sibling_table);
+        assert_eq!(table.rows().len(), 2);
+        drop(table);
+        assert_dropped("the retained table", &kept_table);
+    }
+
+    #[test]
+    fn table_views_project_every_field_for_equality() {
+        assert_field_mutations_break_equality::<_, SharedCell>(
+            "Cell",
+            table_cell("A"),
+            vec![
+                ("text", |c| c.text = "B".to_string()),
+                ("bbox", |c| c.bbox = None),
+                ("colspan", |c| c.colspan = 2),
+                ("rowspan", |c| c.rowspan = 2),
+            ],
+        );
+        assert_field_mutations_break_equality::<_, SharedRow>(
+            "Row",
+            table_row(vec![table_cell("A")], false),
+            vec![
+                ("cells", |r| r.cells.clear()),
+                ("is_header", |r| r.is_header = true),
+            ],
+        );
+        assert_field_mutations_break_equality::<_, SharedTable>(
+            "Table",
+            table_entry(vec![table_row(vec![table_cell("A")], false)], false, 2),
+            vec![
+                ("rows", |t| t.rows.clear()),
+                ("has_header", |t| t.has_header = true),
+                ("col_count", |t| t.col_count = 3),
+                ("bbox", |t| t.bbox = None),
+            ],
+        );
+        let page = pdf_impl::PageTablesData {
+            page_index: 0,
+            format: "pdf".to_string(),
+            geometry: Some(pdf_impl::PageBox {
+                width_pt: 612.0,
+                height_pt: 792.0,
+                rotation: 0,
+                crop: None,
+            }),
+            tables: vec![table_entry(
+                vec![table_row(vec![table_cell("A")], false)],
+                false,
+                2,
+            )],
+            tables_refused: false,
+        };
+        assert_field_mutations_break_equality::<_, SharedPageTables>(
+            "PageTablesData",
+            page,
+            vec![
+                ("page_index", |p| p.page_index = 1),
+                ("format", |p| p.format = "docx".to_string()),
+                ("geometry", |p| p.geometry = None),
+                ("tables", |p| p.tables.clear()),
+                ("tables_refused", |p| p.tables_refused = true),
+            ],
+        );
+    }
+
+    #[test]
+    fn pdf_layout_and_table_getters_clone_shared_entry_handles() {
+        let page = crate::PageLayout {
+            inner: shared_page_layout(),
+        };
+        let spans = page.spans();
+        assert!(Arc::ptr_eq(&spans[0].inner, &page.spans()[0].inner));
+        let lines = page.lines();
+        assert!(Arc::ptr_eq(&lines[0].inner, &page.lines()[0].inner));
+        let words = lines[0].words();
+        assert!(Arc::ptr_eq(&words[0].inner, &lines[0].words()[0].inner));
+
+        let page = crate::PageTables {
+            inner: shared_page_tables(),
+        };
+        let tables = page.tables();
+        assert!(Arc::ptr_eq(&tables[0].inner, &page.tables()[0].inner));
+        let rows = tables[0].rows();
+        assert!(Arc::ptr_eq(&rows[0].inner, &tables[0].rows()[0].inner));
+        let cells = rows[0].cells();
+        assert!(Arc::ptr_eq(&cells[0].inner, &rows[0].cells()[0].inner));
+    }
+
+    fn text_char(ch: char, index_in_span: usize) -> pdf_impl::TextCharBox {
+        pdf_impl::TextCharBox {
+            ch,
+            bbox: (1.0, 2.0, 3.0, 4.0),
+            span_index: 0,
+            index_in_span,
+            wmode: 0,
+            x_measured: true,
+        }
+    }
+
+    fn shared_page_chars() -> Arc<SharedPageCharsData> {
+        Arc::new(SharedPageCharsData {
+            page_index: 0,
+            format: Arc::from("pdf"),
+            geometry: None,
+            chars: vec![text_char('a', 0), text_char('b', 1)].into(),
+        })
+    }
+
+    #[test]
+    fn char_getter_releases_page_and_siblings() {
+        let shared = shared_page_chars();
+        let parent = Arc::downgrade(&shared);
+        let page = crate::PageCharsData { inner: shared };
+        let mut chars = page.chars();
+        let ch = chars.remove(0);
+        drop(chars);
+
+        drop(page);
+
+        assert_dropped("the page chars", &parent);
+        assert_eq!(ch.char(), 'a');
+        assert_eq!(ch.bbox(), (1.0, 2.0, 3.0, 4.0));
+        assert_eq!(ch.span_index(), 0);
+        assert_eq!(ch.index_in_span(), 0);
+    }
+
+    #[test]
+    fn chars_views_project_every_field_for_equality() {
+        let page = pdf_impl::PageCharsData {
+            page_index: 0,
+            format: "pdf".to_string(),
+            geometry: Some(pdf_impl::PageBox {
+                width_pt: 612.0,
+                height_pt: 792.0,
+                rotation: 0,
+                crop: None,
+            }),
+            chars: vec![text_char('a', 0)],
+        };
+        assert_field_mutations_break_equality::<_, SharedPageCharsData>(
+            "PageCharsData",
+            page,
+            vec![
+                ("page_index", |p| p.page_index = 1),
+                ("format", |p| p.format = "docx".to_string()),
+                ("geometry", |p| p.geometry = None),
+                ("chars", |p| p.chars.clear()),
             ],
         );
     }

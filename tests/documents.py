@@ -4338,6 +4338,37 @@ def generate_pdf_layout_gradient_images(size: int, count: int) -> bytes:
     )
 
 
+def generate_pdf_layout_shared_leaves(entries: int, text: str) -> bytes:
+    """One page carrying `entries` separate 5pt text lines, each drawing
+    `text`: the shared-view layout fixture (every span owns one ~32 KiB text
+    string, so a getter that copies the payload costs `entries x len(text)`
+    per access)."""
+    escaped = _pdf_literal(text)
+    ops = [
+        f"BT /F1 5 Tf 50 {780 - 6 * index} Td ({escaped}) Tj ET"
+        for index in range(entries)
+    ]
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_tables_shared_leaves(marker: str) -> bytes:
+    """A 2x2 ruled grid at (100, 500), each cell carrying a marker-prefixed
+    text: the shared-view tables fixture."""
+    texts = [_pdf_literal(f"{marker}cell {index}") for index in range(4)]
+    return generate_pdf_layout(
+        "\n".join(_ruled_grid_ops(100, 500, 2, 2, 290, 60, texts, font_size=4)).encode(
+            "ascii"
+        )
+    )
+
+
+def generate_pdf_text_chars_shared_leaves(text: str) -> bytes:
+    """One 4pt text run drawing `text`: the shared-view page-chars fixture."""
+    return generate_pdf_layout(
+        f"BT /F1 4 Tf 50 700 Td ({_pdf_literal(text)}) Tj ET".encode("ascii")
+    )
+
+
 def generate_pdf_layout_gradient_source(size: int = 64) -> bytes:
     """The gradient fixture's own sample bytes (the decode pin's oracle)."""
     return bytes(y * 256 // size for y in range(size) for _ in range(size))

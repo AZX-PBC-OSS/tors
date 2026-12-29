@@ -1409,18 +1409,22 @@ Three honesty laws ride on the boxes, and one flag:
 
 - **`tables_refused` is the deliberate-decline marker.** TRUE iff the
   surface declined a page whose inputs indicate possible table content:
-  the frame-incoherent `/Rotate` classes or the edge cap. Reading rule:
-  `tables_refused: true` + `geometry.rotation != 0` → **frame
-  incoherence** — on pages where `/Rotate` and the drawn content disagree
-  (notably /Rotate 180 with ruled tables), the detector compares text in
-  one frame against rulings in another: a ruled table vanishes there, a
-  180-symmetric one comes back with every cell's text 180°-swapped — so
-  this surface reports no tables rather than wrong ones. `tables_refused:
-  true` at rotation 0 → **the edge cap** (more table primitives than the
-  markdown lane's own 1500-edge bail-out; detection skipped). FALSE for
-  no-tables pages, for content-stream failures (unknowable — `tables: []`
-  stays indistinguishable from a no-tables page by design), and on office
-  rows (their marker is `format`).
+  the frame-incoherent `/Rotate` classes, the edge cap, or an unreadable
+  path walk. Rotation 0 excludes frame incoherence. **The edge cap** (more
+  table primitives than the markdown lane's own 1500-edge bail-out;
+  detection skipped) and **an unreadable path walk** can occur at any
+  rotation; with a non-zero rotation, TRUE means the edge cap, **frame
+  incoherence**, or an unreadable path walk. Frame incoherence is the
+  `/Rotate`-versus-content disagreement (notably
+  /Rotate 180 with ruled tables): the detector compares text in one frame
+  against rulings in another, so a ruled table vanishes there and a
+  180-symmetric one comes back with every cell's text 180°-swapped. An
+  unreadable path walk refuses fail-closed rather than deciding "no
+  rulings" from input it could not read. FALSE for no-tables pages, for
+  table-extraction failures after a readable path walk (unknowable -
+  `tables: []` stays indistinguishable from a no-tables page by design), and
+  on office rows
+  (their marker is `format`).
 - **Cell boxes are GEOMETRY, not ownership.** A cell's box is the
   engine's box for that cell; its regime is per-branch and not observable
   from the return value (intersection cells: ruling rectangles, always
@@ -1600,6 +1604,12 @@ call past it by at most one image's inflation (that entry refuses, scope
 `call`; entries already served stand); `max_image_bytes=`
 overrides the per-image ceiling (raising it past the engine's env-read
 `PDF_OXIDE_MAX_DECOMPRESS_MB` cannot make the ENGINE decode more). The
+caps bind the served bytes, not the decode's transient peak: the PDF
+engine serves a decode only by borrow (no owned accessor), so serving a
+decoded image copies its buffer into the payload and transiently peaks at
+twice the decoded size - with the default per-image cap, up to ~768 MiB
+(256 MiB already served plus the last image's 256 MiB decoded buffer and
+its 256 MiB copy). Raising `max_image_bytes` can increase this peak. The
 payload describes itself (`components`/`bpc` are the buffer's stride;
 `pixel_format` is a display tag that can lie; `samples_are_raw` TRUE is the
 common case — "nothing transformed this buffer", never "undecoded"; `ccitt`

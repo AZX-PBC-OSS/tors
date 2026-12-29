@@ -5807,6 +5807,69 @@ class TestDocumentsPdfAnalysisScaling:
             label="the over-cap grid decline pin",
         )
 
+    @pytest.mark.timing
+    def test_multi_band_banner_and_prose_page_layout_stays_near_linear(self) -> None:
+        """End-to-end `page_layout` scaling smoke pin over 30 -> 120 repeating
+        banner-plus-prose blocks on one fixed-height page (180 -> 720 spans,
+        4x). The multi-band prose shortcut must keep band handling linear while
+        preserving the single-column verdict, full visual order, and exact
+        span order."""
+        import tors.documents as documents
+
+        small_pdf = _banner_and_prose_page(30)
+        large_pdf = _banner_and_prose_page(120)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is not None
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 30 * 6)
+        small_lines = _banner_and_prose_lines(30)
+        assert [span.text for span in sample.spans] == small_lines
+        assert sample.visual_order == list(range(30 * 6))
+
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is not None
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 120 * 6)
+        assert [span.text for span in large_sample.spans] == _banner_and_prose_lines(120)
+        assert large_sample.visual_order == list(range(120 * 6))
+
+        _assert_process_cpu_growth(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the multi-band banner and prose layout scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_multi_band_banner_and_prose_pdf_page_text_stays_near_linear(self) -> None:
+        """End-to-end `pdf_page_text` scaling smoke pin over the same 30 -> 120
+        banner-plus-prose blocks (180 -> 720 lines, 4x), with the exact visual
+        text pinned before timing so the shortcut cannot drop or reorder a
+        banner or prose row."""
+        import tors.documents as documents
+
+        small_pdf = _banner_and_prose_page(30)
+        large_pdf = _banner_and_prose_page(120)
+        assert documents.pdf_page_text(data=small_pdf, layout="visual") == [
+            "\n".join(_banner_and_prose_lines(30))
+        ]
+        assert documents.pdf_page_text(data=large_pdf, layout="visual") == [
+            "\n".join(_banner_and_prose_lines(120))
+        ]
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_page_text(data=small_pdf, layout="visual"),
+            lambda: documents.pdf_page_text(data=large_pdf, layout="visual"),
+            factor=4,
+            label="the multi-band banner and prose text scaling pin",
+        )
+
 
 class TestDocumentsPdfInspectionScaling:
     @pytest.mark.timing
@@ -6071,6 +6134,44 @@ class TestDocumentsPdfInspectionScaling:
             lambda: documents.pdf_form_fields(data=large_pdf),
             factor=4,
             label="the shared form appearance scaling pin",
+        )
+
+    @pytest.mark.timing
+    def test_deep_wide_form_hierarchy_with_shared_ancestors_stays_near_linear(
+        self,
+    ) -> None:
+        """Deep, wide AcroForm hierarchies with a shared long ancestor name,
+        indirect field references, and active `/AS` appearance states matching
+        an indirect `/AP /N` dictionary scale 4x (80 -> 320 groups, 160 -> 640
+        terminal fields) through `pdf_form_fields`. Shared ancestor-name
+        handling, cached reference resolution, and memoized appearance-state
+        lookup keep the work near-linear while preserving exact field names,
+        widgets, and active-state output."""
+        import tors.documents as documents
+
+        small_pdf = _deep_wide_form_hierarchy(80)
+        large_pdf = _deep_wide_form_hierarchy(320)
+        for raw, groups in ((small_pdf, 80), (large_pdf, 320)):
+            fields = documents.pdf_form_fields(data=raw)
+            assert [field.name for field in fields] == _deep_wide_form_names(groups)
+            assert len(fields) == groups * 2
+            assert all(
+                field.field_type == "text"
+                and field.value is None
+                and field.tooltip == "tip"
+                and len(field.widgets) == 1
+                and field.widgets[0].page_index == 0
+                and field.widgets[0].bbox == (10.0, 20.0, 100.0, 20.0)
+                and field.widgets[0].appearance_state == "State007"
+                and field.widgets[0].on_state == "State007"
+                for field in fields
+            )
+
+        _assert_process_cpu_growth(
+            lambda: documents.pdf_form_fields(data=small_pdf),
+            lambda: documents.pdf_form_fields(data=large_pdf),
+            factor=4,
+            label="the deep and wide form hierarchy scaling pin",
         )
 
 
@@ -6542,3 +6643,113 @@ def _over_cap_grid(rows: int) -> bytes:
     return generate_pdf_layout(
         "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
     )
+
+
+def _banner_text(cycle: int) -> str:
+    """The long crossing banner each banner-and-prose block opens with."""
+    return (
+        f"Section {cycle:02}: Quarterly Transformer Reliability and Fleet "
+        "Maintenance Review Summary"
+    )
+
+
+def _banner_and_prose_lines(cycles: int, prose_rows: int = 5) -> list[str]:
+    """The exact visual reading-order lines for one banner-and-prose page."""
+    lines: list[str] = []
+    for cycle in range(cycles):
+        lines.append(_banner_text(cycle))
+        lines.extend(["quarterly engineering report"] * prose_rows)
+    return lines
+
+
+def _banner_and_prose_page(cycles: int, prose_rows: int = 5) -> bytes:
+    """One fixed-height page carrying `cycles` blocks of a long crossing
+    banner over five single-column prose rows: the multi-band prose shape the
+    per-band verification shortcut must keep linear."""
+    from documents import generate_pdf_layout
+
+    ops: list[str] = []
+    baseline = _ANALYSIS_PAGE_HEIGHT - 40
+    for cycle in range(cycles):
+        ops.append(
+            f"BT /F1 12 Tf 20 {baseline} Td ({_banner_text(cycle)}) Tj ET"
+        )
+        baseline -= 12
+        for _ in range(prose_rows):
+            ops.append(
+                f"BT /F1 10 Tf 50 {baseline} Td (quarterly engineering report) Tj ET"
+            )
+            baseline -= 12
+    return generate_pdf_layout(
+        "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
+    )
+
+
+_DEEP_FORM_ROOT = "r" * 128
+
+
+def _deep_wide_form_names(groups: int, subgroups_per_group: int = 2) -> list[str]:
+    """The exact field names emitted for a wide, deep form hierarchy."""
+    return [
+        f"{_DEEP_FORM_ROOT}.group{group:03}.sub{group * subgroups_per_group + sub:03}"
+        for group in range(groups)
+        for sub in range(subgroups_per_group)
+    ]
+
+
+def _deep_wide_form_hierarchy(groups: int, subgroups_per_group: int = 2) -> bytes:
+    """A wide, deep AcroForm hierarchy sharing one long root ancestor name:
+    a root field, `groups` titled containers, `subgroups_per_group` titled
+    containers per group, and one untitled terminal widget per subgroup.
+    Every leaf uses indirect copies of its field attributes, and its active
+    `/AS` matches a state in the shared indirect `/AP /N` dictionary."""
+    from documents import pdf_from_objects
+
+    first_group = 17
+    subgroup_count = groups * subgroups_per_group
+    first_subgroup = first_group + groups
+    first_leaf = first_subgroup + subgroup_count
+    group_refs = " ".join(f"{first_group + group} 0 R" for group in range(groups))
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Fields [5 0 R] >>",
+        (
+            "<< /T 6 0 R /FT 7 0 R /Ff 8 0 R "
+            f"/Kids [{group_refs}] >>"
+        ).encode("ascii"),
+        f"({_DEEP_FORM_ROOT})".encode("ascii"),
+        b"/Tx",
+        b"0",
+        b"/State007",
+        b"<< /N 11 0 R >>",
+        (
+            b"<< /Off null /State000 null /State001 null /State002 null "
+            b"/State003 null /State004 null /State005 null /State006 null "
+            b"/State007 null >>"
+        ),
+        b"10",
+        b"20",
+        b"110",
+        b"40",
+        b"(tip)",
+    ]
+    for group in range(groups):
+        subgroup_refs = " ".join(
+            f"{first_subgroup + group * subgroups_per_group + sub} 0 R"
+            for sub in range(subgroups_per_group)
+        )
+        objects.append(
+            f"<< /T (group{group:03}) /Kids [{subgroup_refs}] >>".encode("ascii")
+        )
+    for sub in range(subgroup_count):
+        objects.append(
+            f"<< /T (sub{sub:03}) /Kids [{first_leaf + sub} 0 R] >>".encode("ascii")
+        )
+    for _ in range(subgroup_count):
+        objects.append(
+            b"<< /TU 16 0 R /Rect [12 0 R 13 0 R 14 0 R 15 0 R] /P 3 0 R "
+            b"/AS 9 0 R /AP 10 0 R >>"
+        )
+    return pdf_from_objects(objects)

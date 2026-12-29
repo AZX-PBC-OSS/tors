@@ -488,6 +488,18 @@ pub(crate) fn analyze_page_spans(
     })
 }
 
+/// The column verdict alone, for callers that discard the reading order.
+///
+/// Runs the same detection as [`analyze_page_spans`], with the same `None`
+/// cases, but does not flatten the visual lines into the `visual_order`
+/// permutation the caller would immediately drop.
+pub(crate) fn analyze_page_columns(
+    frame: &PdfPageFrame,
+    spans: &[SpanInput<'_>],
+) -> Option<ColumnLayout> {
+    detect_page(frame, spans).map(|detection| detection.columns)
+}
+
 /// Render the page's plain text in guarded visual reading order, or `None` when
 /// the page has no layout the detector can reason about — the caller then falls
 /// back to the engine's own text assembly, which is exactly `Raw` mode's answer.
@@ -4049,6 +4061,67 @@ mod tests {
         assert_eq!(right_line_count, 5);
         assert_eq!(vertical_overlap_ratio, Some(0.75));
         assert_eq!(crossing_ratio, Some(0.125));
+    }
+
+    #[test]
+    fn columns_only_analysis_matches_full_analysis_on_every_page_shape() {
+        let sideways = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation: 90,
+        };
+        let half_turned = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation: 180,
+        };
+        let mut banded_table = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            banded_table.push(run("Item", 50.0, y, 120.0));
+            banded_table.push(run("12", 340.0, y, 45.0));
+            banded_table.push(run("$450,000", 420.0, y, 70.0));
+        }
+        let mut dense_grid = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            for x in [50.0f32, 230.0, 410.0] {
+                dense_grid.push(run(BODY_LINE, x, y, 150.0));
+            }
+        }
+
+        let cases: [(&str, PdfPageFrame, Vec<SpanInput<'static>>, Option<usize>); 7] = [
+            ("single column", LETTER, single_column_body(8), Some(1)),
+            ("two column", LETTER, two_column_body(6), Some(2)),
+            (
+                "quarter-turn rotated",
+                sideways,
+                single_column_body(8),
+                Some(1),
+            ),
+            (
+                "half-turned two column",
+                half_turned,
+                two_column_body(6),
+                Some(2),
+            ),
+            ("banded table", LETTER, banded_table, Some(1)),
+            (
+                "sideways two-column decline",
+                sideways,
+                two_column_body(6),
+                None,
+            ),
+            ("dense grid decline", LETTER, dense_grid, None),
+        ];
+        for (label, frame, spans, expected_columns) in cases {
+            let full = analyze_page_spans(&frame, &spans).map(|analysis| analysis.columns);
+            let columns_only = analyze_page_columns(&frame, &spans);
+            assert_eq!(columns_only, full, "{label}");
+            assert_eq!(
+                columns_only.map(|columns| columns.column_count),
+                expected_columns,
+                "{label}: the fixture exercises the intended verdict"
+            );
+        }
     }
 
     #[test]
