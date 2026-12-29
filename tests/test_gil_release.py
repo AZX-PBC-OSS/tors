@@ -6162,8 +6162,8 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
 # segment/shingle/score pass under one py.detach. The corpus is
 # deliberately NON-ASCII (accented Latin + CJK + astral emoji, mixed
 # script): this entry point used to walk the whole text under the GIL
-# before its detach — `text.chars().count()` decoded every scalar to
-# bound the span walk — and the bound is now the str object's cached
+# before its detach: `text.chars().count()` decoded every scalar to
+# bound the span walk, and the bound is now the str object's cached
 # codepoint count, so the walk is the only pre-detach residue beyond
 # the standard str-in argument borrow (the one-time UTF-8
 # materialization, cached on the object; src/lib.rs's str-in class).
@@ -6223,7 +6223,7 @@ def test_chunk_quality_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     """The quality pass's GIL claim over a 2 MiB mixed-script document:
     the O(1) codepoint bound, the O(spans) `chunks` walk (~900 spans at
     ``max_chars=2000``) and the tau validation are the whole GIL-held
-    residue, and the segment/shingle/score pass — the wall — is one
+    residue, and the segment/shingle/score pass (the wall) is one
     ``py.detach``. The corpus is non-ASCII end to end so the old
     pre-detach ``chars().count()`` scan's path is genuinely exercised
     (an ASCII corpus would hide it behind the byte==codepoint identity),
@@ -6343,8 +6343,8 @@ def test_chunk_to_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
     ambient load 1-2; 0.60 sits ~2x above the band and ~40% below the
     ~1.0 a detach regression shows). The non-ASCII leg runs the
     mixed-script corpus so the pre-detach codepoint bound genuinely
-    exercises the non-ASCII path — the binding replaced `char_count`'s
-    per-call text walk with the str object's O(1) cached count — and
+    exercises the non-ASCII path: the binding replaced `char_count`'s
+    per-call text walk with the str object's O(1) cached count, and
     asserts the threaded pack's offsets exactly against the synchronous
     call's."""
     corpus = corpus_builder(2 * _MIB)

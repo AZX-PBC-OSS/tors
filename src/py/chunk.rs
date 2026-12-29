@@ -843,7 +843,7 @@ pub fn chunk_overlap_cost(_py: Python<'_>, overlap: f64) -> PyResult<f64> {
 ///
 /// GIL model: the `chunks` walk and the `tau` validation under the GIL
 /// (the text's codepoint length read O(1) from the `str`'s own cached
-/// count — no per-call full-text scan held on the GIL), the whole
+/// count, no per-call full-text scan held on the GIL), the whole
 /// segment/shingle/score pass under one `py.detach`, the residue a
 /// two-key dict.
 #[pyfunction(signature = (chunks, text, *, tau = 0))]

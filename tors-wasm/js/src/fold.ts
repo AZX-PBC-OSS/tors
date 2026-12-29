@@ -545,7 +545,7 @@ function mapSpans(folded: FoldMaps, spans: readonly unknown[]): SpanInput[] {
 }
 
 /**
- * Fold the text under a mode — absent means `"ascii_printable"` — and report how to
+ * Fold the text under a mode (absent means `"ascii_printable"`) and report how to
  * map a span back to the source.
  *
  * Folding is what defeats an attacker's evasion via invisible characters: detection
