@@ -7,6 +7,7 @@
 mod context;
 mod images;
 mod links;
+mod rawtext;
 mod stream;
 
 use std::borrow::Cow;
@@ -20,7 +21,7 @@ use crate::html_encoding::{HtmlDecoding, html_decoding, html_text, is_html_white
 #[cfg(test)]
 pub(super) use self::context::MAX_HTML_OPEN_FRAMES;
 pub(super) use self::context::normalize_html_text;
-use self::context::{HtmlContextStack, NoscriptMode, RawTextMode, classify_rawtext_tag};
+use self::context::{HtmlContextStack, RawTextMode};
 pub(super) use self::images::extract_html_images;
 pub use self::links::html_links;
 mod main_content;
@@ -32,9 +33,14 @@ pub(super) use self::main_content::{
     MAX_MAIN_CONTENT_HEADINGS, MAX_MAIN_CONTENT_METAS, MAX_MAIN_CONTENT_PREFIX_AMPLIFICATION_BYTES,
     MAX_MAIN_CONTENT_PREFIX_DEPTH, may_contain_excluded_tag, preflight_html,
 };
+pub(super) use self::rawtext::close_unterminated_script_or_style;
+#[cfg(test)]
+pub(super) use self::rawtext::{
+    close_unterminated_script_or_style_reference, script_style_tokenizer_passes,
+};
 #[cfg(test)]
 pub(super) use self::stream::FEED_CHUNK;
-use self::stream::{feed_chunk, new_stream_tokenizer, run_streamed, stream_decoded};
+use self::stream::{feed_chunk, new_stream_tokenizer, stream_decoded};
 
 use super::DocumentError::Convert;
 use super::{
@@ -96,128 +102,6 @@ pub(super) fn html_prepared(bytes: &[u8]) -> Cow<'_, str> {
             Cow::Borrowed(_) => Cow::Owned(text),
             Cow::Owned(closed) => Cow::Owned(closed),
         },
-    }
-}
-
-/// Fast pre-filter: skip HTML5 tokenization altogether on pages that contain
-/// no `<script` or `<style` tag prefix.
-fn may_contain_script_or_style(html: &str) -> bool {
-    let bytes = html.as_bytes();
-    let mut at = 0;
-    while let Some(offset) = memchr(b'<', &bytes[at..]) {
-        let start = at + offset + 1;
-        if let Some(rest) = bytes.get(start..)
-            && ((rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"script"))
-                || (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"style")))
-        {
-            return true;
-        }
-        at = start;
-    }
-    false
-}
-
-#[derive(Default)]
-struct UnclosedScriptStyleState {
-    context: HtmlContextStack,
-    in_rawtext: bool,
-    open_rawtext: Option<&'static str>,
-}
-
-#[derive(Default)]
-struct UnclosedScriptStyleSink {
-    state: RefCell<UnclosedScriptStyleState>,
-}
-
-impl TokenSink for UnclosedScriptStyleSink {
-    type Handle = ();
-
-    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
-        self.state.borrow().context.in_foreign_namespace()
-    }
-
-    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
-        let mut state = self.state.borrow_mut();
-        if state.in_rawtext {
-            if matches!(
-                token,
-                Token::TagToken(Tag {
-                    kind: TagKind::EndTag,
-                    ..
-                })
-            ) {
-                state.in_rawtext = false;
-                state.open_rawtext = None;
-            }
-            return TokenSinkResult::Continue;
-        }
-        let foreign = state.context.is_foreign_token(&token);
-        let Token::TagToken(tag) = token else {
-            return TokenSinkResult::Continue;
-        };
-        let html_tag = if foreign {
-            state.context.process_foreign_tag(tag)
-        } else {
-            Some(tag)
-        };
-        let Some(tag) = html_tag else {
-            return TokenSinkResult::Continue;
-        };
-        if tag.kind == TagKind::EndTag {
-            state.context.process_html_end_tag(&tag.name);
-            return TokenSinkResult::Continue;
-        }
-        // Scripting-enabled HTML5 model (matching `html_title` and `html_links`).
-        if let Some(mode) = classify_rawtext_tag(&tag.name, NoscriptMode::RawText) {
-            match mode {
-                RawTextMode::Script => {
-                    state.in_rawtext = true;
-                    state.open_rawtext = Some("script");
-                }
-                RawTextMode::Style => {
-                    state.in_rawtext = true;
-                    state.open_rawtext = Some("style");
-                }
-                RawTextMode::Rcdata | RawTextMode::RawText => {
-                    state.in_rawtext = true;
-                }
-                RawTextMode::Plaintext => {}
-            }
-            return mode.to_sink_result();
-        }
-        state
-            .context
-            .push_html_start_tag(&tag.name, tag.self_closing);
-        TokenSinkResult::Continue
-    }
-}
-
-/// If `html` reaches EOF inside an HTML-namespace `<script>` or `<style>`
-/// raw-text element (according to WHATWG HTML5 tokenization), close that
-/// element at EOF so downstream conversion strips its body instead of
-/// emitting raw script/stylesheet text. Runs the zero-DOM `html5ever`
-/// tokenizer (strictly linear in input length, immune to nesting depth) over
-/// bounded [`FEED_CHUNK`] slices, so peak memory is one feed window rather
-/// than a second copy of the document's tendril.
-pub(super) fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
-    if !may_contain_script_or_style(html) {
-        return Cow::Borrowed(html);
-    }
-    let sink = run_streamed(
-        UnclosedScriptStyleSink::default(),
-        HtmlDecoding::Borrowed(html),
-        |_| false,
-    );
-    match sink.state.into_inner().open_rawtext {
-        Some(tag) => {
-            let mut closed = String::with_capacity(html.len() + tag.len() + 3);
-            closed.push_str(html);
-            closed.push_str("</");
-            closed.push_str(tag);
-            closed.push('>');
-            Cow::Owned(closed)
-        }
-        None => Cow::Borrowed(html),
     }
 }
 
