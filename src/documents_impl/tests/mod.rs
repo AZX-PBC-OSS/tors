@@ -27,6 +27,7 @@ mod macros;
 mod metering;
 mod msg;
 mod odf;
+mod retained_allocation;
 mod sniffing;
 mod structure;
 mod vtt;

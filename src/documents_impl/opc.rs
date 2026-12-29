@@ -136,7 +136,7 @@ impl<S: PartSource> PackageReader<S> {
             CheckedPartOutcome::Complete(bytes) => Ok(bytes),
             CheckedPartOutcome::ExceedsCap { .. } => Err(DocumentError::Convert(format!(
                 "document_images: {what} part '{}' exceeds the {cap}-byte per-part cap",
-                String::from_utf8_lossy(part.name)
+                String::from_utf8_lossy(part.name.as_ref())
             ))),
         }
     }
@@ -198,7 +198,7 @@ impl OpcIndex {
 }
 
 fn normalize_member_name(part: &ZipPart<'_>) -> Result<Option<String>, DocumentError> {
-    let text = std::str::from_utf8(part.name).map_err(|_| {
+    let text = std::str::from_utf8(part.name.as_ref()).map_err(|_| {
         DocumentError::Convert("document_images: package member name is not valid UTF-8".into())
     })?;
     let slash_normalized = if text.contains('\\') {

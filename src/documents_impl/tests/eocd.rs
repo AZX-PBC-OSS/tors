@@ -1428,6 +1428,64 @@ fn varying_delta_failure_flood(distinct_candidates: usize) -> Vec<u8> {
 }
 
 #[test]
+fn recording_cap_walker_reports_a_skipped_trailing_over_cap_candidate() {
+    let count = SNIFF_MAX_ZIP_ENTRIES + 1;
+    // A zip64 record must sit past `count * 46` bytes of declared directory
+    // to match the locator; place the earlier valid archive in the tail
+    // window just before it so the backward scan can still resolve it.
+    let archive = zip_of(&[("ok.txt", b"ok")]);
+    let record_at = usize::try_from(count * 46).expect("fixture offset fits usize");
+    let mut bytes = vec![0u8; record_at - archive.len()];
+    bytes.extend_from_slice(&archive);
+    let mut record = Zip64Record::honest(count);
+    record.cd_offset = 0;
+    bytes.extend(record.encode());
+    bytes.extend(zip64_locator(0, record_at as u64, 1));
+    bytes.extend(sentinel_zip32_end_record());
+
+    let mut first = std::io::Cursor::new(bytes.as_slice());
+    let names: Vec<Vec<u8>> =
+        with_seekable_zip_parts(&mut first, bytes.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect("first-resolving walker skips the over-cap trailing candidate")
+        .expect("the earlier valid directory resolves");
+    assert_eq!(names, vec![b"ok.txt".to_vec()]);
+
+    let mut recording = std::io::Cursor::new(bytes.as_slice());
+    let (names, skipped): (Vec<Vec<u8>>, Option<&'static str>) =
+        with_seekable_zip_parts_recording_cap(
+            &mut recording,
+            bytes.len() as u64,
+            |_, parts, skipped| {
+                (
+                    parts.iter().map(|part| part.name.to_vec()).collect(),
+                    skipped,
+                )
+            },
+        )
+        .expect("recording walker resolves the earlier valid directory")
+        .expect("the earlier valid directory resolves");
+    assert_eq!(names, vec![b"ok.txt".to_vec()]);
+    let skipped = skipped.expect("over-cap trailing candidate must be reported");
+    assert!(
+        skipped.contains("100,000-entry"),
+        "unexpected skipped-cap reason: {skipped}"
+    );
+
+    let mut fail_closed = std::io::Cursor::new(bytes.as_slice());
+    match with_seekable_zip_parts_fail_closed(&mut fail_closed, bytes.len() as u64, |_, _| ()) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("100,000-entry"),
+                "unexpected fail-closed refusal: {why}"
+            );
+        }
+        other => panic!("selected reads must refuse the over-cap candidate, got {other:?}"),
+    }
+}
+
+#[test]
 fn varying_delta_failure_flood_is_bounded_by_the_directory_memo_cap() {
     let cap = MAX_DIRECTORY_MEMO_ENTRIES;
     let expected = vec![b"ok.txt".to_vec()];

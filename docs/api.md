@@ -17727,11 +17727,13 @@ placements of one logo share one source and charge `max_total_bytes` once, so
 `sum(image.size_bytes)` can exceed `max_total_bytes` while native retained
 payload remains bounded by it. Auto-detected path reads inspect at most the
 bounded 64 KiB prefix for non-ZIP capability refusals; for a ZIP prefix they
-walk the central directory to resolve the kind and XLSB-workbook flag, then
-reuse the prefix and parsed result for extraction while extraction walks the
-directory again. An explicit `max_bytes` binds before ZIP directory
-inspection or any authoritative read (OOXML path default 512 MiB, HTML path
-default 32 MiB; caller-held `data=` is scanned as supplied).
+walk the central directory once to resolve the kind and XLSB-workbook flag,
+and reuse both the prefix and that parsed directory for extraction. If a
+closer-to-EOF candidate exceeded a directory cap, extraction repeats the walk
+to preserve fail-closed selected-read behavior. An explicit `max_bytes` binds
+before ZIP directory inspection or any authoritative read (OOXML path default
+512 MiB, HTML path default 32 MiB; caller-held `data=` is scanned as
+supplied).
 
 Refused formats fail closed with `ValueError` before whole-file reads: PDF
 (use [`page_images`](#torsdocumentspage_images)), XLSB, ODF, legacy

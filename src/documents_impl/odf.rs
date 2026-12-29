@@ -106,7 +106,7 @@ fn read_package(bytes: &[u8]) -> Result<(Vec<u8>, Option<String>), DocumentError
     let parts = first_eocd_zip_parts(ZipWindow::whole(bytes)).ok_or_else(|| {
         odf_refusal("the container's zip directory did not parse under the decompression audit")
     })?;
-    let find = |name: &[u8]| parts.iter().rev().find(|part| part.name == name);
+    let find = |name: &[u8]| parts.iter().rev().find(|part| part.name.as_ref() == name);
     let content_part = find(CONTENT_PART).ok_or_else(|| {
         odf_refusal("the container carries no content.xml part, so it has no document body")
     })?;

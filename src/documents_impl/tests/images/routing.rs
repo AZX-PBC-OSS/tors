@@ -728,6 +728,108 @@ fn reader_outer_container_outranks_embedded_package_sniffing() {
 }
 
 #[test]
+fn reader_falls_back_to_the_outer_directory_for_an_unrecognized_zip_named_as_ooxml() {
+    let outer = zip_of(&[
+        (
+            "[Content_Types].xml",
+            b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>".as_slice(),
+        ),
+        ("unrelated.xml", b"<unrelated/>".as_slice()),
+    ]);
+    let options = DocumentImagesOptions::default();
+    let whole_err = document_images(&outer, Some("book.xlsx"), None, &options)
+        .expect_err("the package has no root relationships")
+        .to_string();
+    let probed_err = document_images_reader_probed(
+        &mut std::io::Cursor::new(&outer),
+        outer.len() as u64,
+        Some("book.xlsx"),
+        &options,
+    )
+    .expect_err("the package has no root relationships")
+    .to_string();
+    let direct_err = document_images_reader(
+        &mut std::io::Cursor::new(&outer),
+        outer.len() as u64,
+        Some("book.xlsx"),
+        None,
+        &options,
+    )
+    .expect_err("the package has no root relationships")
+    .to_string();
+    assert_eq!(probed_err, whole_err);
+    assert_eq!(direct_err, whole_err);
+    assert!(whole_err.contains("_rels/.rels"), "{whole_err}");
+}
+
+fn minimal_docx_entries() -> Vec<(String, u16, Vec<u8>)> {
+    vec![
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>".to_vec(),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".to_vec(),
+        ),
+        (
+            "word/document.xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>".to_vec(),
+        ),
+    ]
+}
+
+#[test]
+fn probed_reader_reuses_directory_when_name_hint_selects_ooxml_lane() {
+    // Generic content types and a non-conventional main part larger than the
+    // sniffer's fallback part cap leave the kind unresolved. The name hint
+    // still selects DOCX, whose extractor accepts the same package.
+    let main_xml = format!(
+        "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>",
+        "x".repeat(300 * 1024)
+    );
+    let main_bytes = main_xml.into_bytes();
+    let main_len = main_bytes.len();
+    let docx = package_owned(&[
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>".to_vec(),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"custom/main.xml\"/></Relationships>".to_vec(),
+        ),
+        ("custom/main.xml".to_string(), 0, main_bytes),
+    ]);
+    let mut reader = CountingReader::new(docx.clone());
+    let len = reader.len();
+    let result = document_images_reader_probed(
+        &mut reader,
+        len,
+        Some("custom-name.docx"),
+        &DocumentImagesOptions::default(),
+    )
+    .expect("the name-hinted DOCX lane extracts the non-conventional main part");
+    assert_eq!(result.format, "docx");
+    assert!(result.images.is_empty());
+    // Resolving the kind also probes the oversized stored main part through
+    // the sniffer's 256 KiB + 1 overflow read; only another directory walk is
+    // forbidden here.
+    assert!(
+        reader.bytes_read()
+            <= SNIFF_PREFIX_BYTES + docx.len() + main_len + 256 * 1024 + 1 + 64 * 1024,
+        "an unresolved sniff must not cause a second directory walk (read {} bytes from a {}-byte package)",
+        reader.bytes_read(),
+        docx.len()
+    );
+}
+
+#[test]
 fn probed_reader_reuses_prefix_and_parsed_kind_while_preserving_precedence() {
     let options = DocumentImagesOptions::default();
 
@@ -749,24 +851,7 @@ fn probed_reader_reuses_prefix_and_parsed_kind_while_preserving_precedence() {
 
     // 2. Small DOCX (<= 64 KiB): entire file fits in the single prefix read,
     // so zero follow-up disk reads are needed.
-    let docx_core_entries: Vec<(String, u16, Vec<u8>)> = vec![
-        (
-            "[Content_Types].xml".to_string(),
-            0,
-            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>".to_vec(),
-        ),
-        (
-            "_rels/.rels".to_string(),
-            0,
-            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".to_vec(),
-        ),
-        (
-            "word/document.xml".to_string(),
-            0,
-            b"<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>".to_vec(),
-        ),
-    ];
-    let small_docx = package_owned(&docx_core_entries);
+    let small_docx = package_owned(&minimal_docx_entries());
     assert!(small_docx.len() <= SNIFF_PREFIX_BYTES);
     let mut small_reader = CountingReader::new(small_docx.clone());
     let small_len = small_reader.len();
@@ -780,16 +865,49 @@ fn probed_reader_reuses_prefix_and_parsed_kind_while_preserving_precedence() {
         "small DOCX fits in the single prefix read"
     );
 
-    // 3. Large late-ZIP DOCX (> 64 KiB): the prefix and the parsed kind and
-    // XLSB-workbook flag are reused; extraction walks the central directory
-    // again rather than reusing the probe's part list, matching the direct
-    // reader's byte count, and never scans the unreferenced filler blob.
-    let mut large_entries: Vec<(String, u16, Vec<u8>)> = vec![(
-        "word/media/unreferenced.bin".to_string(),
-        0,
-        vec![0u8; 4 * 1024 * 1024],
-    )];
-    large_entries.extend(docx_core_entries);
+    // 3. Large late-ZIP DOCX (> 64 KiB): the prefix, kind, XLSB-workbook flag,
+    // and parsed central directory are reused, so extraction reads the tail
+    // window once rather than walking the directory again, matches the direct
+    // reader exactly, and never scans the unreferenced filler blob.
+    let embedded_png = png(2, 3);
+    let large_docx_document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Picture"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="p"/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#;
+    let large_entries: Vec<(String, u16, Vec<u8>)> = vec![
+        (
+            "word/media/unreferenced.bin".to_string(),
+            0,
+            vec![0u8; 4 * 1024 * 1024],
+        ),
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>".to_vec(),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            0,
+            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".to_vec(),
+        ),
+        (
+            "word/_rels/document.xml.rels".to_string(),
+            0,
+            rels_xml(&[(
+                "rIdImg",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+                "media/image1.png",
+            )])
+            .into_bytes(),
+        ),
+        (
+            "word/document.xml".to_string(),
+            0,
+            large_docx_document.as_bytes().to_vec(),
+        ),
+        (
+            "word/media/image1.png".to_string(),
+            0,
+            embedded_png.clone(),
+        ),
+    ];
     let large_docx = package_owned(&large_entries);
     assert!(large_docx.len() > 4 * 1024 * 1024);
     let mut probed_reader = CountingReader::new(large_docx.clone());
@@ -807,14 +925,20 @@ fn probed_reader_reuses_prefix_and_parsed_kind_while_preserving_precedence() {
     )
     .expect("direct late-ZIP DOCX extraction");
     assert_eq!(probed_result, direct_result);
+    assert_eq!(probed_result.format, "docx");
+    assert_eq!(probed_result.images.len(), 1);
+    let image = &probed_result.images[0];
+    assert_eq!(image.source_path.as_deref(), Some("word/media/image1.png"));
+    assert_eq!(image.location.as_deref(), Some("word/document.xml#rIdImg"));
+    assert_eq!(image.data.as_deref(), Some(embedded_png.as_slice()));
     assert_eq!(
         probed_reader.bytes_read(),
         direct_reader.bytes_read(),
         "probed path lane must match the direct reader without repeating prefix reads"
     );
     assert!(
-        probed_reader.bytes_read() < 3 * 1024 * 1024,
-        "late-ZIP DOCX must not read the unreferenced 4 MiB blob (read {} bytes)",
+        probed_reader.bytes_read() <= SNIFF_PREFIX_BYTES + SEEK_TAIL_WINDOW_BYTES + 64 * 1024,
+        "late-ZIP DOCX must read the central-directory tail window once (read {} bytes, tail window {SEEK_TAIL_WINDOW_BYTES})",
         probed_reader.bytes_read()
     );
 
@@ -852,6 +976,126 @@ fn probed_reader_reuses_prefix_and_parsed_kind_while_preserving_precedence() {
         capped_err.to_string().contains("ceiling"),
         "explicit max_bytes must refuse an over-budget DOCX: {capped_err}"
     );
+}
+
+#[test]
+fn probed_reader_keeps_fail_closed_refusal_for_a_skipped_over_cap_candidate() {
+    let count = SNIFF_MAX_ZIP_ENTRIES + 1;
+    let record_at = usize::try_from(count * 46).expect("fixture offset fits usize");
+    let mut entries = minimal_docx_entries();
+    entries.push(("pad.bin".to_string(), 0, Vec::new()));
+    let base = package_owned(&entries);
+    let pad_len = record_at
+        .checked_sub(base.len())
+        .expect("fixture offset covers the base package");
+    entries.last_mut().expect("pad entry").2 = vec![0u8; pad_len];
+    let mut bytes = package_owned(&entries);
+    assert_eq!(bytes.len(), record_at);
+
+    bytes.extend_from_slice(&ZIP64_EOCD_SIG);
+    bytes.extend_from_slice(&44u64.to_le_bytes());
+    bytes.extend_from_slice(&45u16.to_le_bytes());
+    bytes.extend_from_slice(&45u16.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&ZIP64_LOCATOR_SIG);
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&(record_at as u64).to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&ZIP_EOCD_SIG);
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+    bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    let options = DocumentImagesOptions::default();
+    let mut probed_reader = CountingReader::new(bytes.clone());
+    let len = probed_reader.len();
+    let probed_err =
+        document_images_reader_probed(&mut probed_reader, len, Some("over-cap.docx"), &options)
+            .expect_err("an over-cap trailing candidate must stay refused on the probed lane");
+    let mut direct_reader = CountingReader::new(bytes.clone());
+    let direct_err = document_images_reader(
+        &mut direct_reader,
+        len,
+        Some("over-cap.docx"),
+        None,
+        &options,
+    )
+    .expect_err("an over-cap trailing candidate must stay refused on the direct lane");
+    let mut explicit_reader = CountingReader::new(bytes);
+    let explicit_err = document_images_reader(
+        &mut explicit_reader,
+        len,
+        Some("over-cap.docx"),
+        Some("docx"),
+        &options,
+    )
+    .expect_err("an over-cap trailing candidate must stay refused on the explicit lane");
+
+    for (label, err) in [
+        ("probed", probed_err),
+        ("direct", direct_err),
+        ("explicit", explicit_err),
+    ] {
+        let message = err.to_string();
+        assert!(
+            message.contains("docx container's zip directory exceeded a bounded read cap"),
+            "{label}: {message}"
+        );
+    }
+}
+
+#[test]
+fn probed_reader_walks_late_zip_directory_once_for_pptx_and_xlsx_lanes() {
+    let options = DocumentImagesOptions::default();
+    let mut xlsx_entries = minimal_xlsx_entries();
+    xlsx_entries.push((
+        "xl/media/unreferenced.bin".to_string(),
+        0,
+        vec![0u8; 4 * 1024 * 1024],
+    ));
+    let xlsx = package_owned(&xlsx_entries);
+
+    let pptx_content_types = b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/></Types>";
+    let pptx_root_rels = b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>";
+    let presentation = b"<?xml version=\"1.0\"?><p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:sldIdLst/></p:presentation>";
+    let pptx = package_owned(&[
+        (
+            "ppt/media/unreferenced.bin".to_string(),
+            0,
+            vec![0u8; 4 * 1024 * 1024],
+        ),
+        (
+            "[Content_Types].xml".to_string(),
+            0,
+            pptx_content_types.to_vec(),
+        ),
+        ("_rels/.rels".to_string(), 0, pptx_root_rels.to_vec()),
+        ("ppt/presentation.xml".to_string(), 0, presentation.to_vec()),
+    ]);
+
+    for (format, bytes, hint) in [("pptx", pptx, "large.pptx"), ("xlsx", xlsx, "large.xlsx")] {
+        let mut reader = CountingReader::new(bytes.clone());
+        let len = reader.len();
+        let result = document_images_reader_probed(&mut reader, len, Some(hint), &options)
+            .unwrap_or_else(|err| panic!("{format}: {err}"));
+        assert_eq!(result.format, format);
+        assert!(result.images.is_empty());
+        assert_eq!(result.unreadable_parts, Vec::<String>::new());
+        assert!(
+            reader.bytes_read() <= SNIFF_PREFIX_BYTES + SEEK_TAIL_WINDOW_BYTES + 64 * 1024,
+            "{format}: late-ZIP extraction must read the directory tail window once (read {} bytes)",
+            reader.bytes_read()
+        );
+    }
 }
 
 #[test]
