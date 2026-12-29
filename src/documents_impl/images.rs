@@ -163,13 +163,17 @@ pub fn document_images_reader_probed<R: std::io::Read + std::io::Seek>(
         Ok(inspection) => (inspection, None),
         Err(err) => (None, Some(err)),
     };
-    let resolved = resolve_probed_reader_kind(
-        &prefix,
-        whole_in_prefix,
-        zip_prefix,
-        inspection.as_ref(),
-        name_hint,
-    );
+    let resolved = if deferred_zip_err.is_some() {
+        None
+    } else {
+        resolve_probed_reader_kind(
+            &prefix,
+            whole_in_prefix,
+            zip_prefix,
+            inspection.as_ref(),
+            name_hint,
+        )
+    };
     if let Some((kind, extension_only)) = resolved {
         let _lane = images_engine_with_prefix(kind, &prefix, inspection.is_none())?;
         let has_workbook_bin = inspection.as_ref().map_or_else(

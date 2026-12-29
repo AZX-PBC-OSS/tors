@@ -1099,6 +1099,37 @@ fn probed_reader_walks_late_zip_directory_once_for_pptx_and_xlsx_lanes() {
 }
 
 #[test]
+fn reader_preserves_zip_failure_precedence_over_name_hint_capability() {
+    let mut bytes = ZIP_LOCAL_HEADER_SIG.to_vec();
+    bytes.extend_from_slice(&ZIP_EOCD_SIG);
+    let options = DocumentImagesOptions::default();
+
+    let probed_err = document_images_reader_probed(
+        &mut std::io::Cursor::new(&bytes),
+        bytes.len() as u64,
+        Some("broken.pdf"),
+        &options,
+    )
+    .expect_err("an unresolvable ZIP directory must refuse");
+    let direct_err = document_images_reader(
+        &mut std::io::Cursor::new(&bytes),
+        bytes.len() as u64,
+        Some("broken.pdf"),
+        None,
+        &options,
+    )
+    .expect_err("the direct reader must refuse the same ZIP directory");
+
+    assert_eq!(probed_err.to_string(), direct_err.to_string());
+    assert!(
+        probed_err
+            .to_string()
+            .contains("zip central directory did not resolve"),
+        "the filename's PDF capability refusal masked the ZIP failure: {probed_err}"
+    );
+}
+
+#[test]
 fn probed_reader_enforces_explicit_max_bytes_before_zip_directory_inspection() {
     let entries: Vec<(String, u16, Vec<u8>)> = vec![
         (
