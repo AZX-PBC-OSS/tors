@@ -279,8 +279,10 @@ pub const MAX_ROUNDS: usize = 32;
 // --- charsets and boundaries ---------------------------------------------
 
 /// An ASCII byte class a run or part consumes. The named sets are the
-/// documented vocabulary; `Custom` is a caller's explicit char set (ASCII
-/// only, so a multi-byte scalar can never be split by a run).
+/// documented vocabulary; `Custom` is a caller's explicit char set (non-empty
+/// ASCII only, so a multi-byte scalar can never be split by a run). A
+/// directly constructed `Custom` that violates this is refused when a
+/// redactor compiles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Charset {
     Alnum,
@@ -366,13 +368,65 @@ impl Charset {
             _ => 0,
         }
     }
+}
+
+/// A validated charset normalized once at compile time. Byte membership is
+/// one bit test in a fixed 256-bit set, and equality compares the fixed-size
+/// value (four words, never the configured string), so `RunTable` slots and
+/// `DelimitedKey` keys compare in constant time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompiledCharset {
+    bits: [u64; 4],
+    /// `non_ws_delim` is the one scalar-aware class: its `contains_char`
+    /// reads Python whitespace rather than the byte bitmap.
+    unicode_ws_delim: bool,
+}
+
+impl CompiledCharset {
+    /// Validate and normalize a spec charset. `field` names the offending
+    /// rule field in the fail-closed refusal; the configured length must be
+    /// charged by the caller before this normalization deduplicates bytes.
+    fn compile(charset: &Charset, field: &str) -> Result<Self> {
+        let mut bits = [0u64; 4];
+        let unicode_ws_delim = match charset {
+            Charset::Custom(chars) => {
+                if chars.is_empty() || !chars.is_ascii() {
+                    return Err(RedactorError::new(format!(
+                        "{field} must be non-empty and ASCII only"
+                    )));
+                }
+                for &byte in chars.as_bytes() {
+                    bits[usize::from(byte) >> 6] |= 1u64 << (usize::from(byte) & 63);
+                }
+                false
+            }
+            named => {
+                for byte in 0u8..=255 {
+                    if named.contains(byte) {
+                        bits[usize::from(byte) >> 6] |= 1u64 << (usize::from(byte) & 63);
+                    }
+                }
+                matches!(named, Charset::NonWsDelim)
+            }
+        };
+        Ok(Self {
+            bits,
+            unicode_ws_delim,
+        })
+    }
+
+    /// Is `b` in the class? One bit test.
+    #[inline]
+    fn contains(&self, b: u8) -> bool {
+        (self.bits[usize::from(b) >> 6] >> (usize::from(b) & 63)) & 1 != 0
+    }
 
     /// Is the scalar in the class? A non-ASCII scalar is outside every
-    /// ASCII named set. `non_ws_delim` is the one Unicode-aware class: its
-    /// name means Python `\\s` whitespace, including its four file-separator
+    /// ASCII class; `non_ws_delim` is the one Unicode-aware class: its name
+    /// means Python `\\s` whitespace, including its four file-separator
     /// controls beyond Rust's Unicode `White_Space` property.
     fn contains_char(&self, c: char) -> bool {
-        if matches!(self, Self::NonWsDelim) {
+        if self.unicode_ws_delim {
             return !is_python_space(c) && !matches!(c, ',' | ';' | '"' | '\'' | '\\');
         }
         let mut buf = [0u8; 4];
@@ -406,6 +460,34 @@ impl Boundary {
             _ => return None,
         })
     }
+}
+
+/// A spec boundary validated and normalized at compile time; the compiled
+/// rules hold only this form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompiledBoundary {
+    None,
+    Word,
+    Token,
+    Exclude(CompiledCharset),
+}
+
+impl CompiledBoundary {
+    /// Validate and normalize a spec boundary, returning it and the
+    /// configured charset bytes it charges before normalization.
+    fn compile(boundary: Boundary, field: &str) -> Result<(Self, usize)> {
+        Ok(match boundary {
+            Boundary::None => (Self::None, 0),
+            Boundary::Word => (Self::Word, 0),
+            Boundary::Token => (Self::Token, 0),
+            Boundary::Exclude(charset) => {
+                let bytes = charset.spec_bytes();
+                let compiled =
+                    CompiledCharset::compile(&charset, &format!("{field} exclude charset"))?;
+                (Self::Exclude(compiled), bytes)
+            }
+        })
+    }
 
     /// Is `c` a member of the boundary's class?
     fn excludes(&self, c: char) -> bool {
@@ -419,13 +501,6 @@ impl Boundary {
             Self::Word => c == '_' || c.is_ascii_alphanumeric(),
             Self::Token => c == '_' || c == '-' || c.is_ascii_alphanumeric(),
             Self::Exclude(charset) => charset.contains_char(c),
-        }
-    }
-
-    fn spec_bytes(&self) -> usize {
-        match self {
-            Self::Exclude(charset) => charset.spec_bytes(),
-            _ => 0,
         }
     }
 
@@ -501,7 +576,42 @@ pub enum Seg {
     },
 }
 
-impl Seg {
+/// A spec segment validated and normalized at compile time; the compiled
+/// rules hold only this form, so no scan touches a spec `Charset`.
+#[derive(Clone, Debug)]
+enum CompiledSeg {
+    Literal {
+        value: String,
+        case_insensitive: bool,
+        capture: bool,
+    },
+    Run {
+        charset: CompiledCharset,
+        min: usize,
+        max: Option<usize>,
+        maximal: bool,
+        capture: bool,
+    },
+    Delimited {
+        delim: u8,
+        charset: CompiledCharset,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        min_part_len: usize,
+        max_part_len: Option<usize>,
+        trailing_delim: bool,
+        capture: bool,
+    },
+    Repeat {
+        item: Box<CompiledSeg>,
+        min: usize,
+        max: usize,
+        sep: Option<String>,
+        capture: bool,
+    },
+}
+
+impl CompiledSeg {
     fn capture(&self) -> bool {
         match self {
             Self::Literal { capture, .. }
@@ -520,85 +630,6 @@ impl Seg {
                 Self::Repeat { item, .. } => item.has_capture(),
                 _ => false,
             }
-    }
-
-    /// Reject an empty literal (it would match at every position).
-    fn validate(&self, remaining: &mut usize) -> Result<()> {
-        // Repeat items are segments of this rule too. Charge every nesting
-        // level before recursing so a config cannot bypass the segment budget
-        // (or exhaust the native stack) through a chain of Repeat items.
-        if *remaining == 0 {
-            return Err(RedactorError::new(format!(
-                "segments must hold at most {MAX_SEGMENTS} entries, including nested repeat items"
-            )));
-        }
-        *remaining -= 1;
-        match self {
-            Self::Literal { value, .. } => {
-                if value.is_empty() {
-                    return Err(RedactorError::new("segment literal must be non-empty"));
-                }
-            }
-            Self::Run { min, max, .. } => {
-                if max.is_some_and(|max| max < *min) {
-                    return Err(RedactorError::new("run max must be >= min"));
-                }
-            }
-            Self::Delimited {
-                min_parts,
-                max_parts,
-                min_part_len,
-                max_part_len,
-                ..
-            } => {
-                if *min_parts == 0 {
-                    return Err(RedactorError::new("delimited min_parts must be >= 1"));
-                }
-                if *min_part_len == 0 {
-                    return Err(RedactorError::new("delimited min_part_len must be >= 1"));
-                }
-                if max_parts.is_some_and(|max| max < *min_parts) {
-                    return Err(RedactorError::new(
-                        "delimited max_parts must be >= min_parts",
-                    ));
-                }
-                if let Some(max) = *max_part_len
-                    && max < *min_part_len
-                {
-                    return Err(RedactorError::new(
-                        "delimited max_part_len must be >= min_part_len",
-                    ));
-                }
-            }
-            Self::Repeat { item, min, max, .. } => {
-                if *max == 0 || *max > MAX_REPEAT {
-                    return Err(RedactorError::new(format!(
-                        "repeat max must be in 1..={MAX_REPEAT}"
-                    )));
-                }
-                if min > max {
-                    return Err(RedactorError::new("repeat min must be <= max"));
-                }
-                item.validate(remaining)?;
-                if item.has_capture() {
-                    return Err(RedactorError::new(
-                        "repeat items must not set capture; capture the repeat itself",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The spec bytes this segment carries, for the total budget.
-    fn spec_bytes(&self) -> usize {
-        match self {
-            Self::Literal { value, .. } => value.len(),
-            Self::Run { charset, .. } | Self::Delimited { charset, .. } => charset.spec_bytes(),
-            Self::Repeat { item, sep, .. } => {
-                item.spec_bytes() + sep.as_ref().map_or(0, String::len)
-            }
-        }
     }
 
     /// Match this segment at `pos`, ignoring capture flags (a Repeat's
@@ -843,7 +874,11 @@ impl RunSlot {
 /// candidates ask in, and pays at most one O(text) pass per charset it actually
 /// thrashes.
 struct RunTable<'a> {
-    slots: Vec<(Charset, RunSlot)>,
+    /// The rule's distinct normalized run charsets, borrowed from the
+    /// compiled rule so one scan never clones or re-normalizes them.
+    charsets: &'a [CompiledCharset],
+    /// One lazily filled cache per entry of `charsets`.
+    slots: Vec<RunSlot>,
     /// The scan's text. The one Unicode-aware class (`non_ws_delim`) decodes
     /// scalars, so it needs a `&str`; re-deriving one from the byte slice at
     /// every run walk would re-validate the WHOLE buffer per candidate — an
@@ -861,18 +896,14 @@ struct RunTable<'a> {
 }
 
 impl<'a> RunTable<'a> {
-    fn new(charsets: Vec<Charset>, text: &'a str, budget: usize) -> Self {
+    fn new(charsets: &'a [CompiledCharset], text: &'a str, budget: usize) -> Self {
         Self {
+            charsets,
             slots: charsets
-                .into_iter()
-                .map(|charset| {
-                    (
-                        charset,
-                        RunSlot::Sparse {
-                            last: None,
-                            scanned: 0,
-                        },
-                    )
+                .iter()
+                .map(|_| RunSlot::Sparse {
+                    last: None,
+                    scanned: 0,
                 })
                 .collect(),
             text,
@@ -890,12 +921,12 @@ impl<'a> RunTable<'a> {
 
     /// The end of the charset run starting at `pos` (memoized when a later or
     /// earlier position connects to that run), or `pos` outside the class.
-    fn end(&mut self, charset: &Charset, pos: usize) -> usize {
+    fn end(&mut self, charset: &CompiledCharset, pos: usize) -> usize {
         let pos = pos.min(self.text.len());
-        let Some(slot) = self.slots.iter().position(|(known, _)| known == charset) else {
+        let Some(slot) = self.charsets.iter().position(|known| known == charset) else {
             return run_end(self.text, self.text.as_bytes(), pos, charset);
         };
-        if let Some(table) = self.slots[slot].1.dense() {
+        if let Some(table) = self.slots[slot].dense() {
             return table.get(pos);
         }
         // An empty run at the end of the text can never become a useful entry:
@@ -904,7 +935,7 @@ impl<'a> RunTable<'a> {
             return pos;
         }
         let budget = self.budget;
-        let RunSlot::Sparse { last, scanned } = &mut self.slots[slot].1 else {
+        let RunSlot::Sparse { last, scanned } = &mut self.slots[slot] else {
             unreachable!("dense slots answer above")
         };
         let (end, work, next) = sparse_run_end(self.text, pos, charset, *last);
@@ -928,24 +959,24 @@ impl<'a> RunTable<'a> {
         {
             self.promotions += 1;
         }
-        self.slots[slot].1 = RunSlot::Dense(dense);
+        self.slots[slot] = RunSlot::Dense(dense);
         end
     }
 
     /// Force `charset`'s slot dense, so a dense delimited table is built from
     /// O(1) run lookups rather than charging the sparse walk it supersedes.
-    fn promote(&mut self, charset: &Charset) {
-        let Some(slot) = self.slots.iter().position(|(known, _)| known == charset) else {
+    fn promote(&mut self, charset: &CompiledCharset) {
+        let Some(slot) = self.charsets.iter().position(|known| known == charset) else {
             return;
         };
-        if self.slots[slot].1.dense().is_some() {
+        if self.slots[slot].dense().is_some() {
             return;
         }
         #[cfg(test)]
         {
             self.promotions += 1;
         }
-        self.slots[slot].1 = RunSlot::Dense(dense_run_table(self.text, charset));
+        self.slots[slot] = RunSlot::Dense(dense_run_table(self.text, charset));
     }
 }
 
@@ -954,7 +985,7 @@ impl<'a> RunTable<'a> {
 fn sparse_run_end(
     text: &str,
     pos: usize,
-    charset: &Charset,
+    charset: &CompiledCharset,
     last: Option<(usize, usize)>,
 ) -> (usize, usize, Option<(usize, usize)>) {
     match last {
@@ -982,12 +1013,12 @@ fn sparse_run_end(
 /// containing byte `p`, so every query is one lookup. Built in one backward
 /// pass — a run walk is forward-only, its end is therefore already known when
 /// its start is reached.
-fn dense_run_table(text: &str, charset: &Charset) -> IndexBuf {
+fn dense_run_table(text: &str, charset: &CompiledCharset) -> IndexBuf {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut table = IndexBuf::new(len + 1, 0, len < u32::MAX as usize);
     table.set(len, len);
-    if matches!(charset, Charset::NonWsDelim) {
+    if charset.unicode_ws_delim {
         let mut end = len;
         for (index, scalar) in text.char_indices().rev() {
             let stop = is_python_space(scalar) || matches!(scalar, ',' | ';' | '"' | '\'' | '\\');
@@ -1014,11 +1045,12 @@ fn dense_run_table(text: &str, charset: &Charset) -> IndexBuf {
 
 /// The geometry key of one `Seg::Delimited` chain cache: parts depend only on
 /// `(delim, charset, min_part_len, max_part_len)`, which is why the per-query
-/// slicing lives in [`DelimitedWindow`] instead.
+/// slicing lives in [`DelimitedWindow`] instead. `charset` is a fixed-size
+/// compiled value, so key equality never scans a configured string.
 #[derive(Clone, PartialEq, Eq)]
 struct DelimitedKey {
     delim: u8,
-    charset: Charset,
+    charset: CompiledCharset,
     min_part_len: usize,
     max_part_len: Option<usize>,
 }
@@ -1202,7 +1234,7 @@ impl OverlapSuffix {
         bytes: &[u8],
         pos: usize,
         delim: u8,
-        charset: &Charset,
+        charset: &CompiledCharset,
         window: DelimitedWindow,
         runs: &mut RunTable<'_>,
     ) -> Option<usize> {
@@ -1320,14 +1352,14 @@ struct RunMemo<'a> {
 }
 
 impl<'a> RunMemo<'a> {
-    fn new(charsets: Vec<Charset>, text: &'a str) -> Self {
+    fn new(charsets: &'a [CompiledCharset], text: &'a str) -> Self {
         let run_budget = text.len().max(MIN_MEMO_BUDGET);
         let delimited_budget = text.len().saturating_mul(2).max(MIN_MEMO_BUDGET);
         Self::with_budgets(charsets, text, run_budget, delimited_budget)
     }
 
     fn with_budgets(
-        charsets: Vec<Charset>,
+        charsets: &'a [CompiledCharset],
         text: &'a str,
         run_budget: usize,
         delimited_budget: usize,
@@ -1350,7 +1382,7 @@ impl<'a> RunMemo<'a> {
 
     /// The end of the charset run starting at `pos` (memoized when a
     /// later position lies inside that run), or `pos` outside the class.
-    fn end(&mut self, charset: &Charset, pos: usize) -> usize {
+    fn end(&mut self, charset: &CompiledCharset, pos: usize) -> usize {
         self.runs.end(charset, pos)
     }
 
@@ -1360,7 +1392,7 @@ impl<'a> RunMemo<'a> {
         &mut self,
         pos: usize,
         delim: u8,
-        charset: &Charset,
+        charset: &CompiledCharset,
         min_part_len: usize,
         max_part_len: Option<usize>,
         window: DelimitedWindow,
@@ -1383,13 +1415,13 @@ impl<'a> RunMemo<'a> {
             known.delim == delim
                 && known.min_part_len == min_part_len
                 && known.max_part_len == max_part_len
-                && &known.charset == charset
+                && known.charset == *charset
         }) {
             Some(slot) => slot,
             None => {
                 let key = DelimitedKey {
                     delim,
-                    charset: charset.clone(),
+                    charset: *charset,
                     min_part_len,
                     max_part_len,
                 };
@@ -1408,7 +1440,7 @@ impl<'a> RunMemo<'a> {
                     return dense.match_at(bytes, pos, delim, &key.charset, window, &mut self.runs);
                 }
                 DelimitedSlot::Sparse { walked } => {
-                    // `Seg::validate` permits non-ASCII `delim` bytes in Rust.
+                    // The spec permits non-ASCII `delim` bytes in Rust.
                     // A non-ASCII delimiter byte can neither guarantee a char
                     // boundary at `end + 1` nor satisfy the dense stride
                     // invariants below, so this `delim.is_ascii()` guard is
@@ -1469,13 +1501,19 @@ impl<'a> RunMemo<'a> {
 }
 
 /// The end of the charset run starting at `pos`.
-fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &Charset) -> usize {
+fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &CompiledCharset) -> usize {
     run_end_until(text, bytes, pos, bytes.len(), charset)
 }
 
 /// The end of the charset run starting at `pos`, stopping at `limit` (a char boundary).
-fn run_end_until(text: &str, bytes: &[u8], pos: usize, limit: usize, charset: &Charset) -> usize {
-    if matches!(charset, Charset::NonWsDelim) {
+fn run_end_until(
+    text: &str,
+    bytes: &[u8],
+    pos: usize,
+    limit: usize,
+    charset: &CompiledCharset,
+) -> usize {
+    if charset.unicode_ws_delim {
         // `pos` and `limit` are char boundaries by construction (every advance
         // is a whole scalar), so walking the scan's own text is the run walk.
         let mut end = pos;
@@ -1509,7 +1547,7 @@ fn floor_char_boundary(text: &str, mut pos: usize) -> usize {
 /// `max_part_len`, never splitting a Unicode scalar.
 fn part_len_at(
     pos: usize,
-    charset: &Charset,
+    charset: &CompiledCharset,
     max_part_len: Option<usize>,
     runs: &mut RunTable<'_>,
 ) -> usize {
@@ -1534,7 +1572,7 @@ fn part_len_at(
 /// capturing segment's span reported (at most one is legal; compile
 /// enforces that).
 fn match_segments(
-    segments: &[Seg],
+    segments: &[CompiledSeg],
     bytes: &[u8],
     pos: usize,
     memo: &mut RunMemo<'_>,
@@ -1708,12 +1746,12 @@ impl Validator {
 
 /// Can any byte of this segment sequence be a `,`? A comma is what makes
 /// the geo validator's answer depend on a capture's full suffix.
-fn segments_can_contain_comma(segments: &[Seg]) -> bool {
+fn segments_can_contain_comma(segments: &[CompiledSeg]) -> bool {
     segments.iter().any(|segment| match segment {
-        Seg::Literal { value, .. } => value.contains(','),
-        Seg::Run { charset, .. } => charset.contains(b','),
-        Seg::Delimited { delim, charset, .. } => *delim == b',' || charset.contains(b','),
-        Seg::Repeat { item, sep, .. } => {
+        CompiledSeg::Literal { value, .. } => value.contains(','),
+        CompiledSeg::Run { charset, .. } => charset.contains(b','),
+        CompiledSeg::Delimited { delim, charset, .. } => *delim == b',' || charset.contains(b','),
+        CompiledSeg::Repeat { item, sep, .. } => {
             sep.as_deref().is_some_and(|sep| sep.contains(','))
                 || segments_can_contain_comma(std::slice::from_ref(item))
         }
@@ -1724,19 +1762,19 @@ fn segments_can_contain_comma(segments: &[Seg]) -> bool {
 /// bounds? An uncapped run or delimited part (or a repeat of one) can span
 /// the text, and any such segment lets many different starts share one
 /// capture end — which is what makes a per-capture scan quadratic.
-fn segments_unbounded(segments: &[Seg]) -> bool {
+fn segments_unbounded(segments: &[CompiledSeg]) -> bool {
     segments.iter().any(|segment| match segment {
-        Seg::Run {
+        CompiledSeg::Run {
             max: None,
             maximal: true,
             ..
         } => true,
-        Seg::Delimited {
+        CompiledSeg::Delimited {
             max_parts,
             max_part_len,
             ..
         } => max_parts.is_none() || max_part_len.is_none(),
-        Seg::Repeat { item, .. } => segments_unbounded(std::slice::from_ref(item)),
+        CompiledSeg::Repeat { item, .. } => segments_unbounded(std::slice::from_ref(item)),
         _ => false,
     })
 }
@@ -2251,23 +2289,19 @@ impl BuiltinRule {
                     exempt_regions: Vec::new(),
                 }
             }
-            // The PII report applies the exemption while assembling its
-            // internal passes, so an exempt candidate cannot consume text a
-            // nested or later candidate needs. Its text is discarded here.
+            // The span-only PII scan applies exemptions during its internal
+            // passes, so an exempt candidate cannot consume text a nested or
+            // later candidate needs, and returns original-coordinate spans
+            // without rendering report text, counts, or ordinary digests.
             Self::Pii(rules) => {
-                let report = if let Some(allow_fn) = allow {
-                    pii_impl::scrub_pii_report_with_allowlist(text, rules, salt, |start, end| {
-                        allow_fn(start, end).is_allowed()
-                    })
+                let spans = if let Some(allow_fn) = allow {
+                    let mut allow_pii = |start, end| allow_fn(start, end).is_allowed();
+                    pii_impl::scrub_pii_spans(text, rules, salt, Some(&mut allow_pii))
                 } else {
-                    pii_impl::scrub_pii_report(text, rules, salt)
+                    pii_impl::scrub_pii_spans(text, rules, salt, None)
                 };
                 BuiltinSpans {
-                    spans: report
-                        .spans
-                        .into_iter()
-                        .map(|span| (span.start, span.end))
-                        .collect(),
+                    spans,
                     strict_auth: Vec::new(),
                     strict_candidate_frames: Vec::new(),
                     auth_companion: Vec::new(),
@@ -2609,26 +2643,25 @@ enum RuleKind {
         min_tail: usize,
         max_tail: Option<usize>,
         maximal: bool,
-        tail_charset: Charset,
-        run_slots: Vec<Charset>,
-        left: Boundary,
-        right: Boundary,
+        tail_charset: CompiledCharset,
+        left: CompiledBoundary,
+        right: CompiledBoundary,
         escape_carveouts: bool,
     },
     Segment {
-        segments: Vec<Seg>,
-        run_slots: Vec<Charset>,
-        left: Boundary,
-        right: Boundary,
+        segments: Vec<CompiledSeg>,
+        run_slots: Vec<CompiledCharset>,
+        left: CompiledBoundary,
+        right: CompiledBoundary,
     },
     Context {
         phrases: AhoCorasick,
         sep_chars: Vec<char>,
         max_sep_bytes: usize,
-        value_segments: Vec<Seg>,
-        run_slots: Vec<Charset>,
-        left: Boundary,
-        right: Boundary,
+        value_segments: Vec<CompiledSeg>,
+        run_slots: Vec<CompiledCharset>,
+        left: CompiledBoundary,
+        right: CompiledBoundary,
     },
     /// A `key = value` shape: the key is read backwards from each
     /// `=`/`:` delimiter, the value forwards. [`KvScan`] carries the compiled
@@ -2647,8 +2680,8 @@ enum RuleKind {
 struct LiteralScan {
     automaton: AhoCorasick,
     max_literal_bytes: usize,
-    left: Boundary,
-    right: Boundary,
+    left: CompiledBoundary,
+    right: CompiledBoundary,
 }
 
 /// One compiled `kv` rule: the shared key engine, the boundary and anchor
@@ -8286,13 +8319,12 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             max_tail,
             maximal,
             tail_charset,
-            run_slots,
             left,
             right,
             escape_carveouts,
         } => {
             let bytes = text.as_bytes();
-            let mut memo = RunMemo::new(run_slots.clone(), text);
+            let mut memo = RunMemo::new(std::slice::from_ref(tail_charset), text);
             for hit in prefixes.find_overlapping_iter(text) {
                 let start = hit.start();
                 let tail_start = hit.end();
@@ -8361,7 +8393,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             right,
         } => {
             let bytes = text.as_bytes();
-            let mut memo = RunMemo::new(run_slots.clone(), text);
+            let mut memo = RunMemo::new(run_slots, text);
             let mut pos = 0usize;
             while pos < text.len() {
                 if left.holds_before(text, pos)
@@ -8412,7 +8444,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             right,
         } => {
             let bytes = text.as_bytes();
-            let mut memo = RunMemo::new(run_slots.clone(), text);
+            let mut memo = RunMemo::new(run_slots, text);
             for hit in phrases.find_overlapping_iter(text) {
                 let phrase_start = hit.start();
                 let phrase_end = hit.end();
@@ -8969,7 +9001,13 @@ fn compile_kind(
             if max_tail.is_some_and(|max| max < min_tail) {
                 return Err(RedactorError::new(context("max_tail must be >= min_tail")));
             }
-            *spec_bytes += tail_charset.spec_bytes() + left.spec_bytes() + right.spec_bytes();
+            *spec_bytes = (*spec_bytes).saturating_add(tail_charset.spec_bytes());
+            let tail_charset = CompiledCharset::compile(&tail_charset, &context("tail_charset"))?;
+            let (left, left_bytes) = CompiledBoundary::compile(left, &context("left"))?;
+            let (right, right_bytes) = CompiledBoundary::compile(right, &context("right"))?;
+            *spec_bytes = (*spec_bytes)
+                .saturating_add(left_bytes)
+                .saturating_add(right_bytes);
             let automaton = build_automaton(&prefixes, case_insensitive)
                 .map_err(|err| RedactorError::new(context(&err)))?;
             Ok((
@@ -8978,7 +9016,6 @@ fn compile_kind(
                     min_tail,
                     max_tail,
                     maximal,
-                    run_slots: vec![tail_charset.clone()],
                     tail_charset,
                     left,
                     right,
@@ -8994,20 +9031,19 @@ fn compile_kind(
             left,
             right,
         } => {
-            check_segments(&segments, name, spec_bytes)?;
-            *spec_bytes += left.spec_bytes() + right.spec_bytes();
-            let mut captures = 0usize;
-            for segment in &segments {
-                if segment.capture() {
-                    captures += 1;
-                }
-            }
+            let segments =
+                compile_segments(segments, name, "segments", case_insensitive, spec_bytes)?;
+            let (left, left_bytes) = CompiledBoundary::compile(left, &context("left"))?;
+            let (right, right_bytes) = CompiledBoundary::compile(right, &context("right"))?;
+            *spec_bytes = (*spec_bytes)
+                .saturating_add(left_bytes)
+                .saturating_add(right_bytes);
+            let captures = segments.iter().filter(|segment| segment.capture()).count();
             if captures > 1 {
                 return Err(RedactorError::new(context(
                     "at most one segment may set capture",
                 )));
             }
-            let segments = apply_case(segments, case_insensitive);
             let run_slots = run_charsets(&segments);
             Ok((
                 RuleKind::Segment {
@@ -9057,8 +9093,19 @@ fn compile_kind(
                     "sep_chars must not contain a newline or carriage return",
                 )));
             }
-            *spec_bytes += sep_chars.len() + left.spec_bytes() + right.spec_bytes();
-            check_segments(&value_segments, name, spec_bytes)?;
+            *spec_bytes = (*spec_bytes).saturating_add(sep_chars.len());
+            let (left, left_bytes) = CompiledBoundary::compile(left, &context("left"))?;
+            let (right, right_bytes) = CompiledBoundary::compile(right, &context("right"))?;
+            *spec_bytes = (*spec_bytes)
+                .saturating_add(left_bytes)
+                .saturating_add(right_bytes);
+            let value_segments = compile_segments(
+                value_segments,
+                name,
+                "value_segments",
+                case_insensitive,
+                spec_bytes,
+            )?;
             if value_segments
                 .iter()
                 .filter(|segment| segment.capture())
@@ -9072,7 +9119,6 @@ fn compile_kind(
             let automaton = build_automaton(&phrases, case_insensitive)
                 .map_err(|err| RedactorError::new(context(&err)))?;
             let replace_capture = target == RedactTarget::Value;
-            let value_segments = apply_case(value_segments, case_insensitive);
             let run_slots = run_charsets(&value_segments);
             Ok((
                 RuleKind::Context {
@@ -9173,7 +9219,11 @@ fn compile_kind(
                 // survived the union.
                 *spec_bytes += literal.len();
             }
-            *spec_bytes += left.spec_bytes() + right.spec_bytes();
+            let (left, left_bytes) = CompiledBoundary::compile(left, &context("left"))?;
+            let (right, right_bytes) = CompiledBoundary::compile(right, &context("right"))?;
+            *spec_bytes = (*spec_bytes)
+                .saturating_add(left_bytes)
+                .saturating_add(right_bytes);
             let mut literals = literals;
             literals.sort_unstable();
             literals.dedup();
@@ -9206,22 +9256,18 @@ fn compile_kind(
 }
 
 /// The distinct charsets a segment sequence resolves runs for, in first-use
-/// order: every `Run`/`Delimited` charset (`RunMemo`'s slots).
-fn run_charsets(segments: &[Seg]) -> Vec<Charset> {
-    fn collect(seg: &Seg, out: &mut Vec<Charset>) {
+/// order: every `Run`/`Delimited` charset (`RunMemo`'s slots). Equivalent
+/// normalized charsets share one slot.
+fn run_charsets(segments: &[CompiledSeg]) -> Vec<CompiledCharset> {
+    fn collect(seg: &CompiledSeg, out: &mut Vec<CompiledCharset>) {
         match seg {
-            Seg::Run { charset, .. } => {
+            CompiledSeg::Run { charset, .. } | CompiledSeg::Delimited { charset, .. } => {
                 if !out.contains(charset) {
-                    out.push(charset.clone());
+                    out.push(*charset);
                 }
             }
-            Seg::Delimited { charset, .. } => {
-                if !out.contains(charset) {
-                    out.push(charset.clone());
-                }
-            }
-            Seg::Repeat { item, .. } => collect(item, out),
-            Seg::Literal { .. } => {}
+            CompiledSeg::Repeat { item, .. } => collect(item, out),
+            CompiledSeg::Literal { .. } => {}
         }
     }
     let mut out = Vec::new();
@@ -9231,56 +9277,164 @@ fn run_charsets(segments: &[Seg]) -> Vec<Charset> {
     out
 }
 
-fn check_segments(segments: &[Seg], name: &str, spec_bytes: &mut usize) -> Result<()> {
+/// Validate, charge as written, and normalize one spec segment into its
+/// compiled form. `field` names the offending field on a refusal.
+fn compile_seg(
+    segment: Seg,
+    field: &str,
+    case_insensitive: bool,
+    remaining: &mut usize,
+    spec_bytes: &mut usize,
+) -> Result<CompiledSeg> {
+    // Repeat items are segments of this rule too. Charge every nesting
+    // level before recursing so a config cannot bypass the segment budget
+    // (or exhaust the native stack) through a chain of Repeat items.
+    if *remaining == 0 {
+        return Err(RedactorError::new(format!(
+            "segments must hold at most {MAX_SEGMENTS} entries, including nested repeat items"
+        )));
+    }
+    *remaining -= 1;
+    match segment {
+        Seg::Literal {
+            value,
+            case_insensitive: own_case,
+            capture,
+        } => {
+            if value.is_empty() {
+                return Err(RedactorError::new("segment literal must be non-empty"));
+            }
+            *spec_bytes = (*spec_bytes).saturating_add(value.len());
+            Ok(CompiledSeg::Literal {
+                value,
+                case_insensitive: own_case || case_insensitive,
+                capture,
+            })
+        }
+        Seg::Run {
+            charset,
+            min,
+            max,
+            maximal,
+            capture,
+        } => {
+            if max.is_some_and(|max| max < min) {
+                return Err(RedactorError::new("run max must be >= min"));
+            }
+            *spec_bytes = (*spec_bytes).saturating_add(charset.spec_bytes());
+            let charset = CompiledCharset::compile(&charset, &format!("{field}.charset"))?;
+            Ok(CompiledSeg::Run {
+                charset,
+                min,
+                max,
+                maximal,
+                capture,
+            })
+        }
+        Seg::Delimited {
+            delim,
+            charset,
+            min_parts,
+            max_parts,
+            min_part_len,
+            max_part_len,
+            trailing_delim,
+            capture,
+        } => {
+            if min_parts == 0 {
+                return Err(RedactorError::new("delimited min_parts must be >= 1"));
+            }
+            if min_part_len == 0 {
+                return Err(RedactorError::new("delimited min_part_len must be >= 1"));
+            }
+            if max_parts.is_some_and(|max| max < min_parts) {
+                return Err(RedactorError::new(
+                    "delimited max_parts must be >= min_parts",
+                ));
+            }
+            if let Some(max) = max_part_len
+                && max < min_part_len
+            {
+                return Err(RedactorError::new(
+                    "delimited max_part_len must be >= min_part_len",
+                ));
+            }
+            *spec_bytes = (*spec_bytes).saturating_add(charset.spec_bytes());
+            let charset = CompiledCharset::compile(&charset, &format!("{field}.charset"))?;
+            Ok(CompiledSeg::Delimited {
+                delim,
+                charset,
+                min_parts,
+                max_parts,
+                min_part_len,
+                max_part_len,
+                trailing_delim,
+                capture,
+            })
+        }
+        Seg::Repeat {
+            item,
+            min,
+            max,
+            sep,
+            capture,
+        } => {
+            if max == 0 || max > MAX_REPEAT {
+                return Err(RedactorError::new(format!(
+                    "repeat max must be in 1..={MAX_REPEAT}"
+                )));
+            }
+            if min > max {
+                return Err(RedactorError::new("repeat min must be <= max"));
+            }
+            let item = compile_seg(
+                *item,
+                &format!("{field}.item"),
+                case_insensitive,
+                remaining,
+                spec_bytes,
+            )?;
+            if item.has_capture() {
+                return Err(RedactorError::new(
+                    "repeat items must not set capture; capture the repeat itself",
+                ));
+            }
+            *spec_bytes = (*spec_bytes).saturating_add(sep.as_ref().map_or(0, String::len));
+            Ok(CompiledSeg::Repeat {
+                item: Box::new(item),
+                min,
+                max,
+                sep,
+                capture,
+            })
+        }
+    }
+}
+
+/// Validate, charge, and normalize a segment list. `field` is the spec field
+/// name used in a charset refusal.
+fn compile_segments(
+    segments: Vec<Seg>,
+    name: &str,
+    field: &str,
+    case_insensitive: bool,
+    spec_bytes: &mut usize,
+) -> Result<Vec<CompiledSeg>> {
     if segments.is_empty() || segments.len() > MAX_SEGMENTS {
         return Err(RedactorError::new(format!(
             "rule {name}: segments must hold 1..={MAX_SEGMENTS} entries"
         )));
     }
     let mut remaining = MAX_SEGMENTS;
-    for segment in segments {
-        segment
-            .validate(&mut remaining)
-            .map_err(|err| RedactorError::new(format!("rule {name}: {}", err.message())))?;
-        *spec_bytes += segment.spec_bytes();
+    let mut compiled = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.into_iter().enumerate() {
+        let path = format!("{field}[{index}]");
+        let compiled_seg =
+            compile_seg(segment, &path, case_insensitive, &mut remaining, spec_bytes)
+                .map_err(|err| RedactorError::new(format!("rule {name}: {}", err.message())))?;
+        compiled.push(compiled_seg);
     }
-    Ok(())
-}
-
-/// Fold a rule-level `case_insensitive` into its literal segments (a
-/// segment's own flag is additive).
-fn apply_case(segments: Vec<Seg>, case_insensitive: bool) -> Vec<Seg> {
-    if !case_insensitive {
-        return segments;
-    }
-    segments
-        .into_iter()
-        .map(|segment| match segment {
-            Seg::Literal {
-                value,
-                case_insensitive: _,
-                capture,
-            } => Seg::Literal {
-                value,
-                case_insensitive: true,
-                capture,
-            },
-            Seg::Repeat {
-                item,
-                min,
-                max,
-                sep,
-                capture,
-            } => Seg::Repeat {
-                item: Box::new(apply_case(vec![*item], true).remove(0)),
-                min,
-                max,
-                sep,
-                capture,
-            },
-            other => other,
-        })
-        .collect()
+    Ok(compiled)
 }
 
 fn build_automaton(
@@ -10149,6 +10303,108 @@ mod tests {
                     .collect();
             assert!(!got.is_empty(), "{spec}");
             assert_eq!(got, want, "{spec}");
+        }
+    }
+
+    #[test]
+    fn pii_builtin_matches_report_when_structured_candidate_follows_email() {
+        let specs = || {
+            vec![rule(
+                "pii",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Pii(PiiRules::ALL),
+                },
+            )]
+        };
+        // Final digest hex classes flip between the default salt and
+        // `custom-salt` for these addresses: `user5@example.com` ends in a
+        // letter (`b`) by default and a digit (`3`) with `custom-salt`;
+        // `user0@example.com` is the reverse (`7` vs `c`). `a@b.co` ends in a
+        // digit under both salts and is the digit-ending control.
+        for (salt, salt_opt) in [
+            (REDACTOR_DEFAULT_SALT, None),
+            ("custom-salt", Some("custom-salt".to_owned())),
+        ] {
+            let redactor =
+                CompiledRedactor::compile(specs(), salt_opt, None).expect("the redactor compiles");
+            for (text, fires_default, fires_custom) in [
+                ("user5@example.com123-45-6789", true, false),
+                ("user5@example.com192.168.0.1", true, false),
+                ("user0@example.com123-45-6789", false, true),
+                ("user0@example.com192.168.0.1", false, true),
+                ("a@b.co123-45-6789", false, false),
+                ("a@b.co192.168.0.1", false, false),
+            ] {
+                let got: Vec<(usize, usize)> = redactor
+                    .find_spans(text, false)
+                    .expect("the scan runs")
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+                let want: Vec<(usize, usize)> =
+                    pii_impl::scrub_pii_report(text, PiiRules::ALL, salt)
+                        .spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect();
+                assert_eq!(got, want, "{text:?} with salt {salt:?}");
+                let structured_fires = if salt == REDACTOR_DEFAULT_SALT {
+                    fires_default
+                } else {
+                    fires_custom
+                };
+                let structured_start = text.len() - 11;
+                let expected: Vec<(usize, usize)> = if structured_fires {
+                    vec![(0, structured_start), (structured_start, text.len())]
+                } else {
+                    vec![(0, structured_start)]
+                };
+                assert_eq!(got, expected, "{text:?} with salt {salt:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pii_builtin_matches_report_when_key_digest_feeds_email_local_part() {
+        // With `custom-salt`, the real key digest makes the email token's
+        // digest end in `d` (letter), while the old placeholder path produced
+        // a digest ending in `4` (digit). The following SSN/IPv4 then fires
+        // only in the report path unless the keys token carried its real
+        // digest into the email local part.
+        let redactor = CompiledRedactor::compile(
+            vec![rule(
+                "pii",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Pii(PiiRules::ALL),
+                },
+            )],
+            Some("custom-salt".to_owned()),
+            None,
+        )
+        .expect("the redactor compiles");
+        for text in [
+            "AKIAABCDEFGHIJKLMNOP@example.com123-45-6789",
+            "AKIAABCDEFGHIJKLMNOP@example.com192.168.0.1",
+        ] {
+            let got: Vec<(usize, usize)> = redactor
+                .find_spans(text, false)
+                .expect("the scan runs")
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect();
+            let want: Vec<(usize, usize)> =
+                pii_impl::scrub_pii_report(text, PiiRules::ALL, "custom-salt")
+                    .spans
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+            assert_eq!(got, want, "{text:?}");
+            let structured_start = text.len() - 11;
+            assert_eq!(
+                got,
+                vec![(0, 20), (20, 32), (structured_start, text.len())],
+                "{text:?}"
+            );
         }
     }
 
@@ -19098,7 +19354,7 @@ mod tests {
         text: &str,
         pos: usize,
         delim: u8,
-        charset: &Charset,
+        charset: &CompiledCharset,
         min_parts: usize,
         max_parts: Option<usize>,
         min_part_len: usize,
@@ -19180,6 +19436,8 @@ mod tests {
         ];
 
         for (delim, charset, texts) in configs {
+            let charset = compiled_charset(&charset);
+            let charsets = [charset];
             for text in texts {
                 let bytes = text.as_bytes();
                 let positions: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
@@ -19194,9 +19452,9 @@ mod tests {
                                     continue;
                                 }
                                 for trailing_delim in [false, true] {
-                                    let seg = Seg::Delimited {
+                                    let seg = CompiledSeg::Delimited {
                                         delim,
-                                        charset: charset.clone(),
+                                        charset,
                                         min_parts,
                                         max_parts,
                                         min_part_len,
@@ -19212,19 +19470,11 @@ mod tests {
                                     // dense table on its first productive walk —
                                     // so both shapes are held to the same oracle.
                                     for force_dense in [false, true] {
-                                        let make = |charset: &Charset| {
-                                            if force_dense {
-                                                RunMemo::with_budgets(
-                                                    vec![charset.clone()],
-                                                    text,
-                                                    0,
-                                                    0,
-                                                )
-                                            } else {
-                                                RunMemo::new(vec![charset.clone()], text)
-                                            }
+                                        let mut fwd = if force_dense {
+                                            RunMemo::with_budgets(&charsets, text, 0, 0)
+                                        } else {
+                                            RunMemo::new(&charsets, text)
                                         };
-                                        let mut fwd = make(&charset);
                                         for &pos in &positions {
                                             let actual = seg.match_end(bytes, pos, &mut fwd);
                                             let expected = reference_delimited_end(
@@ -19246,7 +19496,11 @@ mod tests {
                                                 delim as char
                                             );
                                         }
-                                        let mut bwd = make(&charset);
+                                        let mut bwd = if force_dense {
+                                            RunMemo::with_budgets(&charsets, text, 0, 0)
+                                        } else {
+                                            RunMemo::new(&charsets, text)
+                                        };
                                         for &pos in positions.iter().rev() {
                                             let actual = seg.match_end(bytes, pos, &mut bwd);
                                             let expected = reference_delimited_end(
@@ -19435,10 +19689,47 @@ mod tests {
         }
     }
 
+    fn compiled_charset(charset: &Charset) -> CompiledCharset {
+        CompiledCharset::compile(charset, "test charset").expect("test charset is valid")
+    }
+
+    fn compiled_seg(seg: &Seg) -> CompiledSeg {
+        let mut remaining = MAX_SEGMENTS;
+        let mut spec_bytes = 0usize;
+        compile_seg(
+            seg.clone(),
+            "segments[0]",
+            false,
+            &mut remaining,
+            &mut spec_bytes,
+        )
+        .expect("test segment is valid")
+    }
+
+    fn compiled_delimited(
+        delim: u8,
+        charset: &Charset,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        min_part_len: usize,
+        max_part_len: Option<usize>,
+        trailing_delim: bool,
+    ) -> CompiledSeg {
+        compiled_seg(&delimited(
+            delim,
+            charset.clone(),
+            min_parts,
+            max_parts,
+            min_part_len,
+            max_part_len,
+            trailing_delim,
+        ))
+    }
+
     /// [`reference_delimited_end`] for a `Delimited` segment: the unmemoized
     /// oracle every memoized answer is compared against.
-    fn delimited_oracle(seg: &Seg, text: &str, pos: usize) -> Option<usize> {
-        let Seg::Delimited {
+    fn delimited_oracle(seg: &CompiledSeg, text: &str, pos: usize) -> Option<usize> {
+        let CompiledSeg::Delimited {
             delim,
             charset,
             min_parts,
@@ -19464,9 +19755,9 @@ mod tests {
         )
     }
 
-    fn delimited_charset(seg: &Seg) -> Charset {
+    fn delimited_charset(seg: &CompiledSeg) -> CompiledCharset {
         match seg {
-            Seg::Delimited { charset, .. } => charset.clone(),
+            CompiledSeg::Delimited { charset, .. } => *charset,
             _ => panic!("expected a delimited segment"),
         }
     }
@@ -19494,23 +19785,23 @@ mod tests {
     /// Geometries whose every probe order stays below the 4096-byte floor: a
     /// short document must answer from the sparse slots alone and never pay a
     /// dense table.
-    fn short_delimited_cases() -> Vec<(&'static str, Seg)> {
+    fn short_delimited_cases() -> Vec<(&'static str, CompiledSeg)> {
         vec![
             (
                 "a/b/c/d/e/f/g",
-                delimited(b'/', Charset::PathSeg, 1, None, 1, None, false),
+                compiled_delimited(b'/', &Charset::PathSeg, 1, None, 1, None, false),
             ),
             (
                 "ab-cd-ef-gh-ij",
-                delimited(b'-', Charset::Token, 1, Some(2), 1, Some(2), true),
+                compiled_delimited(b'-', &Charset::Token, 1, Some(2), 1, Some(2), true),
             ),
             (
                 "12.34.56.78",
-                delimited(b'.', Charset::Digits, 2, None, 1, Some(2), true),
+                compiled_delimited(b'.', &Charset::Digits, 2, None, 1, Some(2), true),
             ),
             (
                 "x--y--z--w",
-                delimited(b'-', Charset::Token, 1, None, 1, Some(2), false),
+                compiled_delimited(b'-', &Charset::Token, 1, None, 1, Some(2), false),
             ),
         ]
     }
@@ -19535,8 +19826,9 @@ mod tests {
     #[test]
     fn sparse_memo_slots_stay_exact_and_promote_nothing_below_budget() {
         for (text, seg) in short_delimited_cases() {
+            let charsets = [delimited_charset(&seg)];
             for (order, probes) in probe_orders(text.len()) {
-                let mut memo = RunMemo::new(vec![delimited_charset(&seg)], text);
+                let mut memo = RunMemo::new(&charsets, text);
                 for &pos in &probes {
                     assert_eq!(
                         seg.match_end(text.as_bytes(), pos, &mut memo),
@@ -19569,9 +19861,9 @@ mod tests {
         // productive walk; afterwards each slot must answer from its dense
         // table — at most one table per slot, whatever the order.
         for (text, seg) in short_delimited_cases() {
+            let charsets = [delimited_charset(&seg)];
             for (order, probes) in probe_orders(text.len()) {
-                let charset = delimited_charset(&seg);
-                let mut memo = RunMemo::with_budgets(vec![charset], text, 0, 0);
+                let mut memo = RunMemo::with_budgets(&charsets, text, 0, 0);
                 for &pos in &probes {
                     assert_eq!(
                         seg.match_end(text.as_bytes(), pos, &mut memo),
@@ -19599,26 +19891,25 @@ mod tests {
         let cases = [
             (
                 "-".repeat(100_000),
-                delimited(b'-', Charset::Token, 2, None, 1, Some(4), false),
+                compiled_delimited(b'-', &Charset::Token, 2, None, 1, Some(4), false),
             ),
             (
                 "a/".repeat(50_000),
-                delimited(b'/', Charset::PathSeg, 2, None, 1, None, false),
+                compiled_delimited(b'/', &Charset::PathSeg, 2, None, 1, None, false),
             ),
         ];
         for (text, seg) in cases {
             let bytes = text.as_bytes();
-            let charset = delimited_charset(&seg);
+            let charsets = [delimited_charset(&seg)];
             let positions: Vec<usize> = (0..=text.len()).step_by(997).collect();
-            let mut sparse =
-                RunMemo::with_budgets(vec![charset.clone()], &text, usize::MAX, usize::MAX);
+            let mut sparse = RunMemo::with_budgets(&charsets, &text, usize::MAX, usize::MAX);
             let expected: Vec<Option<usize>> = positions
                 .iter()
                 .map(|&pos| seg.match_end(bytes, pos, &mut sparse))
                 .collect();
             assert_eq!(sparse.promotions, 0, "the unbounded memo stays sparse");
 
-            let mut memo = RunMemo::new(vec![charset], &text);
+            let mut memo = RunMemo::new(&charsets, &text);
             for (&pos, &want) in positions.iter().zip(&expected) {
                 assert_eq!(
                     seg.match_end(bytes, pos, &mut memo),
@@ -19664,8 +19955,9 @@ mod tests {
     #[test]
     fn delimited_budget_crossing_does_not_probe_past_the_remaining_parts() {
         let text = "a/a";
-        let seg = delimited(b'/', Charset::PathSeg, 1, None, 1, None, false);
-        let mut memo = RunMemo::with_budgets(vec![Charset::PathSeg], text, usize::MAX, 1);
+        let seg = compiled_delimited(b'/', &Charset::PathSeg, 1, None, 1, None, false);
+        let charsets = [compiled_charset(&Charset::PathSeg)];
+        let mut memo = RunMemo::with_budgets(&charsets, text, usize::MAX, 1);
 
         assert_eq!(seg.match_end(text.as_bytes(), 0, &mut memo), Some(3));
         assert_eq!(memo.walked, 1);
@@ -19711,9 +20003,9 @@ mod tests {
                                 continue;
                             }
                             for trailing_delim in [false, true] {
-                                geometries.push(delimited(
+                                geometries.push(compiled_delimited(
                                     delim,
-                                    Charset::Token,
+                                    &Charset::Token,
                                     min_parts,
                                     max_parts,
                                     min_part_len,
@@ -19726,10 +20018,11 @@ mod tests {
                 }
             }
         }
+        let charsets = [compiled_charset(&Charset::Token)];
         for text in &texts {
             let bytes = text.as_bytes();
             for seg in &geometries {
-                let mut memo = RunMemo::with_budgets(vec![Charset::Token], text, 0, 0);
+                let mut memo = RunMemo::with_budgets(&charsets, text, 0, 0);
                 for pos in 0..=text.len() {
                     assert_eq!(
                         seg.match_end(bytes, pos, &mut memo),
@@ -19770,9 +20063,10 @@ mod tests {
                 Charset::NonWsDelim,
                 custom.clone(),
             ] {
+                let charset = compiled_charset(&charset);
+                let charsets = [charset];
                 for budget in [usize::MAX, 0] {
-                    let mut memo =
-                        RunMemo::with_budgets(vec![charset.clone()], text, budget, usize::MAX);
+                    let mut memo = RunMemo::with_budgets(&charsets, text, budget, usize::MAX);
                     for &pos in &positions {
                         assert_eq!(
                             memo.end(&charset, pos),
@@ -19803,14 +20097,16 @@ mod tests {
     #[test]
     fn an_empty_retreat_does_not_evict_the_cached_run() {
         let text = "a!bcdef";
-        let mut memo = RunMemo::with_budgets(vec![Charset::Alpha], text, usize::MAX, usize::MAX);
-        assert_eq!(memo.end(&Charset::Alpha, 2), text.len());
+        let alpha = compiled_charset(&Charset::Alpha);
+        let charsets = [alpha];
+        let mut memo = RunMemo::with_budgets(&charsets, text, usize::MAX, usize::MAX);
+        assert_eq!(memo.end(&alpha, 2), text.len());
         let scanned = memo.runs.scanned;
 
         // The disconnected empty run before the cached one has no answer worth
         // caching. A later query inside the original run must still hit it.
-        assert_eq!(memo.end(&Charset::Alpha, 1), 1);
-        assert_eq!(memo.end(&Charset::Alpha, 4), text.len());
+        assert_eq!(memo.end(&alpha, 1), 1);
+        assert_eq!(memo.end(&alpha, 4), text.len());
         assert_eq!(memo.runs.scanned, scanned);
     }
 
@@ -19829,10 +20125,21 @@ mod tests {
             let bytes = text.as_bytes();
             for delim in [0xC3u8, 0xA9, 0x80] {
                 for charset in [Charset::Token, Charset::PathSeg] {
+                    let charset = compiled_charset(&charset);
+                    let charsets = [charset];
                     for max_part_len in [None, Some(2)] {
-                        let seg = delimited(delim, charset.clone(), 1, None, 1, max_part_len, true);
+                        let seg = CompiledSeg::Delimited {
+                            delim,
+                            charset,
+                            min_parts: 1,
+                            max_parts: None,
+                            min_part_len: 1,
+                            max_part_len,
+                            trailing_delim: true,
+                            capture: false,
+                        };
                         for (order, probes) in probe_orders(text.len()) {
-                            let mut memo = RunMemo::with_budgets(vec![charset.clone()], text, 0, 0);
+                            let mut memo = RunMemo::with_budgets(&charsets, text, 0, 0);
                             for &pos in &probes {
                                 assert_eq!(
                                     seg.match_end(bytes, pos, &mut memo),
@@ -19913,16 +20220,10 @@ mod tests {
         let text = "12/34/56 78-90-12 34/56 xyz-abcd-ab-abcde 56/78/90".repeat(4);
         let bytes = text.as_bytes();
         let segments = vec![
-            Seg::Run {
-                charset: Charset::Digits,
-                min: 1,
-                max: Some(2),
-                maximal: true,
-                capture: false,
-            },
-            delimited(b'/', Charset::Digits, 1, Some(2), 1, None, false),
+            compiled_seg(&run(Charset::Digits, 1, Some(2))),
+            compiled_delimited(b'/', &Charset::Digits, 1, Some(2), 1, None, false),
         ];
-        let repeated = Seg::Repeat {
+        let repeated = compiled_seg(&Seg::Repeat {
             item: Box::new(Seg::Run {
                 charset: Charset::Alpha,
                 min: 1,
@@ -19934,13 +20235,16 @@ mod tests {
             max: 4,
             sep: Some("-".to_owned()),
             capture: false,
-        };
-        let charsets = vec![
+        });
+        let charsets: Vec<CompiledCharset> = [
             Charset::Digits,
             Charset::Alpha,
             Charset::PathSeg,
             Charset::Token,
-        ];
+        ]
+        .iter()
+        .map(compiled_charset)
+        .collect();
         let mut probes: Vec<usize> = Vec::new();
         for (_, order) in probe_orders(text.len()) {
             probes.extend(order);
@@ -19953,7 +20257,7 @@ mod tests {
                 probes.push((trigger + separator).min(text.len()));
             }
         }
-        let mut sparse = RunMemo::with_budgets(charsets.clone(), &text, usize::MAX, usize::MAX);
+        let mut sparse = RunMemo::with_budgets(&charsets, &text, usize::MAX, usize::MAX);
         let expected = probes
             .iter()
             .map(|&pos| match_segments(&segments, bytes, pos, &mut sparse))
@@ -19966,7 +20270,7 @@ mod tests {
         assert_eq!(sparse.runs.promotions, 0);
 
         for budget in [0, text.len(), usize::MAX] {
-            let mut memo = RunMemo::with_budgets(charsets.clone(), &text, budget, budget);
+            let mut memo = RunMemo::with_budgets(&charsets, &text, budget, budget);
             for (&pos, want) in probes.iter().zip(&expected) {
                 assert_eq!(
                     match_segments(&segments, bytes, pos, &mut memo),
@@ -19987,6 +20291,410 @@ mod tests {
             );
             assert!(memo.promotions <= 1, "one dense table per geometry at most");
         }
+    }
+
+    fn assert_charset_refused(spec: RuleSpec, name: &str, field: &str, bad: &str) {
+        let err = CompiledRedactor::compile(vec![spec], None, None)
+            .err()
+            .expect("an invalid custom charset must be refused");
+        assert_eq!(err.kind(), RedactorErrorKind::Refused, "{bad:?}: {err:?}");
+        assert!(
+            err.message().contains(name),
+            "refusal {err:?} for {bad:?} does not name rule {name:?}"
+        );
+        assert!(
+            err.message().contains(field),
+            "refusal {err:?} for {bad:?} does not name field {field:?}"
+        );
+    }
+
+    #[test]
+    fn directly_constructed_invalid_custom_charsets_fail_closed() {
+        for bad in [String::new(), "é".to_owned(), "oké".to_owned()] {
+            let custom = || Charset::Custom(bad.clone());
+            let run_seg = |charset: Charset| Seg::Run {
+                charset,
+                min: 1,
+                max: None,
+                maximal: true,
+                capture: false,
+            };
+            let delimited_seg = |charset: Charset| Seg::Delimited {
+                delim: b'.',
+                charset,
+                min_parts: 1,
+                max_parts: None,
+                min_part_len: 1,
+                max_part_len: None,
+                trailing_delim: false,
+                capture: false,
+            };
+            let prefix =
+                |tail_charset: Charset, left: Boundary, right: Boundary| RuleSpecKind::Prefix {
+                    prefixes: vec!["sk-".to_owned()],
+                    min_tail: 1,
+                    max_tail: None,
+                    maximal: true,
+                    tail_charset,
+                    case_insensitive: false,
+                    left,
+                    right,
+                    escape_carveouts: false,
+                };
+            let segment =
+                |segments: Vec<Seg>, left: Boundary, right: Boundary| RuleSpecKind::Segment {
+                    segments,
+                    case_insensitive: false,
+                    left,
+                    right,
+                };
+            let context =
+                |value_segments: Vec<Seg>, left: Boundary, right: Boundary| RuleSpecKind::Context {
+                    phrases: vec!["key".to_owned()],
+                    value_segments,
+                    sep_chars: ":".to_owned(),
+                    max_sep_bytes: 1,
+                    case_insensitive: false,
+                    left,
+                    right,
+                    target: RedactTarget::Value,
+                };
+            let literals = |left: Boundary, right: Boundary| RuleSpecKind::Literals {
+                literals: vec!["secret".to_owned()],
+                case_insensitive: false,
+                left,
+                right,
+            };
+
+            assert_charset_refused(
+                rule(
+                    "bad_prefix_tail",
+                    prefix(custom(), Boundary::None, Boundary::None),
+                ),
+                "bad_prefix_tail",
+                "tail_charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_prefix_left",
+                    prefix(Charset::Token, Boundary::Exclude(custom()), Boundary::None),
+                ),
+                "bad_prefix_left",
+                "left exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_prefix_right",
+                    prefix(Charset::Token, Boundary::None, Boundary::Exclude(custom())),
+                ),
+                "bad_prefix_right",
+                "right exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_segment_run",
+                    segment(vec![run_seg(custom())], Boundary::None, Boundary::None),
+                ),
+                "bad_segment_run",
+                "segments[0].charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_segment_delimited",
+                    segment(
+                        vec![delimited_seg(custom())],
+                        Boundary::None,
+                        Boundary::None,
+                    ),
+                ),
+                "bad_segment_delimited",
+                "segments[0].charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_segment_repeat",
+                    segment(
+                        vec![Seg::Repeat {
+                            item: Box::new(run_seg(custom())),
+                            min: 1,
+                            max: 2,
+                            sep: None,
+                            capture: false,
+                        }],
+                        Boundary::None,
+                        Boundary::None,
+                    ),
+                ),
+                "bad_segment_repeat",
+                "segments[0].item.charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_segment_left",
+                    segment(
+                        vec![run_seg(Charset::Token)],
+                        Boundary::Exclude(custom()),
+                        Boundary::None,
+                    ),
+                ),
+                "bad_segment_left",
+                "left exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_segment_right",
+                    segment(
+                        vec![run_seg(Charset::Token)],
+                        Boundary::None,
+                        Boundary::Exclude(custom()),
+                    ),
+                ),
+                "bad_segment_right",
+                "right exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_context_value",
+                    context(vec![run_seg(custom())], Boundary::None, Boundary::None),
+                ),
+                "bad_context_value",
+                "value_segments[0].charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_context_repeat",
+                    context(
+                        vec![Seg::Repeat {
+                            item: Box::new(run_seg(custom())),
+                            min: 1,
+                            max: 2,
+                            sep: None,
+                            capture: false,
+                        }],
+                        Boundary::None,
+                        Boundary::None,
+                    ),
+                ),
+                "bad_context_repeat",
+                "value_segments[0].item.charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_context_left",
+                    context(
+                        vec![run_seg(Charset::Token)],
+                        Boundary::Exclude(custom()),
+                        Boundary::None,
+                    ),
+                ),
+                "bad_context_left",
+                "left exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_context_right",
+                    context(
+                        vec![run_seg(Charset::Token)],
+                        Boundary::None,
+                        Boundary::Exclude(custom()),
+                    ),
+                ),
+                "bad_context_right",
+                "right exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_literals_left",
+                    literals(Boundary::Exclude(custom()), Boundary::None),
+                ),
+                "bad_literals_left",
+                "left exclude charset",
+                &bad,
+            );
+            assert_charset_refused(
+                rule(
+                    "bad_literals_right",
+                    literals(Boundary::None, Boundary::Exclude(custom())),
+                ),
+                "bad_literals_right",
+                "right exclude charset",
+                &bad,
+            );
+        }
+    }
+
+    #[test]
+    fn valid_custom_and_named_charsets_preserve_matches_across_scan_apis() {
+        let all_ascii: String = (0u8..128).map(char::from).collect();
+        assert!(Charset::from_chars(&all_ascii).is_some());
+        // Rule name, default label, default `***` replacement, and the `sk-`
+        // prefix are charged beside the repeated charset, so this fills the
+        // budget as closely as a whole three-byte spelling allows.
+        let repeated = "ab-".repeat((MAX_SPEC_BYTES - 12) / 3);
+        struct Case {
+            label: &'static str,
+            charset: Charset,
+            text: &'static str,
+            expected: &'static str,
+            spans: Vec<(usize, usize)>,
+        }
+        let cases = [
+            Case {
+                label: "named",
+                charset: Charset::Token,
+                text: "x sk-ab.cd",
+                expected: "x ***.cd",
+                spans: vec![(2, 7)],
+            },
+            Case {
+                label: "small_custom",
+                charset: Charset::from_chars("ab-").expect("ascii custom"),
+                text: "x sk-ab.cd",
+                expected: "x ***.cd",
+                spans: vec![(2, 7)],
+            },
+            Case {
+                label: "repeated_custom",
+                charset: Charset::Custom(repeated),
+                text: "x sk-ab.cd",
+                expected: "x ***.cd",
+                spans: vec![(2, 7)],
+            },
+            Case {
+                label: "full_ascii_custom",
+                charset: Charset::Custom(all_ascii.clone()),
+                text: "x sk-ab.cd",
+                expected: "x ***d",
+                spans: vec![(2, 9)],
+            },
+        ];
+        for Case {
+            label,
+            charset: tail_charset,
+            text,
+            expected,
+            spans: expected_spans,
+        } in cases
+        {
+            let redactor = compile(vec![rule(
+                "tag",
+                RuleSpecKind::Prefix {
+                    prefixes: vec!["sk-".to_owned()],
+                    min_tail: 2,
+                    max_tail: Some(4),
+                    maximal: true,
+                    tail_charset,
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                    escape_carveouts: false,
+                },
+            )]);
+            assert_eq!(scrub(&redactor, text), expected, "{label} scrub");
+            let spans = redactor.find_spans(text, true).expect("spans resolve");
+            assert_eq!(geometry(&spans), expected_spans, "{label} spans");
+            let report = redactor.scrub_report(text).expect("report runs");
+            assert_eq!(report.text, expected, "{label} report text");
+            assert_eq!(
+                report.counts,
+                vec![("tag".to_owned(), 1)],
+                "{label} report counts"
+            );
+            assert_eq!(
+                geometry(&report.spans),
+                expected_spans,
+                "{label} report spans"
+            );
+            let folded = redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scrub runs");
+            assert_eq!(folded.as_ref(), expected, "{label} folded scrub");
+            let folded_spans = redactor
+                .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect("folded spans resolve");
+            assert_eq!(
+                geometry(&folded_spans),
+                expected_spans,
+                "{label} folded spans"
+            );
+        }
+
+        let controls = compile(vec![rule(
+            "controls",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["sk-".to_owned()],
+                min_tail: 1,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::Custom(all_ascii),
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        )]);
+        assert_eq!(scrub(&controls, "sk-\u{1}\u{7f}"), "***");
+        assert_eq!(scrub(&controls, "sk-a\u{e9}b"), "***\u{e9}b");
+    }
+
+    #[test]
+    fn custom_charset_charges_the_spec_budget_before_bitmap_deduplication() {
+        // One-byte rule name + its default label + the default literal `***`.
+        let overhead = 1 + 1 + 3;
+        let at_budget = "a".repeat(MAX_SPEC_BYTES - overhead);
+        let redactor = compile(vec![rule(
+            "b",
+            RuleSpecKind::Segment {
+                segments: vec![Seg::Run {
+                    charset: Charset::Custom(at_budget),
+                    min: 1,
+                    max: None,
+                    maximal: true,
+                    capture: false,
+                }],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        )]);
+        assert_eq!(scrub(&redactor, "aaa"), "***");
+
+        let over_budget = "a".repeat(MAX_SPEC_BYTES - overhead + 1);
+        let err = CompiledRedactor::compile(
+            vec![rule(
+                "b",
+                RuleSpecKind::Segment {
+                    segments: vec![Seg::Run {
+                        charset: Charset::Custom(over_budget),
+                        min: 1,
+                        max: None,
+                        maximal: true,
+                        capture: false,
+                    }],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            )],
+            None,
+            None,
+        )
+        .err()
+        .expect("one byte past the spec budget must be refused");
+        assert_eq!(err.kind(), RedactorErrorKind::Refused);
+        assert!(err.message().contains("budget"), "{}", err.message());
     }
 
     // --- fail-closed specs --------------------------------------------------

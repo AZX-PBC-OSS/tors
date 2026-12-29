@@ -8,16 +8,17 @@
 
 use std::borrow::Cow;
 
-use tors::fold_impl::Mode;
+use tors::fold_impl::{self, Mode};
 use tors::redactor_impl::{
-    BuiltinRule, CompiledRedactor, CompiledRedactorOptions, RuleSpec, RuleSpecKind,
+    Boundary, BuiltinRule, Charset, CompiledRedactor, CompiledRedactorOptions, RedactTarget,
+    Replace, RuleSpec, RuleSpecKind, Seg,
 };
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
 
-use counting_alloc::measure_allocations;
+use counting_alloc::{AllocStats, measure_allocations};
 
 const REPEAT_LADDER: [usize; 5] = [200, 400, 800, 1_600, 3_200];
 const FOLD_MODE: Mode = Mode::NfkcRenderless;
@@ -47,6 +48,31 @@ fn fold<'a>(redactor: &CompiledRedactor, text: &'a str) -> Cow<'a, str> {
     redactor
         .scrub_folded(text, FOLD_MODE, false, None)
         .expect("the folded scrub succeeds")
+}
+
+fn pii_redactor(
+    spec: &str,
+    allow_exact: Vec<String>,
+    replace: Option<Replace>,
+    max_rounds: usize,
+) -> CompiledRedactor {
+    let rule = RuleSpec {
+        name: "pii_rule".to_owned(),
+        label: None,
+        priority: 0,
+        stage: 0,
+        validator: None,
+        allow_prefixes: Vec::new(),
+        allow_exact,
+        allow_case_insensitive: false,
+        replace,
+        kind: RuleSpecKind::Builtin {
+            builtin: BuiltinRule::parse(spec).expect("the PII builtin parses"),
+        },
+    };
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = max_rounds;
+    CompiledRedactor::compile_with_options(vec![rule], options).expect("a PII builtin compiles")
 }
 
 #[test]
@@ -424,5 +450,337 @@ fn short_masked_auth_lines_under_all_stay_within_folded_cap() {
         "gross allocation {} bytes exceeds the 256 bytes per input byte plus 64 KiB cap for {} input bytes",
         stats.bytes,
         text.len()
+    );
+}
+
+#[test]
+fn compiled_redactor_pii_no_edit_paths_borrow_without_allocating() {
+    for spec in ["pii:contact_email", "pii:all"] {
+        let redactor = pii_redactor(spec, Vec::new(), None, 2);
+        let text = "plain log line status=200";
+        let _ = measure_allocations(|| redactor.scrub(text));
+        let (out, stats) = measure_allocations(|| redactor.scrub(text));
+        let out = out.expect("the no-edit scrub succeeds");
+        assert_eq!(out.as_ref(), text, "{spec} scrub changed {text:?}");
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "{spec} scrub copied {text:?}"
+        );
+        assert_eq!(
+            stats.calls, 0,
+            "{spec} scrub allocated {} calls on a no-edit path",
+            stats.calls
+        );
+        assert_eq!(
+            stats.bytes, 0,
+            "{spec} scrub allocated {} bytes on a no-edit path",
+            stats.bytes
+        );
+
+        let _ = measure_allocations(|| fold(&redactor, text));
+        let (out, stats) = measure_allocations(|| fold(&redactor, text));
+        assert_eq!(out.as_ref(), text, "{spec} scrub_folded changed {text:?}");
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "{spec} scrub_folded copied {text:?}"
+        );
+        assert_eq!(
+            stats.calls, 0,
+            "{spec} scrub_folded allocated {} calls on a no-edit path",
+            stats.calls
+        );
+        assert_eq!(
+            stats.bytes, 0,
+            "{spec} scrub_folded allocated {} bytes on a no-edit path",
+            stats.bytes
+        );
+    }
+}
+
+#[test]
+fn compiled_redactor_pii_mutated_fold_no_edit_borrows_without_report_assembly() {
+    let redactor = pii_redactor("pii:all", Vec::new(), None, 2);
+    let text = "plain\u{200b} log line status=200 ".repeat(400);
+    let folded = fold_impl::fold_with_offsets_masked(&text, FOLD_MODE, false, None, true, &[])
+        .expect("the fold runs");
+    assert!(
+        matches!(folded.text, Cow::Owned(_)),
+        "fixture must mutate under the fold"
+    );
+    let _ = measure_allocations(|| {
+        fold_impl::fold_with_offsets_masked(&text, FOLD_MODE, false, None, true, &[])
+            .expect("the fold runs")
+    });
+    let (_, baseline) = measure_allocations(|| {
+        fold_impl::fold_with_offsets_masked(&text, FOLD_MODE, false, None, true, &[])
+            .expect("the fold runs")
+    });
+    let _ = measure_allocations(|| fold(&redactor, &text));
+    let (out, stats) = measure_allocations(|| fold(&redactor, &text));
+    assert_eq!(
+        out.as_ref(),
+        text,
+        "mutated-fold no-edit scan changed the input"
+    );
+    assert!(
+        matches!(out, Cow::Borrowed(_)),
+        "mutated-fold no-edit scan copied the input"
+    );
+    assert!(
+        stats.calls <= baseline.calls && stats.bytes <= baseline.bytes,
+        "mutated-fold no-edit scan allocated {stats:?} beyond fold baseline {baseline:?}"
+    );
+}
+
+#[test]
+fn compiled_redactor_pii_span_scan_allocates_independently_of_match_count() {
+    let count = 200usize;
+    let keep_key = "AKIAABCDEFGHIJKLMNOP";
+    let keep_email = "keep@example.com";
+
+    let single_raw_text = "mail a@b.co ".repeat(count);
+    let single_raw_expected = "mail  ".repeat(count);
+    let single = pii_redactor("pii:contact_email", Vec::new(), Some(Replace::Drop), 1);
+    let _ = measure_allocations(|| single.scrub(&single_raw_text).expect("scrub succeeds"));
+    let (out, stats) =
+        measure_allocations(|| single.scrub(&single_raw_text).expect("scrub succeeds"));
+    assert_eq!(out.as_ref(), single_raw_expected);
+    assert!(
+        stats.calls < count,
+        "single-pass raw PII scan allocated {} calls for {count} matches",
+        stats.calls
+    );
+
+    let unit = format!("{keep_key} a@b.co 415-555-2671 4111111111111111 {keep_email} ");
+    let expected_unit = format!("{keep_key}    {keep_email} ");
+    let multi_raw_text = unit.repeat(count);
+    let multi_raw_expected = expected_unit.repeat(count);
+    let multi = pii_redactor(
+        "pii:all",
+        vec![keep_key.to_owned(), keep_email.to_owned()],
+        Some(Replace::Drop),
+        1,
+    );
+    let _ = measure_allocations(|| multi.scrub(&multi_raw_text).expect("scrub succeeds"));
+    let (out, stats) =
+        measure_allocations(|| multi.scrub(&multi_raw_text).expect("scrub succeeds"));
+    assert_eq!(out.as_ref(), multi_raw_expected);
+    assert!(
+        stats.calls < 4 * count,
+        "multi-pass raw PII scan allocated {} calls for {} matches",
+        stats.calls,
+        4 * count
+    );
+
+    let folded_single_text = "a@b.co \u{ff21} 415-555-2671 ".repeat(count);
+    let folded_single_expected = " \u{ff21} 415-555-2671 ".repeat(count);
+    assert!(
+        matches!(
+            fold_impl::fold_with_offsets_masked(
+                &folded_single_text,
+                FOLD_MODE,
+                false,
+                None,
+                true,
+                &[]
+            )
+            .expect("the fold runs")
+            .text,
+            Cow::Owned(_)
+        ),
+        "folded fixture must mutate under the fold"
+    );
+    let folded_single = pii_redactor("pii:contact_email", Vec::new(), Some(Replace::Drop), 1);
+    let _ = measure_allocations(|| fold(&folded_single, &folded_single_text));
+    let (out, stats) = measure_allocations(|| fold(&folded_single, &folded_single_text));
+    assert_eq!(out.as_ref(), folded_single_expected);
+    assert!(
+        stats.calls < count,
+        "single-pass folded PII scan allocated {} calls for {count} matches",
+        stats.calls
+    );
+
+    let folded_multi_text = format!("\u{ff21} {unit}").repeat(count);
+    let folded_multi_expected = format!("\u{ff21} {expected_unit}").repeat(count);
+    assert!(
+        matches!(
+            fold_impl::fold_with_offsets_masked(
+                &folded_multi_text,
+                FOLD_MODE,
+                false,
+                None,
+                true,
+                &[]
+            )
+            .expect("the fold runs")
+            .text,
+            Cow::Owned(_)
+        ),
+        "folded fixture must mutate under the fold"
+    );
+    let folded_multi = pii_redactor(
+        "pii:all",
+        vec![keep_key.to_owned(), keep_email.to_owned()],
+        Some(Replace::Drop),
+        1,
+    );
+    let _ = measure_allocations(|| fold(&folded_multi, &folded_multi_text));
+    let (out, stats) = measure_allocations(|| fold(&folded_multi, &folded_multi_text));
+    assert_eq!(out.as_ref(), folded_multi_expected);
+    assert!(
+        stats.calls < 4 * count,
+        "multi-pass folded PII scan allocated {} calls for {} matches",
+        stats.calls,
+        4 * count
+    );
+}
+
+fn compiled_rule_redactor(name: &str, kind: RuleSpecKind) -> CompiledRedactor {
+    CompiledRedactor::compile(
+        vec![RuleSpec {
+            name: name.to_owned(),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            allow_case_insensitive: false,
+            replace: None,
+            kind,
+        }],
+        None,
+        None,
+    )
+    .expect("the custom charset spec compiles")
+}
+
+/// Every configuration must produce the same exact output at every input
+/// size and allocate no more than the named or small custom reference,
+/// proving the configured charset length adds no scan-time work or
+/// allocation.
+fn assert_charset_configurations_allocate_no_more_than_reference(
+    label: &str,
+    configs: &[(&'static str, Charset)],
+    build: impl Fn(Charset) -> CompiledRedactor,
+    texts: &[(String, String)],
+) {
+    let mut by_size: Vec<Vec<(&'static str, AllocStats)>> = vec![Vec::new(); texts.len()];
+    for (name, charset) in configs {
+        let redactor = build(charset.clone());
+        let mut config_stats = Vec::with_capacity(texts.len());
+        for (index, (text, expected)) in texts.iter().enumerate() {
+            let _ = measure_allocations(|| redactor.scrub(text).expect("scrub succeeds"));
+            let (out, stats) =
+                measure_allocations(|| redactor.scrub(text).expect("scrub succeeds"));
+            assert_eq!(out.as_ref(), expected, "{label}/{name} output");
+            assert!(
+                stats.bytes <= 256 * text.len() + 64 * 1024,
+                "{label}/{name} gross allocation {} bytes exceeds cap for {} input bytes",
+                stats.bytes,
+                text.len()
+            );
+            by_size[index].push((*name, stats));
+            config_stats.push(stats);
+        }
+        for pair in config_stats.windows(2) {
+            assert!(
+                pair[1].calls <= pair[0].calls.saturating_mul(2).saturating_add(16),
+                "{label}/{name} allocation calls grew faster than linearly: {config_stats:?}"
+            );
+        }
+    }
+    for size_stats in &by_size {
+        let named = size_stats
+            .iter()
+            .find(|(name, _)| *name == "named")
+            .expect("configs include the named reference")
+            .1;
+        let small = size_stats
+            .iter()
+            .find(|(name, _)| *name == "small_custom")
+            .expect("configs include the small custom reference")
+            .1;
+        for (name, stats) in size_stats {
+            for (reference, want) in [("named", named), ("small_custom", small)] {
+                assert!(
+                    stats.calls <= want.calls && stats.bytes <= want.bytes,
+                    "{label}/{name} allocated {stats:?}, more than {reference} {want:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn large_custom_charset_scans_allocate_like_small_and_named_charsets() {
+    let configs = [
+        ("named", Charset::Token),
+        (
+            "small_custom",
+            Charset::from_chars("ab-").expect("ASCII custom class"),
+        ),
+        ("large_custom", Charset::Custom("ab-".repeat(1024))),
+    ];
+
+    let run_texts: Vec<(String, String)> = [200usize, 400, 800]
+        .into_iter()
+        .map(|count| ("ab.".repeat(count), "***.".repeat(count)))
+        .collect();
+    assert_charset_configurations_allocate_no_more_than_reference(
+        "run",
+        &configs,
+        |charset| {
+            compiled_rule_redactor(
+                "custom_run",
+                RuleSpecKind::Segment {
+                    segments: vec![Seg::Run {
+                        charset,
+                        min: 2,
+                        max: None,
+                        maximal: true,
+                        capture: false,
+                    }],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            )
+        },
+        &run_texts,
+    );
+
+    let delimited_texts: Vec<(String, String)> = [100usize, 200, 400]
+        .into_iter()
+        .map(|count| ("k:ab.ab tail ".repeat(count), "k:*** tail ".repeat(count)))
+        .collect();
+    assert_charset_configurations_allocate_no_more_than_reference(
+        "delimited_context",
+        &configs,
+        |charset| {
+            compiled_rule_redactor(
+                "custom_delimited",
+                RuleSpecKind::Context {
+                    phrases: vec!["k".to_owned()],
+                    value_segments: vec![Seg::Delimited {
+                        delim: b'.',
+                        charset,
+                        min_parts: 1,
+                        max_parts: Some(2),
+                        min_part_len: 1,
+                        max_part_len: None,
+                        trailing_delim: false,
+                        capture: false,
+                    }],
+                    sep_chars: ":".to_owned(),
+                    max_sep_bytes: 1,
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                    target: RedactTarget::Value,
+                },
+            )
+        },
+        &delimited_texts,
     );
 }

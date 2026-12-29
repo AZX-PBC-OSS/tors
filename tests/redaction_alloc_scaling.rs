@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 
+use tors::pii_impl::{PiiRules, scrub_pii_report};
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 #[path = "support/counting_alloc.rs"]
@@ -846,6 +847,30 @@ fn folded_ambiguous_unknown_scheme_headers_allocate_linearly() {
                 .saturating_mul(6)
                 .saturating_add(64 * 1024),
         "folded ambiguous gross bytes grew faster than linearly: {stats_by_size:?}"
+    );
+}
+
+#[test]
+fn scrub_pii_report_eliminates_per_match_token_clones() {
+    let count = 256usize;
+    let unit = "AKIAABCDEFGHIJKLMNOP a@b.co 415-555-2671 4111111111111111 ";
+    let expected_unit = "AKIA~457643f44d19 @b.co~80305c9bb1bb ~48c1cea5f658 cc~9bbef1947662 ";
+    let text = unit.repeat(count);
+    let expected = expected_unit.repeat(count);
+    let _ = measure_allocations(|| scrub_pii_report(&text, PiiRules::ALL, ""));
+    let (report, stats) = measure_allocations(|| scrub_pii_report(&text, PiiRules::ALL, ""));
+    assert_eq!(report.text, expected);
+    assert_eq!(report.email_count, count);
+    assert_eq!(report.phone_count, count);
+    assert_eq!(report.key_counts.iter().sum::<usize>(), count);
+    assert_eq!(report.structured_counts.iter().sum::<usize>(), count);
+    assert!(report.skipped_counts.iter().all(|&count| count == 0));
+    assert_eq!(report.spans.len(), 4 * count);
+    assert!(
+        stats.calls < 4 * count,
+        "scrub_pii_report allocated {} calls for {} matches",
+        stats.calls,
+        4 * count
     );
 }
 
