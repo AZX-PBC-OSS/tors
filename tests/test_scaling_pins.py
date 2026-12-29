@@ -59,6 +59,7 @@ from loop_harness import (
     first_clean_ratio,
     min_process_cpu_ms,
     min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
     min_wall_ms,
     min_wall_pair_ms,
 )
@@ -4095,13 +4096,13 @@ class TestScoreFusionScaling:
 
 
 # The one-sided coverage cell's own per-doubling allowance (see the cell):
-# over its 4x query span the linear band measured 3.43-4.22x (quiet process,
-# fragmented heap, and the full timing lane's ambient load alike), while a
-# quadratic-in-query fill measures 15.8-16x. 2.6 per doubling allows 6.76x
-# over the span -- 1.6x above the band and 2.4x under the quadratic's, so a
-# quiet box convicts the regression the cell names instead of relying on
-# suite-order heap inflation to carry the reading past a looser gate.
-COVERAGE_ONE_SIDED_GATE_PER_DOUBLING = 2.6
+# the linear class is 2x per doubling and a quadratic-in-query fill is 4x.
+# 3.0 per doubling sits above the linear class and below the quadratic at
+# the wider 16x span: over four doublings it allows 81x, while the quadratic
+# measures 256x, so the cell still convicts the regression it names even when
+# a loaded box's per-cell cache/frequency dilation inflates the large side by
+# several times (5.1x headroom on a quiet box, 3.2x below the quadratic).
+COVERAGE_ONE_SIDED_GATE_PER_DOUBLING = 3.0
 
 
 class TestGroundingBatchScaling:
@@ -4136,63 +4137,67 @@ class TestGroundingBatchScaling:
 
     @pytest.mark.timing
     def test_coverage_one_sided_doubling_stays_linear(self) -> None:
-        """Quadrupling the query (the candidate stream) at a fixed 8k-token
-        source: the DP's cell count is the product |S| x |T|, so the class is
-        linear in the query and the span doubles twice. Measured 3.43-4.22x
-        over the 4x span on a quiet process, on a deliberately fragmented
-        heap, and under the full timing lane's ambient load (the equal-span
-        pair plus ``first_clean_ratio`` make the ratio load-independent).
+        """Sixteen-tupling the query (the candidate stream, 500 -> 8k tokens,
+        both operands under the 16k cap) at a fixed 8k-token source: the DP's
+        cell count is the product |S| x |T|, so the class is linear in the
+        query and the span doubles four times. The old 4x span read 3.4-4.2x
+        quiet, but 15-18x on the saturated timing lane against a 6.76x gate:
+        calling-thread CPU excludes descheduling, yet the long single draw's
+        CPU time still inflated up to ~4.6x relative to the repeated short
+        side under co-tenant cache/frequency/core-placement pressure.
 
-        The span and allowance are sized so the gate rejects the regression
-        it names ON A QUIET BOX: a quadratic-in-query fill (a per-query-token
-        rescan of the DP) measures ~4x per doubling, i.e. 15.8-16x over this
-        span, against the 6.76x allowance -- 1.6x above the linear band and
-        2.4x under the quadratic's. The one-doubling 2k -> 4k span this cell
-        used is not usable: the linear band reaches 4.6x there (a sub-shape
-        skew between the two sides) while the quadratic's 4x per doubling
-        lands inside any gate that clears it. The red side is pinned by
+        The wider span and 3.0-per-doubling allowance separate linear from
+        quadratic enough to absorb that measured dilation: here the linear
+        class reads 16x on a quiet box and up to ~5x dilation still stays
+        under the 81x allowance, while a quadratic-in-query fill
+        (per-query-token rescan of the DP, 4x per doubling = 256x over the
+        span) still fails by 3.2x. The red side is pinned by
         ``test_the_coverage_one_sided_gate_convicts_a_quadratic_in_query_fill``."""
         source = "word " * 8_000
-        small_query = "word " * 2_000
+        small_query = "word " * 500
         large_query = "word " * 8_000
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: tors.grounding_coverage(source, small_query),
                 lambda: tors.grounding_coverage(source, large_query),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
             _assert_linear_per_doubling(
-                small, large, 4, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
+                small, large, 16, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
             )
 
-        # Five windows, not three: this cell's large side is the family's
-        # longest single draw (~70ms), so give it more chances to find a
-        # judgeable window when co-tenant stalls land on its large draws.
-        # A stable dirty regression still fails all five windows.
+        # Calling-thread CPU excludes runner descheduling; the wider gate
+        # absorbs cache/frequency dilation, so a clean window is normally the
+        # first. A stable dirty regression still fails all three windows.
         first_clean_ratio(
-            measure, check, samples=5, label="the coverage one-sided scaling pin"
+            measure,
+            check,
+            samples=3,
+            label="the coverage one-sided scaling pin",
+            unit="ms CPU",
         )
 
     @pytest.mark.timing
     def test_the_coverage_one_sided_gate_convicts_a_quadratic_in_query_fill(self) -> None:
         """The one-sided coverage cell's gate, judged on a real workload of
-        the class it must reject: a fill that rescans the whole query once per
-        query token (measured 15.3-15.8x over a 4x span) trips the gate, so
-        the cell convicts a quadratic-in-query regression rather than relying
-        on suite-order heap inflation to carry a reading past a looser
-        allowance. Timed with thread CPU (``min_thread_cpu_ms``) through
-        ``first_clean_ratio`` so ambient CPU load cannot skew this pure-Python
-        workload into a false pass or an unjudgeable-spread excuse."""
+        the class it must reject at the cell's own 16x span: a fill that
+        rescans the whole query once per query token (4x per doubling = 256x
+        over 16x) trips the 81x gate, so the cell convicts a quadratic-in-query
+        regression rather than relying on suite-order heap inflation to carry
+        a reading past a looser allowance. Timed with thread CPU
+        (``min_thread_cpu_ms``) through ``first_clean_ratio`` so ambient CPU
+        load cannot skew this pure-Python workload into a false pass or an
+        unjudgeable-spread excuse."""
 
         def quadratic_in_query(query: str) -> float:
             """One full query scan per query token: the quadratic class."""
             return float(sum(query.count(token) for token in query.split()))
 
-        small_query = "word " * 500
-        large_query = "word " * 2_000
+        small_query = "word " * 400
+        large_query = "word " * 6_400
 
         def measure() -> tuple[float, float]:
             return (
@@ -4203,7 +4208,7 @@ class TestGroundingBatchScaling:
         def check(cpus: tuple[float, float]) -> None:
             small, large = cpus
             _assert_linear_per_doubling(
-                small, large, 4, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
+                small, large, 16, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
             )
 
         with pytest.raises(AssertionError, match="grew superlinear"):
@@ -4217,33 +4222,40 @@ class TestGroundingBatchScaling:
 
     @pytest.mark.timing
     def test_coverage_two_sided_doubling_stays_at_the_product(self) -> None:
-        """Quadrupling the operands (4k -> 16k tokens each, 16x the DP
+        """Sixteen-tupling the operands (500 -> 8k tokens each, 256x the DP
         cells; both ends stay under the 16k token cap): the documented
-        quadratic-product class, isolated band 15.6-17.8x, pinned so an
-        accidental CUBIC formulation (per-cell reallocation, an n·m
-        matrix: 64x here) blows through. Sized by span, not by the old
-        2x step: the quadratic band and a cubic's are only 2x apart, so at
-        4k -> 8k a large-heap process's measured 1.7x inflation closed the
-        window; over a 4x span that inflation leaves the quadratic band below
-        the 36x allowance while the cubic's 64x still exceeds it. Load
-        robustness (tests/loop_harness.py):
-        equal-span sides plus ``first_clean_ratio`` over up to 3 windows."""
-        small_full = "word " * 4_000
-        small_src = small_full[: 4 * 4_000]
-        large_full = "word " * 16_000
-        large_src = large_full[: 4 * 16_000]
+        quadratic-product class, pinned at 6.0x per doubling (1296x over the
+        span) so an accidental CUBIC formulation (per-cell reallocation, an
+        n·m matrix, 8x per doubling = 4096x over the span) blows through. The
+        loaded timing lane's dilation of the long draw (~2.3x measured: the
+        old 4x-cell span read 36-38x against its 36x gate) leaves the
+        quadratic at ~590x, with ~2.2x margin under the 1296x allowance and
+        ~3.2x margin below the cubic's quiet 4096x. Calling-thread CPU via
+        ``min_thread_cpu_pair_ms`` excludes
+        runner descheduling; ``first_clean_ratio`` retries over up to 3
+        windows."""
+        small_full = "word " * 500
+        small_src = small_full
+        large_full = "word " * 8_000
+        large_src = large_full
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: tors.grounding_coverage(small_src, small_full),
                 lambda: tors.grounding_coverage(large_src, large_full),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            _assert_linear_per_doubling(small, large, 4, 6.0)
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            _assert_linear_per_doubling(small, large, 16, 6.0)
 
-        first_clean_ratio(measure, check, samples=3, label="the coverage two-sided scaling pin")
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the coverage two-sided scaling pin",
+            unit="ms CPU",
+        )
 
 
 # --- dedup_near_dup: the documented pair-sweep cost class -------------------------
