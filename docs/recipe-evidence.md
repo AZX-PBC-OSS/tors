@@ -109,8 +109,9 @@ Rows run top-to-bottom; `col_count` names the grid's width; a `None` cell
 box means the cell has text-positioning but no resolvable box (the
 text-positioned path), while ruling-line grids box every cell including
 empty ones. The engine only detects tables it can see — a page whose table
-was declined (rotated-ruled pages where detection is unsound, or over the
-1,500-primitive cap) comes back with `tables_refused: true`, so "no tables"
+was declined (frame incoherence — /Rotate-versus-content disagreement such as
+/Rotate 180 with ruled tables — the 1,500-primitive edge cap, or an unreadable
+path walk) comes back with `tables_refused: true`, so "no tables"
 and "withheld" never share a value.
 
 ## 5. A page's name: `pdf_page_labels`

@@ -3037,13 +3037,13 @@ impl PageLayout {
 /// `tables_refused`: true iff the surface deliberately declined to
 /// serve a page whose inputs indicate possible table content: the
 /// frame-incoherent `/Rotate` classes, the table-primitive edge cap, or an
-/// unreadable path walk. At rotation 0, `true` means the edge cap (a page
-/// with more table primitives than the markdown lane's own 1500-edge
-/// bail-out; detection skipped) or an unreadable path walk; with a non-zero
-/// rotation, `true` means frame incoherence (`/Rotate` and the drawn content
-/// disagree, notably /Rotate 180 with ruled tables, where the detector
-/// compares text in one frame against rulings in another) or an unreadable
-/// path walk. False for no-tables pages,
+/// unreadable path walk. Rotation 0 excludes frame incoherence. The edge cap
+/// (a page with more table primitives than the markdown lane's own 1500-edge
+/// bail-out; detection skipped) and an unreadable path walk can occur at any
+/// rotation; with a non-zero rotation, `true` means the edge cap, frame
+/// incoherence (`/Rotate` and the drawn content disagree, notably /Rotate 180
+/// with ruled tables, where the detector compares text in one frame against
+/// rulings in another), or an unreadable path walk. False for no-tables pages,
 /// for table-extraction failures after a readable path walk (unknowable:
 /// `tables: []` stays indistinguishable from a no-tables page by design), and on office
 /// rows (there `tables: []` is the per-format capability statement because
@@ -3425,10 +3425,9 @@ impl PageTables {
     /// The page's declared render box (the `page_geometry` entry): `None`
     /// where the page's box cannot be read or declares no positive extent
     /// — then `tables` is empty too (no frame to map into). THE READING
-    /// RULE for refusals: `tables_refused` at rotation 0 is the edge cap or
-    /// an unreadable path walk; with a non-zero rotation it is frame
-    /// incoherence (`/Rotate` vs the drawn content) or an unreadable path
-    /// walk.
+    /// RULE for refusals: rotation 0 excludes frame incoherence (`/Rotate` vs
+    /// the drawn content); the edge cap and an unreadable path walk can occur
+    /// at any rotation.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
         self.inner.geometry.map(|box_| PageGeometry {
@@ -3461,9 +3460,9 @@ impl PageTables {
     /// no-tables pages, for table-extraction failures after a readable path
     /// walk (unknowable — `tables: []` stays indistinguishable from a no-tables
     /// page by design), and on office
-    /// rows (their marker is `format`). Reading rule: `true` at rotation 0 →
-    /// the edge cap or an unreadable path walk; with a non-zero rotation →
-    /// frame incoherence or an unreadable path walk.
+    /// rows (their marker is `format`). Reading rule: rotation 0 excludes
+    /// frame incoherence; the edge cap and an unreadable path walk can occur
+    /// at any rotation.
     #[getter]
     fn tables_refused(&self) -> bool {
         self.inner.tables_refused
@@ -4436,8 +4435,10 @@ impl ImageBytes {
     /// the message is its Display), `"unsupported"` (a filter this build
     /// cannot decode — retrying cannot fix it; the message is the
     /// engine's feature-naming string verbatim on the shipped build), or
-    /// `"size_cap"` (this seam's ceiling refused BEFORE decoding — see
-    /// `scope`). None unless `kind == "error"`.
+    /// `"size_cap"` (this seam's ceiling — the chain-aware estimate
+    /// refuses before decoding, while an actual-byte ceiling refuses
+    /// after decode and before serving/cloning; see `scope`). None
+    /// unless `kind == "error"`.
     #[getter]
     fn error_kind(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -4479,10 +4480,10 @@ impl ImageBytes {
         }
     }
 
-    /// Which ceiling fired: `"image"` (the image's own estimate over the
-    /// per-image cap) or `"call"` (the cumulative budget the image would
-    /// push past) — None unless `kind == "error"` AND `error_kind ==
-    /// "size_cap"`.
+    /// Which ceiling fired: `"image"` (the image's own estimate or actual
+    /// size over the per-image cap) or `"call"` (the cumulative budget the
+    /// image would push past) — None unless `kind == "error"` AND
+    /// `error_kind == "size_cap"`.
     #[getter]
     fn scope(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;

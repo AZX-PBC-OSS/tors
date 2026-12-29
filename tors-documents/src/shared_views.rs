@@ -2654,6 +2654,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pdf_layout_and_table_getters_clone_shared_entry_handles() {
+        let page = crate::PageLayout {
+            inner: shared_page_layout(),
+        };
+        let spans = page.spans();
+        assert!(Arc::ptr_eq(&spans[0].inner, &page.spans()[0].inner));
+        let lines = page.lines();
+        assert!(Arc::ptr_eq(&lines[0].inner, &page.lines()[0].inner));
+        let words = lines[0].words();
+        assert!(Arc::ptr_eq(&words[0].inner, &lines[0].words()[0].inner));
+
+        let page = crate::PageTables {
+            inner: shared_page_tables(),
+        };
+        let tables = page.tables();
+        assert!(Arc::ptr_eq(&tables[0].inner, &page.tables()[0].inner));
+        let rows = tables[0].rows();
+        assert!(Arc::ptr_eq(&rows[0].inner, &tables[0].rows()[0].inner));
+        let cells = rows[0].cells();
+        assert!(Arc::ptr_eq(&cells[0].inner, &rows[0].cells()[0].inner));
+    }
+
     fn text_char(ch: char, index_in_span: usize) -> pdf_impl::TextCharBox {
         pdf_impl::TextCharBox {
             ch,

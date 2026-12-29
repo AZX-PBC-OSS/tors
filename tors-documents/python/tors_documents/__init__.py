@@ -1211,9 +1211,9 @@ def page_tables(
     ``tables_refused`` flag: TRUE iff this surface deliberately declined
     a page whose inputs indicate possible table content — the
     frame-incoherent /Rotate classes, the table-primitive edge cap, or an
-    unreadable path walk. Rotation 0 excludes frame incoherence; a
-    non-zero rotation does not distinguish incoherence from an unreadable
-    path walk. FALSE for no-tables pages, table-extraction failures after a
+    unreadable path walk. Rotation 0 excludes frame incoherence; the edge
+    cap and an unreadable path walk can occur at any rotation. FALSE for
+    no-tables pages, table-extraction failures after a
     readable path walk (unknowable, indistinguishable from no-tables), and
     office rows (tables are PDF-only in v1: an
     office row's ``tables: []`` is the per-format capability statement
@@ -1274,9 +1274,16 @@ def page_images(
     ``needed_bytes``). Caps: 256 MiB per image (chain-aware pre-decode
     estimate), 512 MiB per call cumulative, the over-cap image a typed
     ``size_cap`` entry (``scope``/``limit_bytes``/``needed_bytes``) —
-    refused, never truncated; ``max_image_bytes=`` overrides the
-    per-image ceiling (raising it past the engine's env-read
-    ``PDF_OXIDE_MAX_DECOMPRESS_MB`` cannot make the ENGINE decode more).
+    refused, never truncated. The caps bind the served bytes, not the
+    decode's transient peak: the pinned engine serves a decode only by
+    borrow (no owned accessor), so serving a decoded image copies its
+    buffer into the payload and transiently peaks at twice the decoded
+    size — with the default per-image cap, up to ~768 MiB (256 MiB
+    already served plus the last image's 256 MiB decoded buffer and its
+    256 MiB copy). ``max_image_bytes=`` overrides the per-image ceiling,
+    and raising it can increase that peak; raising it past the engine's
+    env-read ``PDF_OXIDE_MAX_DECOMPRESS_MB`` cannot make the ENGINE
+    decode more.
     Honesty: an image with missing/non-positive /Width·/Height yields NO
     handle (this surface cannot see it); a missing/unparseable
     /ColorSpace reports ``DeviceRGB`` with ``color_space_declared``

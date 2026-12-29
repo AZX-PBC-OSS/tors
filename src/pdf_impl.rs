@@ -5010,8 +5010,8 @@ fn analyzed_page_layout_one(
 /// intersection sweep's documented bail-out that public `extract_tables`
 /// does NOT inherit. The cap makes this surface's worst case the engine's
 /// documented one: one path walk, no O(E²) sweep. A skipped page returns
-/// the refused entry (`tables_refused: true`) — at rotation 0 that
-/// combination indicates the cap (or unreadable path input), nowhere else.
+/// the refused entry (`tables_refused: true`); the cap is checked before the
+/// rotation gate, so it can refuse at any rotation.
 const MAX_TABLE_PRIMITIVES: usize = 1500;
 
 /// One `page_tables` cell: the engine's cell text, its render-space box
@@ -5119,9 +5119,9 @@ pub struct PageTablesData {
     /// a page whose inputs indicate possible table content — the
     /// frame-incoherent `/Rotate` classes, the table-primitive edge cap, or
     /// an UNREADABLE path walk (fail-closed: no decision from an input that
-    /// could not be read). Reading rule: `true` at rotation 0 → the edge cap
-    /// or unreadable path input; with a non-zero rotation, `true` means frame
-    /// incoherence or an unreadable path walk. FALSE for no-tables pages,
+    /// could not be read). Reading rule: rotation 0 excludes frame
+    /// incoherence; the edge cap and unreadable path input can occur at any
+    /// rotation. FALSE for no-tables pages,
     /// for table-extraction failures after a readable path walk (unknowable —
     /// stays indistinguishable from no-tables by design), and on office rows (their marker is
     /// `format`).
@@ -5240,9 +5240,9 @@ fn table_frame_gate(
 /// whose every span is engine-mapped (text-only tables;
 /// `unmap_engine_box` → [`map_box_forward`], `page_layout`'s span
 /// treatment) — every other combination refuses: `tables: []`,
-/// `tables_refused: true`, geometry intact. Reading rule: at rotation 0,
-/// `tables_refused` is the primitive cap or an unreadable path walk; with a
-/// non-zero rotation it is frame incoherence or an unreadable path walk
+/// `tables_refused: true`, geometry intact. Reading rule: rotation 0 excludes
+/// frame incoherence; the primitive cap and an unreadable path walk can occur
+/// at any rotation
 /// (fail-closed: a failed `extract_paths` refuses the page
 /// rather than deciding "no rulings" from an input it could not read).
 ///
@@ -5355,8 +5355,8 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
     let has_rulings = primitives > 0;
 
     // Table-primitive cap: above the markdown lane's MAX_TABLE_EDGES the
-    // surface skips detection — the refused entry, geometry intact
-    // (rotation 0 distinguishes the cap from frame refusals).
+    // surface skips detection before the rotation gate — the refused entry,
+    // geometry intact, at any rotation.
     if primitives > MAX_TABLE_PRIMITIVES {
         return PageTablesData {
             page_index: page,
@@ -5499,12 +5499,13 @@ pub enum ContainerFormat {
     J2kCodestream,
 }
 
-/// Which side refused: the one image (its own chain's estimate over the
-/// per-image cap) or the call (the cumulative budget the image would
-/// push past).
+/// Which side refused: the one image (its chain-aware estimate or actual
+/// byte size over the per-image cap) or the call (the cumulative budget the
+/// image would push past).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapScope {
-    /// The image's own estimate exceeds the per-image ceiling.
+    /// The image's chain-aware estimate or actual byte size exceeds the
+    /// per-image ceiling.
     Image,
     /// Serving this image would push the call's cumulative total past
     /// the per-call budget.
@@ -5532,8 +5533,8 @@ pub enum ImageDataError {
     /// `Call`: [`MAX_CALL_IMAGE_BYTES`]); `needed_bytes` is the byte
     /// count that exceeded it. The caps bind on ACTUAL bytes, checked
     /// twice: `needed_bytes` is this image's chain-aware ESTIMATE when
-    /// the pre-labour check fired, or the decode's ACTUAL output size
-    /// when the post-decode check fired (an under-estimated chain — a
+    /// the pre-labour check fired, or the actual byte size when the
+    /// post-decode check fired (an under-estimated chain — a
     /// Flate→DCT container's inflated stream — is caught there). For
     /// `Call`, the cumulative total (`spent` + this image's estimate or
     /// actual). A saturated estimate arithmetic reports `u64::MAX` (the
@@ -5552,8 +5553,8 @@ pub enum ImageDataError {
 
 /// One `page_images` entry's opt-in decode result — the ALWAYS-PRESENT
 /// four-arm sum: `NotRequested` (no decode asked, or a
-/// containers-only selection that this image's filter chain does not
-/// end in — the entry's `filters` say which), `Container` (the engine's
+/// containers-only selection that does not select this image's filter
+/// chain — the entry's `filters` say which), `Container` (the engine's
 /// container passthrough, decryption included), `Raw` (decoded samples
 /// that describe themselves), or `Error` (a typed refusal: decode,
 /// unsupported, or size cap). Replaces `Option<Result<..>>`, whose
@@ -5562,8 +5563,8 @@ pub enum ImageDataError {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImageBytes {
     /// No bytes: no decode was requested, or a containers-only selection
-    /// left this image out (its `filters` do not end in a standalone
-    /// container format). Nothing was decoded for this entry.
+    /// left this image out (its filter chain is neither DCT-bearing nor a
+    /// bare JPX stream). Nothing was decoded for this entry.
     NotRequested,
     /// The container bytes: the engine's decode() passthrough — the
     /// file's bytes after the other filters are removed and DECRYPTION
@@ -12500,8 +12501,8 @@ mod tests {
 
     /// Table-primitive cap: a page with more than the markdown lane's
     /// MAX_TABLE_EDGES (1500) table primitives skips detection —
-    /// `tables: []`, `tables_refused: true`, GEOMETRY INTACT (true at
-    /// rotation 0 distinguishes the cap from frame incoherence). 751
+    /// `tables: []`, `tables_refused: true`, GEOMETRY INTACT (the cap is
+    /// checked before the rotation gate). 751
     /// verticals + 751 horizontals = 1502 primitives; the call completes
     /// (no O(E²) sweep).
     #[test]
@@ -12521,7 +12522,7 @@ mod tests {
         assert_eq!(
             page.geometry.unwrap().rotation,
             0,
-            "rotation 0 distinguishes the cap (A9)"
+            "the rotation-0 fixture exercises the cap before the frame gate"
         );
         // just under the cap (1499 primitives) the sweep runs — and finds
         // no is_real_grid in these near-degenerate rules, the served-empty

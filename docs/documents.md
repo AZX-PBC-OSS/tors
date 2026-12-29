@@ -1410,11 +1410,12 @@ Three honesty laws ride on the boxes, and one flag:
 - **`tables_refused` is the deliberate-decline marker.** TRUE iff the
   surface declined a page whose inputs indicate possible table content:
   the frame-incoherent `/Rotate` classes, the edge cap, or an unreadable
-  path walk. At rotation 0, TRUE means **the edge cap** (more table
-  primitives than the markdown lane's own 1500-edge bail-out; detection
-  skipped) or **an unreadable path walk**; with a non-zero rotation, TRUE
-  means **frame incoherence or an unreadable path walk**. Frame
-  incoherence is the `/Rotate`-versus-content disagreement (notably
+  path walk. Rotation 0 excludes frame incoherence. **The edge cap** (more
+  table primitives than the markdown lane's own 1500-edge bail-out;
+  detection skipped) and **an unreadable path walk** can occur at any
+  rotation; with a non-zero rotation, TRUE means the edge cap, **frame
+  incoherence**, or an unreadable path walk. Frame incoherence is the
+  `/Rotate`-versus-content disagreement (notably
   /Rotate 180 with ruled tables): the detector compares text in one frame
   against rulings in another, so a ruled table vanishes there and a
   180-symmetric one comes back with every cell's text 180°-swapped. An

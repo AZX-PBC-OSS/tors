@@ -16097,11 +16097,12 @@ no-geometry formats answer one `geometry=None` entry.
 
 `tables_refused` is the entry's honesty flag, TRUE iff the surface deliberately
 declined to serve a page whose inputs indicate possible table content: frame
-incoherence, the edge cap, or an unreadable path walk. At rotation 0, TRUE
-means **the edge cap** (a page with more table primitives than the markdown
-lane's own 1500-edge bail-out; detection skipped) or **the unreadable path
-walk**; with a non-zero rotation, TRUE means **frame incoherence or an
-unreadable path walk**. Frame incoherence is the `/Rotate`-versus-content
+incoherence, the edge cap, or an unreadable path walk. Rotation 0 excludes
+frame incoherence. **The edge cap** (a page with more table primitives than the
+markdown lane's own 1500-edge bail-out; detection skipped) and **the unreadable
+path walk** can occur at any rotation; with a non-zero rotation, TRUE means
+the edge cap, **frame incoherence**, or an unreadable path walk. Frame
+incoherence is the `/Rotate`-versus-content
 disagreement (notably /Rotate 180 with ruled tables: the detector compares text
 in one frame against rulings in another — a ruled table vanishes there, a
 180-symmetric one comes back with every cell's text 180°-swapped), so this

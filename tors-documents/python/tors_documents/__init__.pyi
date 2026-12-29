@@ -622,10 +622,9 @@ class PageTables:
         """The page's declared render box (the ``page_geometry`` entry):
         ``None`` where the page's box cannot be read or declares no
         positive extent — then ``tables`` is empty too (no frame to map
-        into). THE READING RULE for refusals: ``tables_refused`` at
-        rotation 0 is the edge cap or an unreadable path walk; with a
-        non-zero rotation it is frame incoherence (``/Rotate`` vs the
-        drawn content) or an unreadable path walk."""
+        into). THE READING RULE for refusals: rotation 0 excludes frame
+        incoherence (``/Rotate`` vs the drawn content); the edge cap and
+        an unreadable path walk can occur at any rotation."""
     @property
     def tables(self) -> list[Table]:
         """The page's detected tables (PDF pages only; office units carry
@@ -645,9 +644,9 @@ class PageTables:
         table-extraction failures after a readable path walk (unknowable —
         ``tables: []`` stays indistinguishable from a no-tables page by design),
         and on office
-        rows (their marker is ``format``). Reading rule: ``true`` at
-        rotation 0 → the edge cap or an unreadable path walk; with a
-        non-zero rotation → frame incoherence or an unreadable path walk."""
+        rows (their marker is ``format``). Reading rule: rotation 0
+        excludes frame incoherence; the edge cap and an unreadable path
+        walk can occur at any rotation."""
 
 class Table:
     """One detected table (``PageTables.tables[]``): the engine's grid;
@@ -910,8 +909,10 @@ class ImageBytes:
         failed — the message is its Display), ``"unsupported"`` (a
         filter this build cannot decode — retrying cannot fix it; the
         message is the engine's feature-naming string verbatim on the
-        shipped build), or ``"size_cap"`` (this seam's ceiling refused
-        BEFORE decoding — see ``scope``). None unless ``kind ==
+        shipped build), or ``"size_cap"`` (this seam's ceiling — the
+        chain-aware estimate refuses before decoding, while an
+        actual-byte ceiling refuses after decode and before
+        serving/cloning; see ``scope``). None unless ``kind ==
         "error"``."""
     @property
     def message(self) -> str | None:
@@ -919,17 +920,18 @@ class ImageBytes:
     @property
     def scope(self) -> str | None:
         """Which ceiling fired: ``"image"`` (the image's own estimate
-        over the per-image cap) or ``"call"`` (the cumulative budget the
-        image would push past) — None unless ``error_kind ==
-        "size_cap"``."""
+        or actual size over the per-image cap) or ``"call"`` (the
+        cumulative budget the image would push past) — None unless
+        ``error_kind == "size_cap"``."""
     @property
     def limit_bytes(self) -> int | None:
         """The ceiling that fired, in bytes — None unless ``error_kind
         == "size_cap"``."""
     @property
     def needed_bytes(self) -> int | None:
-        """The bytes the work needed (the image's own estimate; the
-        call's cumulative total had the image been served) — None unless
+        """The bytes the work needed (the image's own estimate OR ACTUAL
+        size, whichever check fired; the call's cumulative total had the
+        image been served) — None unless
         ``error_kind == "size_cap"``."""
 
 class PageCharsData:
@@ -1732,8 +1734,8 @@ def page_tables(
     deliberately declined a page whose inputs indicate possible table
     content — the frame-incoherent ``/Rotate`` classes, the
     table-primitive edge cap, or an unreadable path walk. Rotation 0
-    excludes frame incoherence; a non-zero rotation does not distinguish
-    incoherence from an unreadable path walk. FALSE for no-tables pages,
+    excludes frame incoherence; the edge cap and an unreadable path walk
+    can occur at any rotation. FALSE for no-tables pages,
     table-extraction failures after a readable path walk
     (unknowable, indistinguishable from no-tables), and office rows
     (tables are PDF-only in v1: an office row's ``tables: []`` is the
