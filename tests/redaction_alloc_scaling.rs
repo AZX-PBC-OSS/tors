@@ -7,6 +7,10 @@
 
 use std::borrow::Cow;
 
+use tors::pii_impl::{PiiRules, scrub_pii_report};
+use tors::redactor_impl::{
+    Boundary, Charset, CompiledRedactor, Replace, RuleSpec, RuleSpecKind, Validator,
+};
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 #[path = "support/counting_alloc.rs"]
@@ -850,6 +854,30 @@ fn folded_ambiguous_unknown_scheme_headers_allocate_linearly() {
 }
 
 #[test]
+fn scrub_pii_report_eliminates_per_match_token_clones() {
+    let count = 256usize;
+    let unit = "AKIAABCDEFGHIJKLMNOP a@b.co 415-555-2671 4111111111111111 ";
+    let expected_unit = "AKIA~457643f44d19 @b.co~80305c9bb1bb ~48c1cea5f658 cc~9bbef1947662 ";
+    let text = unit.repeat(count);
+    let expected = expected_unit.repeat(count);
+    let _ = measure_allocations(|| scrub_pii_report(&text, PiiRules::ALL, ""));
+    let (report, stats) = measure_allocations(|| scrub_pii_report(&text, PiiRules::ALL, ""));
+    assert_eq!(report.text, expected);
+    assert_eq!(report.email_count, count);
+    assert_eq!(report.phone_count, count);
+    assert_eq!(report.key_counts.iter().sum::<usize>(), count);
+    assert_eq!(report.structured_counts.iter().sum::<usize>(), count);
+    assert!(report.skipped_counts.iter().all(|&count| count == 0));
+    assert_eq!(report.spans.len(), 4 * count);
+    assert!(
+        stats.calls < 4 * count,
+        "scrub_pii_report allocated {} calls for {} matches",
+        stats.calls,
+        4 * count
+    );
+}
+
+#[test]
 fn multiline_leading_closers_reuse_line_index_buffers() {
     let text = "(Authorization: ) status=200\n".repeat(20_000);
 
@@ -923,4 +951,296 @@ fn single_line_leading_closer_near_start_allocates_bounded_to_prefix_not_trailin
         stats.calls,
         edit_text.len(),
     );
+}
+
+fn dense_prefix_redactor(replace: Replace) -> CompiledRedactor {
+    CompiledRedactor::compile(
+        vec![RuleSpec {
+            name: "tok".to_owned(),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            allow_case_insensitive: false,
+            replace: Some(replace),
+            kind: RuleSpecKind::Prefix {
+                prefixes: vec!["secret".to_owned()],
+                min_tail: 10,
+                max_tail: Some(10),
+                maximal: true,
+                tail_charset: Charset::Digits,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        }],
+        None,
+        None,
+    )
+    .expect("the dense prefix rule compiles")
+}
+
+#[test]
+fn dense_rendered_spans_allocate_no_more_than_the_drop_reference() {
+    let unit = "secret1234567890 ";
+    let drop = dense_prefix_redactor(Replace::Drop);
+    let modes = [
+        (Replace::Literal("***".to_owned()), "***"),
+        (Replace::Template("[{rule}]".to_owned()), "[tok]"),
+        (Replace::Token(Some("tok".to_owned())), "tok~a53aa2d1d971"),
+    ];
+    for count in [32usize, 128, 512] {
+        let text = unit.repeat(count);
+        let expected_drop = " ".repeat(count);
+        let _ = measure_allocations(|| drop.scrub(&text).expect("the drop scrub succeeds"));
+        let (drop_out, drop_stats) =
+            measure_allocations(|| drop.scrub(&text).expect("the drop scrub succeeds"));
+        assert_eq!(
+            drop_out.as_ref(),
+            expected_drop,
+            "drop output at {count} matches"
+        );
+        for (replace, replacement) in &modes {
+            let redactor = dense_prefix_redactor(replace.clone());
+            let expected = format!("{replacement} ").repeat(count);
+            let _ = measure_allocations(|| redactor.scrub(&text).expect("scrub succeeds"));
+            let (out, stats) =
+                measure_allocations(|| redactor.scrub(&text).expect("scrub succeeds"));
+            assert_eq!(
+                out.as_ref(),
+                expected.as_str(),
+                "rendered output for {replace:?} at {count} matches"
+            );
+            assert_eq!(
+                stats.calls, drop_stats.calls,
+                "{replace:?} allocated {} calls vs {} for Drop at {count} matches",
+                stats.calls, drop_stats.calls
+            );
+            assert_eq!(
+                stats.bytes, drop_stats.bytes,
+                "{replace:?} allocated {} bytes vs {} for Drop at {count} matches",
+                stats.bytes, drop_stats.bytes
+            );
+            // Candidate/resolved vector growth is logarithmic in `count`; 64
+            // leaves generous headroom above that fixed overhead while any
+            // per-span intermediate String allocation adds at least `count`.
+            assert!(
+                stats.calls <= 64,
+                "{replace:?} allocated {} calls at {count} matches",
+                stats.calls
+            );
+        }
+    }
+}
+
+#[test]
+fn npi_and_calendar_validators_allocate_nothing_per_candidate() {
+    let npi_candidates = [
+        "1234567893",
+        "1234567890",
+        "123456789a",
+        "123456789",
+        "12345678930",
+        "123-45-6789",
+        "12345678\u{e9}9",
+    ];
+    let date_candidates = [
+        "02/29/2024",
+        "02/29/2023",
+        "13/01/2024",
+        "31-12-2024",
+        " 12/31/2024 ",
+        "12/31/2024\u{e9}",
+        "12/31",
+        "1/2/3/4",
+        "\u{a0}2/29/2024",
+    ];
+    for (validator, candidates) in [
+        (Validator::UsNpiLuhn, &npi_candidates[..]),
+        (Validator::CalendarDate, &date_candidates[..]),
+    ] {
+        let expected = candidates
+            .iter()
+            .filter(|candidate| validator.validate(candidate))
+            .count();
+        let (accepted, stats) = measure_allocations(|| {
+            candidates
+                .iter()
+                .filter(|candidate| validator.validate(candidate))
+                .count()
+        });
+        assert_eq!(accepted, expected, "validator verdict count");
+        assert!(
+            accepted > 0 && accepted < candidates.len(),
+            "fixture must cover both accept and reject for {validator:?}"
+        );
+        assert_eq!(
+            stats.calls, 0,
+            "{validator:?} performed {} allocations on plausible-length candidates",
+            stats.calls
+        );
+        assert_eq!(
+            stats.bytes, 0,
+            "{validator:?} allocated {} bytes on plausible-length candidates",
+            stats.bytes
+        );
+    }
+}
+
+#[test]
+fn proven_one_round_selection_allocates_a_single_scan() {
+    let rules = RuleSet::URI_USERINFO_PASSWORDLESS;
+    let text = "https://token@host\n".repeat(200);
+    let expected = "https://***@host\n".repeat(200);
+    let _ = measure_allocations(|| scrub_log_text(&expected, rules));
+    let (fixed, fixed_stats) = measure_allocations(|| scrub_log_text(&expected, rules));
+    assert_eq!(fixed.as_ref(), expected);
+    let _ = measure_allocations(|| scrub_log_text(&text, rules));
+    let (out, stats) = measure_allocations(|| scrub_log_text(&text, rules));
+    assert_eq!(out.as_ref(), expected);
+    assert!(matches!(out, Cow::Owned(_)), "firing call must stay owned");
+    assert!(
+        stats.bytes <= fixed_stats.bytes + text.len() + 1024,
+        "single-scan fast path allocated {} bytes; one fixed-point scan plus the output is {} bytes",
+        stats.bytes,
+        fixed_stats.bytes + text.len() + 1024
+    );
+    assert!(
+        stats.calls <= fixed_stats.calls + 4,
+        "single-scan fast path allocated {} calls vs {} for one fixed-point scan",
+        stats.calls,
+        fixed_stats.calls
+    );
+}
+
+#[test]
+fn composed_firing_scrub_reuses_unchanged_trailing_lane_work() {
+    let conn_line = "{\"url\":\"https://x?password=***\"}\n";
+    let conns = conn_line.repeat(500);
+    let firing_text = format!("a\nDETAIL: v\n{conns}");
+    let control_text = format!("a\nplain\n{conns}");
+    let expected_firing = format!("a\n\n{conns}");
+    let _ = measure_allocations(|| scrub_log_text(&control_text, RuleSet::DEFAULT));
+    let (control_out, control_stats) =
+        measure_allocations(|| scrub_log_text(&control_text, RuleSet::DEFAULT));
+    assert_eq!(control_out.as_ref(), control_text);
+    let _ = measure_allocations(|| scrub_log_text(&firing_text, RuleSet::DEFAULT));
+    let (out, stats) = measure_allocations(|| scrub_log_text(&firing_text, RuleSet::DEFAULT));
+    assert_eq!(out.as_ref(), expected_firing);
+    assert!(matches!(out, Cow::Owned(_)), "firing call must stay owned");
+    // The trailing conninfo lane already scanned the final text during the
+    // firing round; rescanning it on the confirmation round rebuilds its
+    // line-scoped bracket index a second time (~one control scan's worth).
+    // Unchanged-lane reuse pays only the DETAIL deletion's output buffer.
+    let bound = control_stats.bytes + firing_text.len() + 16 * 1024;
+    assert!(
+        stats.bytes <= bound,
+        "firing composed scrub allocated {} bytes, exceeding single-scan bound {} (control {} + output + 16 KiB); trailing unchanged lanes were rescanned",
+        stats.bytes,
+        bound,
+        control_stats.bytes
+    );
+}
+
+#[test]
+fn multi_lane_compiled_builtin_allowlist_allocations_stay_bounded() {
+    use tors::redactor_impl::{BuiltinRule, CompiledRedactor, RuleSpec, RuleSpecKind};
+    fn redactor(allow_exact: Vec<String>) -> CompiledRedactor {
+        CompiledRedactor::compile(
+            vec![RuleSpec {
+                name: "log".to_owned(),
+                label: None,
+                priority: 0,
+                stage: 0,
+                validator: None,
+                allow_prefixes: Vec::new(),
+                allow_exact,
+                allow_case_insensitive: false,
+                replace: None,
+                kind: RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse("log:all").expect("log:all parses"),
+                },
+            }],
+            None,
+            None,
+        )
+        .expect("the builtin compiles")
+    }
+    let mixed_unit = "Authorization: Bearer abcdef123456\naccess_token=secret\n?password=leak\nCookie: sid=abc\nAKIAABCDEFGHIJKLMNOP\n";
+    let mixed_expected =
+        "Authorization: Bearer ***\naccess_token=***\n?password=***\nCookie: ***\n***\n";
+    let mixed_preserved =
+        "Authorization: Bearer abcdef123456\naccess_token=***\n?password=***\nCookie: ***\n***\n";
+    let auth_unit = "Authorization: Bearer abcdef123456\n";
+    let auth_expected = "Authorization: Bearer ***\n";
+    for (fixture, unit, expected, preserved, byte_slope, fixed_headroom) in [
+        (
+            "mixed lanes",
+            mixed_unit,
+            mixed_expected,
+            mixed_preserved,
+            30usize,
+            32 * 1024,
+        ),
+        // The dense provenance case separates borrowed lanes from the old
+        // strict/companion/anchor/owner clones by several KiB at 256 units.
+        (
+            "dense auth provenance",
+            auth_unit,
+            auth_expected,
+            auth_unit,
+            18,
+            4 * 1024,
+        ),
+    ] {
+        for (label, redactor, expected_unit) in [
+            ("no allowlist", redactor(Vec::new()), expected),
+            (
+                "exact allowlist",
+                redactor(vec!["abcdef123456".to_owned()]),
+                preserved,
+            ),
+        ] {
+            let mut stats_by_size = Vec::new();
+            for count in [16usize, 64, 256] {
+                let text = unit.repeat(count);
+                let expected = expected_unit.repeat(count);
+                let _ = measure_allocations(|| redactor.scrub(&text));
+                let (out, stats) = measure_allocations(|| redactor.scrub(&text));
+                let out = out.expect("the scrub succeeds");
+                assert_eq!(
+                    out.as_ref(),
+                    expected.as_str(),
+                    "{fixture}/{label} at {count}"
+                );
+                // Span lanes are merged by borrow: source lane vectors are never
+                // cloned into provenance buffers, so allocation stays bounded by
+                // the scan output plus small fixed bookkeeping, not extra lane
+                // copies proportional to span count.
+                assert!(
+                    stats.bytes <= byte_slope * text.len() + fixed_headroom,
+                    "{fixture}/{label} allocated {} bytes at {count}, exceeding the no-lane-copy bound",
+                    stats.bytes
+                );
+                assert!(
+                    stats.calls <= 192,
+                    "{fixture}/{label} allocated {} calls at {count}",
+                    stats.calls
+                );
+                stats_by_size.push(stats);
+            }
+            for (previous, next) in stats_by_size
+                .windows(2)
+                .map(|pair| (pair[0].bytes, pair[1].bytes))
+            {
+                assert!(
+                    next <= previous.saturating_mul(6).saturating_add(32 * 1024),
+                    "{fixture}/{label} gross bytes grew faster than linearly: {stats_by_size:?}"
+                );
+            }
+        }
+    }
 }

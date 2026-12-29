@@ -882,6 +882,17 @@ pub(crate) fn scan_secrets_with_allowlist(
     scan_secrets_filtered(text, rules, Some(&mut allow))
 }
 
+/// Cheap first-byte gate for [`scan_secrets_filtered`]: only positions where
+/// an enabled grammar's head can begin pay the left-boundary classification.
+/// `pii_impl::is_key_anchor` alone misses the `github_legacy_token` hex class,
+/// so its ASCII hex bytes are explicit when that lane is enabled.
+#[inline]
+fn secret_anchor_byte(b: u8, legacy_hex_enabled: bool) -> bool {
+    !grammars_for_anchor(b).is_empty()
+        || matches!(b, b'g' | b'x' | b'X' | b'B' | b'b' | b'-')
+        || (legacy_hex_enabled && is_hex_byte(b))
+}
+
 fn scan_secrets_filtered(
     text: &str,
     rules: SecretRules,
@@ -900,6 +911,10 @@ fn scan_secrets_filtered(
     let mut pos = 0usize;
     while pos < bytes.len() {
         let b = bytes[pos];
+        if !secret_anchor_byte(b, legacy_hex_enabled) {
+            pos += 1;
+            continue;
+        }
         // The shared boundary gate:
         // - `Clean`: every grammar may fire.
         // - `Hyphen`: only unambiguous vendor prefixes (`allows_hyphen_left`),
@@ -1103,6 +1118,41 @@ fn is_correlation_head(head: &str) -> bool {
     })
 }
 
+/// How one [`SecretSpan`] is replaced by [`splice_secret_spans`].
+enum SecretReplacement<'a> {
+    /// The redaction token `<head>~<digest>` salted with `salt`.
+    Token { salt: &'a str },
+    /// A fixed literal mask.
+    Mask(&'static str),
+}
+
+/// Splice every span's replacement into `text` in one pass, keeping the
+/// token format (`head~digest`) and capacity policy in a single place.
+fn splice_secret_spans(
+    text: &str,
+    spans: &[SecretSpan],
+    replacement: SecretReplacement<'_>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut emitted = 0usize;
+    for span in spans {
+        out.push_str(&text[emitted..span.start]);
+        match replacement {
+            SecretReplacement::Token { salt } => {
+                let head = span_head(text, span);
+                let digest = token_digest(salt, &text[span.start..span.end]);
+                out.push_str(head);
+                out.push('~');
+                out.push_str(&digest);
+            }
+            SecretReplacement::Mask(mask) => out.push_str(mask),
+        }
+        emitted = span.end;
+    }
+    out.push_str(&text[emitted..]);
+    out
+}
+
 /// Scrub `text` of the selected secret-token grammars: each span
 /// becomes `<head>~<digest>` (the head verbatim, the digest the first
 /// 12 hex chars of `sha256(salt + match)` over the full span).
@@ -1112,19 +1162,11 @@ pub fn scrub_secrets<'a>(text: &'a str, rules: SecretRules, salt: &str) -> Cow<'
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut emitted = 0usize;
-    for span in &spans {
-        out.push_str(&text[emitted..span.start]);
-        let head = span_head(text, span);
-        let digest = token_digest(salt, &text[span.start..span.end]);
-        out.push_str(head);
-        out.push('~');
-        out.push_str(&digest);
-        emitted = span.end;
-    }
-    out.push_str(&text[emitted..]);
-    Cow::Owned(out)
+    Cow::Owned(splice_secret_spans(
+        text,
+        &spans,
+        SecretReplacement::Token { salt },
+    ))
 }
 
 /// Scrub `text` under an input cap and a fail-closed overflow policy, the
@@ -1157,15 +1199,11 @@ pub fn mask_secret_tokens(text: &str, rules: SecretRules) -> Cow<'_, str> {
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut emitted = 0usize;
-    for span in &spans {
-        out.push_str(&text[emitted..span.start]);
-        out.push_str("***");
-        emitted = span.end;
-    }
-    out.push_str(&text[emitted..]);
-    Cow::Owned(out)
+    Cow::Owned(splice_secret_spans(
+        text,
+        &spans,
+        SecretReplacement::Mask("***"),
+    ))
 }
 
 /// Scrub `text` exactly as `scrub_secrets` would for the same
@@ -1177,19 +1215,11 @@ pub fn scrub_secrets_report(text: &str, rules: SecretRules, salt: &str) -> Secre
     let scrubbed = if spans.is_empty() {
         None
     } else {
-        let mut out = String::with_capacity(text.len());
-        let mut emitted = 0usize;
-        for span in &spans {
-            out.push_str(&text[emitted..span.start]);
-            let head = span_head(text, span);
-            let digest = token_digest(salt, &text[span.start..span.end]);
-            out.push_str(head);
-            out.push('~');
-            out.push_str(&digest);
-            emitted = span.end;
-        }
-        out.push_str(&text[emitted..]);
-        Some(out)
+        Some(splice_secret_spans(
+            text,
+            &spans,
+            SecretReplacement::Token { salt },
+        ))
     };
     for span in &spans {
         kind_counts[span.kind as usize] += 1;

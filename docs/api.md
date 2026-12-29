@@ -354,8 +354,9 @@ overflow_replacement: str | None = None
   already exactly one `scrub_secrets` correlation token alone, so the two
   surfaces compose; configure a distinct marker
   (such as `"[too long]"`) if callers need to tell an overflow from a normal
-  redaction. A replacement longer than 64 KiB, or one configured under
-  `"throw"`, raises `ValueError` with `.kind == "refused"`.
+  redaction. A replacement longer than 64 KiB (the same `MAX_SPEC_BYTES`
+  ceiling a compiled spec uses), or one configured under `"throw"`, raises
+  `ValueError` with `.kind == "refused"`.
 - The report twins (`tors.scrub_pii_report`, `tors.scrub_secrets_report`) take
   `max_input_chars` only, and always refuse an oversized text: a report that
   could not be completed must never look clean.
@@ -5678,7 +5679,8 @@ the raw lane found (see [`scrub_folded`](#scrub_folded)).
 `alpha`, `digits`, `hex`, `upper_alnum`, `token` (`[A-Za-z0-9_-]`),
 `token_dot` (`[A-Za-z0-9._-]`), `base64` (`[A-Za-z0-9+/=]`),
 `path_seg` (`[A-Za-z0-9_.-]`), `non_ws_delim` (non-whitespace excluding
-`,;"'\``), or `{"chars": str}` for an explicit non-empty ASCII set.
+`,;"'\``), or `{"chars": str}` for an explicit non-empty ASCII set: an
+empty or non-ASCII `chars` is refused at compile time.
 
 Run lengths (`min_tail`/`max_tail` and the segment run/part bounds) are UTF-8
 byte budgets. A maximal cap that lands inside a multibyte scalar backs off to
@@ -6134,7 +6136,8 @@ tors.CompiledRedactor([
 Compile enforces: at most 256 rules, at most 64 KiB of total rule-spec
 text (counting `overflow_replacement`),
 at most 16 segments per rule including nested `repeat` items (and at most 16 `repeat` repetitions),
-at most 32 separator bytes, at most 128 allowlist entries per field, and
+at most 32 separator bytes, at most 128 allowlist entries per field,
+non-empty ASCII custom charset strings, and
 non-empty names, prefixes, phrases, keys, literal entries, and allowlist entries. Every
 str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
@@ -12004,9 +12007,10 @@ pins hold. It builds and drops that posting map inside the call — no
 persistent index, and never an approximate LSH band. All three hold
 O(total input) of per-text state; the LSH banding table a corpus-scale
 pipeline builds on these signatures is caller state — docs/design.md's
-scope cut, the same boundary `bm25_rank` sits on. The worst-case wall is
-pinned with an explicit budget in `tests/test_scaling_pins.py` and
-benchmarked at n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of
+scope cut, the same boundary `bm25_rank` sits on. The documented
+candidate-set shape has an explicit calling-thread CPU budget in
+`tests/test_scaling_pins.py`, and the methods are benchmarked at
+n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of
 thousands of candidates, generate candidates from `minhash_signature`
 output with `lsh_candidates` and score them here.
 

@@ -1144,7 +1144,9 @@ The `Rule.*` and `Seg.*` builders check argument shapes (arrays and plain option
 objects) and reject unknown option keys immediately with `TorsError("invalid_spec")`,
 while the engine validates the compiled spec's grammar and semantic rules at compile
 time — an unknown field, a value it cannot accept, or a mistyped enum is a
-`TorsError` before any text is scanned, never silently ignored. `fromJson` compiles
+`TorsError` before any text is scanned, never silently ignored. A charset is a
+named class or `{"chars": "<non-empty ASCII>"}`; an empty or non-ASCII `chars`
+is refused at compile time as `invalid_spec`. `fromJson` compiles
 the raw JSON document, the shape a
 Python service stores or emits; `@azx-pbc/tors/builders` imports the builders
 and the preset constants without loading WebAssembly at all. A `log:` builtin
@@ -1521,7 +1523,11 @@ return `true`, while every span report and matched-label classification still
 throws, because neither can be fabricated from a text the engine did not scan.
 `overflowReplacement`
 defaults to `"***"`, is never taken from a rule's `replace`, and setting it
-under `"throw"` is `invalid_spec`. Because `"***"` is also the default rule
+under `"throw"` is `invalid_spec`. A replacement longer than 64 KiB (the same
+`MAX_SPEC_BYTES` budget a compiled spec enforces) is refused (`invalid_spec`
+in a compiled spec, `invalid_argument` on a standalone scrubber), and a
+compiled redactor charges its bytes against that spec budget beside the rules.
+Because `"***"` is also the default rule
 replacement, configure a distinct marker (such as `"[too long]"`) if callers
 need to distinguish overflow from a normal redaction.
 

@@ -238,9 +238,10 @@ pub fn shingle_dice(
 /// and NO persistent index — the filter's posting map is built and
 /// dropped inside the call, and the LSH banding table a corpus-scale
 /// pipeline builds on these signatures is caller state, the doctrine's
-/// scope cut (docs/design.md). The worst-case wall is pinned with an
-/// explicit budget in tests/test_scaling_pins.py and benchmarked in
-/// benches/near_dup.rs; beyond tens of thousands of candidates, band
+/// scope cut (docs/design.md). The documented candidate-set shape has an
+/// explicit calling-thread CPU budget in tests/test_scaling_pins.py, and
+/// the methods are benchmarked in benches/near_dup.rs; beyond tens of
+/// thousands of candidates, band
 /// `minhash_signature` output yourself.
 ///
 /// The empty list gives the empty result (`{"kept": [], "dropped": [],

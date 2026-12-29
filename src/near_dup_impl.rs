@@ -43,10 +43,11 @@
 //! candidate sweep is linear in the total shingle count, and a corpus
 //! whose pairs share prefix shingles degrades to the O(n²) wall. It is
 //! an ephemeral index built and dropped inside the call — not an
-//! approximate LSH band, and never persisted. The worst-case wall is
-//! pinned with an explicit budget in `tests/test_scaling_pins.py` and
-//! benchmarked at n=100/1k/10k in `benches/near_dup.rs` — documented
-//! cost, not a hidden one.
+//! approximate LSH band, and never persisted. The documented candidate-set
+//! shape has an explicit calling-thread CPU budget in
+//! `tests/test_scaling_pins.py`, and the methods are benchmarked at
+//! n=100/1k/10k in `benches/near_dup.rs`, documented cost, not a hidden
+//! one.
 //!
 //! # Tokenization and normalization (the house policy)
 //!

@@ -27,7 +27,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean, min_wall_ms
+from loop_harness import assert_grows_within, first_clean
 
 # Arbitrary Unicode for the span/structure properties: any text the
 # chunk family can emit (surrogates excluded, never valid in decoded
@@ -234,9 +234,12 @@ class TestScaling:
     @pytest.mark.timing
     def test_chunk_quality_stays_linear_in_the_text(self) -> None:
         """The whole pass is one segmentation + one shingle pass per
-        chunk and sentence: doubling the text at most ~doubles the wall
-        (measured ~1.4x per doubling at these sizes), gate 3.0x per
-        doubling (test_scaling_pins.py's gate)."""
+        chunk and sentence: quadrupling the text at most ~quadruples the
+        calling-thread CPU time (measured ~4x at these sizes), gate 3.0x
+        per doubling (test_scaling_pins.py's gate). Thread CPU keeps the
+        growth judgment independent of runner descheduling, which made
+        separately measured short walls (sub-millisecond) read >9x from
+        a single scheduler or GC hit despite unchanged work."""
         sentence = "The quarterly oil sample interval was adjusted after the review. "
         small = sentence * 100
         large = sentence * 400
@@ -245,12 +248,14 @@ class TestScaling:
             chunks = tors.chunk_text(text, 300)
             return tors.chunk_quality(chunks, text)
 
-        small_ms = min_wall_ms(run, small, samples=5)
-        large_ms = min_wall_ms(run, large, samples=5)
         factor = len(large) / len(small)
-        assert large_ms < (3.0 ** math.log2(factor)) * small_ms, (
-            f"{small_ms:.2f}ms -> {large_ms:.2f}ms for a {factor:.0f}x text: "
-            "chunk_quality grew superlinear in the text"
+        assert_grows_within(
+            lambda: run(small),
+            lambda: run(large),
+            allowed=3.0 ** math.log2(factor),
+            label="the chunk_quality scaling pin",
+            claim="chunk_quality grew superlinear in the text",
+            samples=5,
         )
 
 

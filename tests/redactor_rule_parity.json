@@ -941,6 +941,142 @@
       "contains_folded": true
     },
     {
+      "name": "assembled-redaction-hot-paths-compose",
+      "labels": [
+        "apikey",
+        "auth",
+        "custom_label",
+        "dob",
+        "npi",
+        "pii_rule",
+        "seed"
+      ],
+      "labels_folded": [
+        "apikey",
+        "auth",
+        "custom_label",
+        "dob",
+        "npi",
+        "pii_rule",
+        "seed"
+      ],
+      "rules": [
+        { "kind": "builtin", "name": "pii_rule", "builtin": "pii:all" },
+        {
+          "kind": "segment",
+          "name": "custom",
+          "label": "custom_label",
+          "segments": [
+            { "kind": "literal", "value": "x=" },
+            {
+              "kind": "run",
+              "charset": {
+                "chars": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+              },
+              "min": 4,
+              "max": 8,
+              "maximal": true
+            }
+          ],
+          "left_boundary": "none",
+          "right_boundary": "none",
+          "replace": { "mode": "token", "prefix": "custom" }
+        },
+        {
+          "kind": "context",
+          "name": "npi",
+          "phrases": ["npi"],
+          "value_segments": [
+            { "kind": "run", "charset": "digits", "min": 10, "max": 10, "maximal": false }
+          ],
+          "sep_chars": " ",
+          "max_sep_bytes": 1,
+          "validator": "us_npi_luhn",
+          "replace": { "mode": "literal", "value": "[NPI]" }
+        },
+        {
+          "kind": "context",
+          "name": "dob",
+          "phrases": ["dob"],
+          "value_segments": [
+            {
+              "kind": "run",
+              "charset": { "chars": "/0123456789" },
+              "min": 10,
+              "max": 10,
+              "maximal": false
+            }
+          ],
+          "sep_chars": " ",
+          "max_sep_bytes": 1,
+          "validator": "calendar_date",
+          "replace": { "mode": "template", "template": "<{rule}:{label}>" }
+        },
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict"
+        },
+        {
+          "kind": "builtin",
+          "name": "apikey",
+          "builtin": "log:api_key_headers"
+        },
+        {
+          "kind": "literals",
+          "name": "seed",
+          "literals": ["PLACEHOLDER"],
+          "left_boundary": "none",
+          "right_boundary": "none",
+          "stage": 1,
+          "replace": "x-api-key: cascade-secret-123456"
+        }
+      ],
+      "max_rounds": 2,
+      "text": "AKIAABCDEFGHIJKLMNOP a@b.co 4111111111111111 415-555-2671 x=abcabc\nnpi 1234567893 npi 1234567890 dob 02/29/2024 dob 02/29/2023\nAuthorization: Bearer abcdef123456\nx-api-key: k12345678\nPLACEHOLDER\nAuthori\u200bzation: Bearer folded123456\n",
+      "scrub": "*** *** *** *** custom~8f7622bb6003\nnpi [NPI] npi 1234567890 dob <dob:dob> dob 02/29/2023\nAuthorization: Bearer ***\nx-api-key: ***\nx-api-key: ***\nAuthori\u200bzation: Bearer folded123456\n",
+      "spans": [
+        { "start": 0, "end": 20, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 21, "end": 27, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 28, "end": 44, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 45, "end": 57, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 58, "end": 66, "rule": "custom", "label": "custom_label" },
+        { "start": 67, "end": 81, "rule": "npi", "label": "npi" },
+        { "start": 97, "end": 111, "rule": "dob", "label": "dob" },
+        { "start": 149, "end": 161, "rule": "auth", "label": "auth" },
+        { "start": 173, "end": 182, "rule": "apikey", "label": "apikey" },
+        { "start": 183, "end": 194, "rule": "seed", "label": "seed" },
+        { "start": 183, "end": 194, "rule": "apikey", "label": "apikey" }
+      ],
+      "report_counts": {
+        "pii_rule": 4,
+        "custom": 1,
+        "npi": 1,
+        "dob": 1,
+        "auth": 1,
+        "apikey": 2,
+        "seed": 1
+      },
+      "contains": true,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "*** *** *** *** custom~8f7622bb6003\nnpi [NPI] npi 1234567890 dob <dob:dob> dob 02/29/2023\nAuthorization: Bearer ***\nx-api-key: ***\nx-api-key: ***\nAuthori\u200bzation: Bearer ***\n",
+      "spans_folded": [
+        { "start": 0, "end": 20, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 21, "end": 27, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 28, "end": 44, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 45, "end": 57, "rule": "pii_rule", "label": "pii_rule" },
+        { "start": 58, "end": 66, "rule": "custom", "label": "custom_label" },
+        { "start": 67, "end": 81, "rule": "npi", "label": "npi" },
+        { "start": 97, "end": 111, "rule": "dob", "label": "dob" },
+        { "start": 149, "end": 161, "rule": "auth", "label": "auth" },
+        { "start": 173, "end": 182, "rule": "apikey", "label": "apikey" },
+        { "start": 183, "end": 194, "rule": "seed", "label": "seed" },
+        { "start": 183, "end": 194, "rule": "apikey", "label": "apikey" },
+        { "start": 218, "end": 230, "rule": "auth", "label": "auth" }
+      ],
+      "contains_folded": true
+    },
+    {
       "name": "combined-literals-and-presets-detect-only-under-folding",
       "labels": [],
       "labels_folded": ["pii", "tenant"],
