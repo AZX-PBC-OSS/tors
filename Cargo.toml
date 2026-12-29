@@ -501,6 +501,7 @@ diff = ["dep:memchr", "dep:similar"]
 fuzzy = []
 # Claim grounding and coverage scoring (`grounded_impl`, `grounding_impl`).
 grounding = [
+    "diff",
     "dep:memchr",
     "dep:similar",
     "dep:unicode-normalization",

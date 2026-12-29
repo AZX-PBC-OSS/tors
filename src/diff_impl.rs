@@ -420,6 +420,18 @@ impl DiffHook for CountEqualHook {
     }
 }
 
+/// The equal-op length sum M over two char slices, driven through the same
+/// [`CountEqualHook`] and [`diff_slices_deadline`] spine [`matched_and_total`]
+/// uses, without materializing an op vector. `pub(crate)` for the fuzzy
+/// grounding windows, which already hold `char` slices and only need the
+/// matched total.
+pub(crate) fn matched_chars_slices(a: &[char], b: &[char], deadline: Option<Instant>) -> usize {
+    let mut hook = CountEqualHook(0);
+    diff_slices_deadline(Algorithm::Myers, &mut hook, a, b, deadline)
+        .expect("the counting sink cannot fail");
+    hook.0
+}
+
 /// A char count with the ASCII shortcut: an ASCII `str`'s characters are
 /// its bytes (`chars().count() == len()`), so the byte length answers
 /// directly after the one `is_ascii` scan, and only a non-ASCII operand
@@ -485,10 +497,7 @@ fn matched_and_total(a: &str, b: &str, deadline: Option<Instant>) -> (usize, usi
         let old: Vec<char> = a.chars().collect();
         let new: Vec<char> = b.chars().collect();
         let total = old.len() + new.len();
-        let mut hook = CountEqualHook(0);
-        diff_slices_deadline(Algorithm::Myers, &mut hook, &old, &new, deadline)
-            .expect("the counting sink cannot fail");
-        (hook.0, total)
+        (matched_chars_slices(&old, &new, deadline), total)
     }
 }
 

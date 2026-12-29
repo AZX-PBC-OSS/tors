@@ -2,7 +2,8 @@
 
 Every measurement below names its workload, and derived memory envelopes name
 their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
-`tests/redaction_alloc_scaling.rs`, `tests/scrub_folded_scaling.rs`,
+`tests/grounding_alloc_scaling.rs`, `tests/redaction_alloc_scaling.rs`,
+`tests/scrub_folded_scaling.rs`,
 `tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
 `tests/test_performance.py`, `tests/test_scaling_pins.py`,
 `tests/test_scrub_folded_scaling.py`, and the bench scripts in `tools/`
@@ -577,3 +578,10 @@ token count (single-codepoint tokens, no fold branching) despite ~3x the
 UTF-8 bytes. A 2k-token chunk — the per-hit shape a RAG search calls —
 sits at the ~1 ms thread-hop boundary, which is why `tors.aio.highlight`
 exists.
+
+`tests/grounding_alloc_scaling.rs` pins the bounded-work guarantees with
+thread-local allocation accounting: tokenization stops segmenting and folding
+at `MAX_TEXT_TOKENS` and `MAX_QUERY_TOKENS` for Latin and CJK inputs, fuzzy
+window matching does not materialize a `DiffOp` vector per window, and the
+grounding report's optional query path reuses the prepared text and sentence
+spans without a second tokenization.

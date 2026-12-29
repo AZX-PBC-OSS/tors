@@ -299,15 +299,6 @@ struct Token {
     norm: String,
 }
 
-/// The token cap, applied while building: once full, the scan stops
-/// emitting (the pathological-chunk discipline — text past the cap is not
-/// evidence for this call).
-fn push_token(out: &mut Vec<Token>, token: Token) {
-    if out.len() < MAX_TEXT_TOKENS {
-        out.push(token);
-    }
-}
-
 /// A token's matching form: the segment's characters case-folded per
 /// character (`char::to_lowercase`, the full Unicode mapping), then
 /// canonicalized to NFC — `char::to_lowercase` alone does NOT make NFD
@@ -327,12 +318,16 @@ fn fold(segment: &str) -> String {
 /// (whitespace runs, punctuation, standalone emoji) are dropped — they
 /// cannot match a term, and the query side drops them identically; the same
 /// rule applies to every run the CJK sub-split flushes, so CJK-range
-/// punctuation (U+30FB, U+3099) stays token-free too. At most
-/// [`MAX_TEXT_TOKENS`] tokens are emitted — the scan just stops there.
-fn tokens(text: &str) -> Vec<Token> {
+/// punctuation (U+30FB, U+3099) stays token-free too. At most `limit` tokens
+/// are emitted: segmentation and folding stop as soon as the cap is reached,
+/// so a long tail costs neither scan time nor allocations.
+fn tokenize(text: &str, limit: usize) -> Vec<Token> {
     #[cfg(test)]
     prep_seam::bump_tokenizations();
     let mut out: Vec<Token> = Vec::new();
+    if limit == 0 {
+        return out;
+    }
     let mut cp = 0usize; // running codepoint offset across the whole text
     for (byte_start, segment) in text.split_word_bound_indices() {
         let seg_cps = segment.chars().count();
@@ -355,16 +350,16 @@ fn tokens(text: &str) -> Vec<Token> {
                     // U+3099) lands in this branch and must stay token-free
                     // like any other punctuation.
                     if norm.chars().any(char::is_alphanumeric) {
-                        push_token(
-                            &mut out,
-                            Token {
-                                start: tok_cp,
-                                end: cp,
-                                byte_start: tok_byte,
-                                byte_end: byte,
-                                norm: fold(&norm),
-                            },
-                        );
+                        out.push(Token {
+                            start: tok_cp,
+                            end: cp,
+                            byte_start: tok_byte,
+                            byte_end: byte,
+                            norm: fold(&norm),
+                        });
+                        if out.len() >= limit {
+                            return out;
+                        }
                     }
                     norm.clear();
                 }
@@ -377,34 +372,39 @@ fn tokens(text: &str) -> Vec<Token> {
                 byte += cluster.len();
             }
             if !norm.is_empty() && norm.chars().any(char::is_alphanumeric) {
-                push_token(
-                    &mut out,
-                    Token {
-                        start: tok_cp,
-                        end: cp,
-                        byte_start: tok_byte,
-                        byte_end: byte,
-                        norm: fold(&norm),
-                    },
-                );
+                out.push(Token {
+                    start: tok_cp,
+                    end: cp,
+                    byte_start: tok_byte,
+                    byte_end: byte,
+                    norm: fold(&norm),
+                });
+                if out.len() >= limit {
+                    return out;
+                }
             }
         } else if segment.chars().any(char::is_alphanumeric) {
-            push_token(
-                &mut out,
-                Token {
-                    start: cp,
-                    end: cp + seg_cps,
-                    byte_start,
-                    byte_end: byte_start + segment.len(),
-                    norm: fold(segment),
-                },
-            );
+            out.push(Token {
+                start: cp,
+                end: cp + seg_cps,
+                byte_start,
+                byte_end: byte_start + segment.len(),
+                norm: fold(segment),
+            });
+            if out.len() >= limit {
+                return out;
+            }
             cp += seg_cps;
         } else {
             cp += seg_cps;
         }
     }
     out
+}
+
+/// Tokenize `text` up to the pathological-chunk cap [`MAX_TEXT_TOKENS`].
+fn tokens(text: &str) -> Vec<Token> {
+    tokenize(text, MAX_TEXT_TOKENS)
 }
 
 /// Lin 2004's ROUGE-W shaping function, `f(k) = k^1.2` (the paper's
@@ -673,12 +673,13 @@ pub(crate) fn sentence_spans(text: &str) -> Vec<(usize, usize, usize, usize)> {
 }
 
 /// The query's normalized terms in order, capped at [`MAX_QUERY_TOKENS`]: the
-/// one spelling of "tokenize a query" every alignment shares.
+/// one spelling of "tokenize a query" every alignment shares. Tokenization
+/// stops as soon as the cap is reached, so an overlong query costs only the
+/// capped prefix.
 fn query_terms(query: &str) -> Vec<String> {
-    tokens(query)
+    tokenize(query, MAX_QUERY_TOKENS)
         .into_iter()
         .map(|t| t.norm)
-        .take(MAX_QUERY_TOKENS)
         .collect()
 }
 
@@ -1022,6 +1023,40 @@ pub(crate) fn normalized_tokens(text: &str) -> Vec<String> {
     tokens(text).into_iter().map(|t| t.norm).collect()
 }
 
+/// One sentence's ROUGE-W F1 against the query terms, over the prepared
+/// text's tokens and norms. The sentence's token range uses OVERLAP
+/// semantics: UAX #29 tokens CAN straddle sentence boundaries (SB7 fires
+/// inside a WB6/WB7 word like "¸.À"); the batch emits the fixed
+/// `sentence_bounds` partition exactly, so keeping overlap semantics
+/// preserves recall for a straddling token (scored in every sentence it
+/// touches) at the known cost of cross-sentence credit. This intentionally
+/// diverges on straddling text from `highlight` (and `grounding_report`'s
+/// sentence-source alignment), whose expansion scores only wholly-contained
+/// tokens and leaves non-enclosed runs unexpanded. `max_chars` clamps the
+/// scored window at token boundaries, at least one token kept (the
+/// documented floor), bounding the DP width on the pathological
+/// one-giant-sentence shape.
+fn score_sentence(
+    terms: &[String],
+    toks: &[Token],
+    norms: &[&str],
+    (ss, se, _, _): (usize, usize, usize, usize),
+    max_chars: Option<usize>,
+    scratch: &mut Scratch,
+) -> f64 {
+    let lo = token_at_or_after(toks, ss);
+    let mut hi = token_strictly_after(toks, se.saturating_sub(1));
+    if terms.is_empty() || lo >= hi {
+        return 0.0;
+    }
+    if let Some(mc) = max_chars {
+        while hi > lo + 1 && toks[hi - 1].end - toks[lo].start > mc {
+            hi -= 1;
+        }
+    }
+    rouge_w_f1(terms, &norms[lo..hi], scratch)
+}
+
 /// Score EVERY UAX #29 sentence of `text` against `query`: the batch
 /// bridge primitive a downstream NLI verifier (MiniCheck/SummaC-style)
 /// consumes: per-sentence `{start, end, text, score}` in position order
@@ -1086,29 +1121,14 @@ pub fn ground_sentences(query: &str, text: &str, max_chars: Option<usize>) -> Se
     let norms = prepped.norms();
     let mut scratch = Scratch::default();
     for &(ss, se, bs, be) in prepped.sentences() {
-        // The sentence's OVERLAPPING token range: binary searches. UAX #29
-        // tokens CAN straddle sentence boundaries (SB7 fires inside a
-        // WB6/WB7 word like "¸.À"); the batch emits the fixed
-        // `sentence_bounds` partition exactly, so keeping overlap semantics
-        // preserves recall for a straddling token (scored in every sentence
-        // it touches) at the known cost of cross-sentence credit. This
-        // intentionally diverges on straddling text from `highlight` (and
-        // `grounding_report`, which calls it), whose expansion scores only
-        // wholly-contained tokens and leaves non-enclosed runs unexpanded.
-        let lo = token_at_or_after(&prepped.toks, ss);
-        let mut hi = token_strictly_after(&prepped.toks, se.saturating_sub(1));
-        let mut score = 0.0f64;
-        if !terms.is_empty() && lo < hi {
-            // The max_chars clamp at token boundaries, at least one token
-            // kept (the documented floor): bounds the DP width on the
-            // pathological one-giant-sentence shape.
-            if let Some(mc) = max_chars {
-                while hi > lo + 1 && prepped.toks[hi - 1].end - prepped.toks[lo].start > mc {
-                    hi -= 1;
-                }
-            }
-            score = rouge_w_f1(&terms, &norms[lo..hi], &mut scratch);
-        }
+        let score = score_sentence(
+            &terms,
+            &prepped.toks,
+            &norms,
+            (ss, se, bs, be),
+            max_chars,
+            &mut scratch,
+        );
         best = best.max(score);
         sentences.push(SentenceScore {
             text: text[bs..be].to_owned(),
@@ -1121,6 +1141,34 @@ pub fn ground_sentences(query: &str, text: &str, max_chars: Option<usize>) -> Se
         sentences,
         score: best,
     }
+}
+
+/// The best sentence's ROUGE-W F1 against `query` over the already-prepared
+/// text and already-computed sentence spans: `ground_sentences`' aggregate
+/// without the second whole-document tokenization or sentence segmentation.
+fn best_sentence_score(
+    query: &str,
+    prepped: &PreparedText<'_>,
+    sentences: &[(usize, usize, usize, usize)],
+    scratch: &mut Scratch,
+) -> f64 {
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let norms = prepped.norms();
+    let mut best = 0.0f64;
+    for &sentence in sentences {
+        best = best.max(score_sentence(
+            &terms,
+            &prepped.toks,
+            &norms,
+            sentence,
+            None,
+            scratch,
+        ));
+    }
+    best
 }
 
 /// The report's per-(sentence, source) highlight budget: the sentence is
@@ -1203,13 +1251,16 @@ pub struct GroundingReport {
 ///
 /// Total cost is (sentences x sources) anchored walks, each linear in its
 /// source at the documented adversarial-density caps, with each source
-/// tokenized — and, if some claim anchors in it, segmented — once per report
-/// instead of once per pair, each claim sentence tokenized once when sources
-/// exist, and one `Scratch` plus one `CandidateScratch` reused across every
-/// pair. That is one reusable call shape the binding runs under a single
-/// `py.detach` for
-/// the WHOLE report (the composition is the detached pass; nothing inside it
-/// re-attaches).
+/// tokenized once per report instead of once per pair (segmented on first
+/// anchor), each claim sentence tokenized once when sources exist, the whole
+/// text tokenized at most once and shared by coverage and the optional query
+/// score, and one `Scratch` plus one `CandidateScratch` reused across every
+/// pair. Coverage reads the prepared source token norms directly, and the
+/// query score reuses the already-computed sentence spans, so neither
+/// re-tokenizes joined sources or the whole text nor re-segments sentences.
+/// That is one reusable call shape the binding runs under a single
+/// `py.detach` for the WHOLE report (the composition is the detached pass;
+/// nothing inside it re-attaches).
 fn grounding_report_core(
     sentences: &[(usize, usize, usize, usize)],
     text: &str,
@@ -1224,6 +1275,18 @@ fn grounding_report_core(
     // segmentation memoizes through a plain `OnceCell`).
     let prepped: Vec<PreparedText<'_>> = sources.iter().map(|&s| PreparedText::new(s)).collect();
     let norms: Vec<Vec<&str>> = prepped.iter().map(PreparedText::norms).collect();
+    // Match the joined-source coverage entry: with one empty source the joined
+    // input is empty, so coverage returns before preparing the report text.
+    let needs_coverage = !text.is_empty()
+        && match sources {
+            [] => false,
+            [source] => !source.is_empty(),
+            _ => true,
+        };
+    // The report text is prepared at most once when coverage or the optional
+    // query score needs its token stream.
+    let need_text = needs_coverage || (!text.is_empty() && query.is_some_and(|q| !q.is_empty()));
+    let text_prepped = need_text.then(|| PreparedText::new(text));
     let mut scratch = Scratch::default();
     let mut walk = CandidateScratch::default();
     let mut out: Vec<ReportSentence> = Vec::with_capacity(sentences.len());
@@ -1282,18 +1345,34 @@ fn grounding_report_core(
     // The text-level coverage recall: what fraction of the reported
     // text's own tokens the sources supply, the recall twin
     // `grounding_coverage` computes over the whole text at once (the
-    // per-sentence scores above are the precision-side lens). The sources
-    // ride joined with newlines (separate documents, one utilization
-    // target); no sources means nothing supplies the text, exactly 0.0.
-    let coverage = if sources.is_empty() || text.is_empty() {
+    // per-sentence scores above are the precision-side lens). The prepared
+    // source token norms concatenate in source order up to the same combined
+    // MAX_TEXT_TOKENS cap the newline-joined spelling applies; no sources
+    // means nothing supplies the text, exactly 0.0.
+    let coverage = if !needs_coverage {
         0.0
     } else {
-        crate::grounded_impl::grounding_coverage(text, &sources.join("\n"))
+        let prepared_text = text_prepped
+            .as_ref()
+            .expect("text is prepared when coverage has input");
+        let text_norms = prepared_text.norms();
+        let source_norms: Vec<&str> = norms
+            .iter()
+            .flat_map(|source| source.iter().copied())
+            .take(MAX_TEXT_TOKENS)
+            .collect();
+        crate::grounded_impl::grounding_coverage_from_norms(&text_norms, &source_norms)
     };
     // The optional query's retrieval lens: `ground_sentences`' aggregate
-    // (the best sentence's F1 against the query), 0.0 when no query.
+    // (the best sentence's F1 against the query), 0.0 when no query. Reuses
+    // the already-computed `sentences` spans and the prepared text tokens.
     let query_score = match query {
-        Some(q) if !q.is_empty() => ground_sentences(q, text, None).score,
+        Some(q) if !q.is_empty() && !text.is_empty() => {
+            let prepared_text = text_prepped
+                .as_ref()
+                .expect("text is prepared when a non-empty query is present");
+            best_sentence_score(q, prepared_text, sentences, &mut scratch)
+        }
         _ => 0.0,
     };
     GroundingReport {
@@ -1894,13 +1973,63 @@ mod tests {
     #[test]
     fn token_cap_stops_the_scan_and_offsets_stay_sound() {
         // Text with far more tokens than MAX_TEXT_TOKENS: the scan stops at
-        // the cap and the emitted tokens' offsets still slice exactly.
+        // the cap and the emitted tokens' exact spans and norms are the same
+        // prefix the uncapped tokenization would emit.
         let text = "word ".repeat(30_000);
         let toks = tokens(&text);
         assert_eq!(toks.len(), MAX_TEXT_TOKENS);
-        for t in &toks {
+        for (i, t) in toks.iter().enumerate() {
+            let at = i * 5;
+            assert_eq!((t.start, t.end), (at, at + 4), "latin token {i}");
+            assert_eq!((t.byte_start, t.byte_end), (at, at + 4), "latin token {i}");
+            assert_eq!(t.norm, "word", "latin token {i}");
             assert_eq!(&text[t.byte_start..t.byte_end], &text[t.start..t.end]);
         }
+
+        // CJK cluster sub-splitting stops at the same cap with exact
+        // per-character spans: each three-character word yields one token per
+        // character (character stride 4, byte stride 10 for this fixture).
+        let cjk = "日本語 ".repeat(MAX_TEXT_TOKENS);
+        let toks = tokens(&cjk);
+        assert_eq!(toks.len(), MAX_TEXT_TOKENS);
+        let cjk_chars: Vec<char> = cjk.chars().collect();
+        let expected = ['日', '本', '語'];
+        for (i, t) in toks.iter().enumerate() {
+            let group = i / 3;
+            let char_in_group = i % 3;
+            let cp = group * 4 + char_in_group;
+            let byte = group * 10 + char_in_group * 3;
+            assert_eq!((t.start, t.end), (cp, cp + 1), "cjk token {i}");
+            assert_eq!(
+                (t.byte_start, t.byte_end),
+                (byte, byte + 3),
+                "cjk token {i}"
+            );
+            assert_eq!(t.norm, expected[char_in_group].to_string(), "cjk token {i}");
+            assert!(
+                cjk[t.byte_start..t.byte_end]
+                    .chars()
+                    .eq(cjk_chars[t.start..t.end].iter().copied()),
+                "cjk token {i} byte and char spans disagree"
+            );
+        }
+    }
+
+    #[test]
+    fn query_terms_stop_at_the_query_cap_for_latin_and_cjk() {
+        let query = "Alpha ".repeat(4 * MAX_QUERY_TOKENS);
+        let terms = query_terms(&query);
+        assert_eq!(terms.len(), MAX_QUERY_TOKENS);
+        assert!(terms.iter().all(|term| term == "alpha"));
+
+        let cjk = "日本語 ".repeat(MAX_QUERY_TOKENS);
+        let terms = query_terms(&cjk);
+        assert_eq!(terms.len(), MAX_QUERY_TOKENS);
+        let expected_char = ['日', '本', '語'];
+        let expected: Vec<String> = (0..MAX_QUERY_TOKENS)
+            .map(|i| expected_char[i % 3].to_string())
+            .collect();
+        assert_eq!(terms, expected);
     }
 
     // --- ground_sentences: the batch core's unit pins -------------------
@@ -2213,14 +2342,13 @@ mod tests {
     #[test]
     fn the_report_tokenizes_each_source_and_claim_once() {
         // The prep contract, pinned at the seam: the report tokenizes every
-        // source once and, when sources exist, every claim sentence once —
-        // never once per (claim, source) pair, the shape that made the pass
-        // quadratic in the source count. The coverage tail's own tokenizations are measured
-        // through the same seam so the assertions pin the prep step rather
-        // than that tail's cost.
-        fn tokenizations(text: &str, sources: &[&str]) -> usize {
+        // source once, every claim sentence once when sources exist, and the
+        // whole text once for coverage and any query score, never once per
+        // (claim, source) pair and never re-tokenizing joined sources or the
+        // text through the standalone primitives.
+        fn tokenizations(text: &str, sources: &[&str], query: Option<&str>) -> usize {
             prep_seam::reset();
-            let _ = grounding_report(text, sources, None, 0.85);
+            let _ = grounding_report(text, sources, query, 0.85);
             prep_seam::tokenizations()
         }
         let text = "First sentence here. Second sentence there. Third one.";
@@ -2231,42 +2359,55 @@ mod tests {
         ];
         let sentences = sentence_spans(text).len();
         assert_eq!(sentences, 3);
-        prep_seam::reset();
-        let _ = crate::grounded_impl::grounding_coverage(text, &sources.join("\n"));
-        let coverage_tail = prep_seam::tokenizations();
         // With no source there is no alignment work to prepare for: preserve
         // the old per-pair composition's empty-source short circuit.
-        assert_eq!(tokenizations(text, &[]), 0);
+        assert_eq!(tokenizations(text, &[], None), 0);
+        // One empty source makes the joined coverage input empty, so coverage
+        // returns before preparing the report text. Only the source and claims
+        // need tokenization in this shape.
+        assert_eq!(tokenizations(text, &[""], None), sentences + 1);
         assert_eq!(
-            tokenizations(text, &sources),
-            sentences + sources.len() + coverage_tail
+            tokenizations(text, &sources, None),
+            sentences + sources.len() + 1
         );
         // One more source costs exactly one tokenization, however many
         // sentences are scored against it...
         let mut more_sources = sources.to_vec();
         more_sources.push("a fourth source");
         assert_eq!(
-            tokenizations(text, &more_sources),
-            sentences + more_sources.len() + coverage_tail
+            tokenizations(text, &more_sources, None),
+            sentences + more_sources.len() + 1
         );
         // ...and one more sentence costs exactly one, however many sources it
         // is scored against: neither dimension re-tokenizes the other.
         let longer = format!("{text} Fourth sentence now.");
         assert_eq!(
-            tokenizations(&longer, &sources),
-            sentences + 1 + sources.len() + coverage_tail
+            tokenizations(&longer, &sources, None),
+            sentences + 1 + sources.len() + 1
         );
+        // A non-empty query adds only its own term tokenization: the whole-text
+        // stream and sentence spans are shared with coverage and the report
+        // sentence loop.
+        assert_eq!(
+            tokenizations(text, &sources, Some("first sentence")),
+            sentences + sources.len() + 1 + 1
+        );
+        assert_eq!(
+            tokenizations(text, &sources, Some("")),
+            sentences + sources.len() + 1
+        );
+        // With no sources the claim tokenizations are skipped; a non-empty
+        // query still prepares the text once plus the query terms.
+        assert_eq!(tokenizations(text, &[], Some("first")), 2);
         // A punctuation-only report has no claim term to align, so no claim
-        // walk runs — but the sources are still prepared once each (the
-        // per-report prep step, which the old per-pair calls skipped on this
-        // input), and the coverage tail still reads the text and the joined
-        // sources.
+        // walk runs, but the sources are still prepared once each, and
+        // coverage reads the text's own single prepared token stream.
         let punctuation = "!!! ... ???";
         prep_seam::reset();
         let _ = grounding_report(punctuation, &sources, None, 0.85);
         assert_eq!(
             prep_seam::tokenizations(),
-            sentence_spans(punctuation).len() + sources.len() + coverage_tail
+            sentence_spans(punctuation).len() + sources.len() + 1
         );
     }
 
@@ -2276,7 +2417,8 @@ mod tests {
         // again, however many sentences score against it; a source no claim
         // anchors in is never segmented at all. The reported text itself is
         // segmented once by the public entry: 3 segmentations, where a per-pair
-        // implementation would pay 1 + 2 x 3 and an eager one 1 + 3.
+        // implementation would pay 1 + 2 x 3 and an eager one 1 + 3. A query
+        // reuses the pre-computed sentence spans and adds no segmentation.
         let text = "Torque specs changed. Brake pads worn. Nothing else at all.";
         let sources = ["torque brake", "torque brake torque brake", "zzz zzz"];
         prep_seam::reset();
@@ -2284,6 +2426,85 @@ mod tests {
         assert_eq!(report.sentences.len(), 3);
         assert!(report.sentences.iter().any(|s| s.score > 0.0));
         assert_eq!(prep_seam::segmentations(), 1 + 2);
+
+        prep_seam::reset();
+        let report = grounding_report(text, &sources, Some("torque"), 0.85);
+        assert_eq!(report.sentences.len(), 3);
+        assert!(report.query_score > 0.0);
+        assert_eq!(prep_seam::segmentations(), 1 + 2);
+    }
+
+    #[test]
+    fn the_report_reuses_prepared_state_with_identical_coverage_and_query_score() {
+        // The standalone primitives remain the parity oracle for the reused
+        // paths: coverage reads prepared source norms with the same combined
+        // MAX_TEXT_TOKENS cap, and query_score reads the already-computed
+        // sentence spans and prepared text with ground_sentences' straddling
+        // overlap semantics.
+        fn assert_parity(text: &str, sources: &[&str], query: Option<&str>) {
+            let report = grounding_report(text, sources, query, 0.85);
+            let context = format!("text={text:?} sources={} query={query:?}", sources.len());
+            let expected_coverage = if sources.is_empty() || text.is_empty() {
+                0.0
+            } else {
+                crate::grounded_impl::grounding_coverage(text, &sources.join("\n"))
+            };
+            assert_eq!(
+                report.coverage.to_bits(),
+                expected_coverage.to_bits(),
+                "coverage {context}"
+            );
+            let expected_query = match query {
+                Some(q) if !q.is_empty() => ground_sentences(q, text, None).score,
+                _ => 0.0,
+            };
+            assert_eq!(
+                report.query_score.to_bits(),
+                expected_query.to_bits(),
+                "query_score {context}"
+            );
+        }
+        let texts = [
+            "The pump failed. The bushing torque spec was 42 Nm. Replaced.",
+            "x ¸.À y",
+            "¸.À straddles. And a token crosses here. Done.",
+            "重要な情報です。全く無関係な文。重要な情報が再び。",
+            "café über naïve résumé. 東京タワー is tall.",
+            "!!! ... ???",
+        ];
+        let sources = ["bushing torque", "日本語 family", "¸.À"];
+        let queries = [None, Some(""), Some("torque 東京"), Some("À"), Some("!!!")];
+        for text in texts {
+            for query in queries {
+                for source_slice in [&[][..], &[""][..], &sources[..], &["input"][..]] {
+                    assert_parity(text, source_slice, query);
+                }
+            }
+        }
+        // Boundaries between separate sources: a newline separates them in
+        // the joined spelling, so concatenated per-source token streams must
+        // stay identical across combining marks, ZWJ emoji, CR, and CJK.
+        for source_pair in [
+            ["a\u{301}", "\u{301}b"],
+            ["a", "\u{301}b"],
+            ["a", "\u{200D}b"],
+            ["a\u{200D}", "🎉"],
+            ["\r", "cafe\u{301}"],
+            ["日本語", "のテキスト"],
+        ] {
+            assert_parity("a b café 日本語", &source_pair, Some("café"));
+        }
+        // Two prepared sources whose combined token count exceeds the cap:
+        // concatenating their prepared norms must match the joined spelling's
+        // combined MAX_TEXT_TOKENS cap bit for bit.
+        let over_a = "word ".repeat(10_000);
+        let over_b = "other ".repeat(10_000);
+        let over_sources = [over_a.as_str(), over_b.as_str()];
+        for text in ["word word. other.", "x ¸.À y", "重要な情報です。"] {
+            for query in [None, Some("word 東京"), Some("À")] {
+                assert_parity(text, &over_sources, query);
+            }
+        }
     }
 
     #[test]
