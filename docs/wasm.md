@@ -1942,7 +1942,7 @@ the message. The current release emits the closed set of codes below;
 |---|---|
 | `argument_not_utf8` | a config argument (`mode`, `salt`, a selected rule or family name, `specJson`, `folded.text`) holds a lone surrogate and has no UTF-8 spelling |
 | `invalid_argument` | a string-typed argument (`text`, `mode`, `salt`, `key`, `specJson`, `folded.text`) is not a string; a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; a folded object's length or origin maps are inconsistent; unfold coordinates are empty or out of bounds |
-| `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"`; a folded `utf16Length`/`origins`/`originEnds` field is a `BigInt`, or span metadata contains one |
+| `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"`; a folded `utf16Length`/`origins`/`originEnds` field is a `BigInt`, or span metadata contains a `BigInt` or a cycle |
 | `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
 | `invalid_mode` | an unknown fold, strip or control mode name |

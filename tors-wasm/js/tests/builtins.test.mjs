@@ -13,6 +13,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 import {
@@ -3395,6 +3396,32 @@ test("unfoldSpans translates span metadata that has no JSON spelling", () => {
   }
 });
 
+test("unfoldSpans maps accessor-based spans from one coordinate snapshot", () => {
+  const folded = foldWithOffsets("plain text");
+  let startReads = 0;
+  const span = {
+    get start() {
+      startReads += 1;
+      return startReads === 1 ? 0 : 10;
+    },
+    end: 1,
+    label: "secret",
+  };
+
+  assert.deepEqual(unfoldSpans(folded, [span]), [{ start: 0, end: 1, label: "secret" }]);
+});
+
+test("unfoldSpans refuses cyclic span metadata with the legacy invalid_json error", () => {
+  const folded = foldWithOffsets("plain text");
+  const metadata = { label: "secret" };
+  metadata.self = metadata;
+
+  const error = refused("invalid_json", () =>
+    unfoldSpans(folded, [{ start: 0, end: 1, metadata }]),
+  );
+  assert.ok(error.cause instanceof TypeError, "the serialization failure remains the cause");
+});
+
 test("caller-controlled JSON serialization failures are invalid_json, not runtime or WASM failures", () => {
   const folded = foldWithOffsets("ab");
 
@@ -4721,5 +4748,38 @@ test("standalone strict and API-key lanes mask the closer-pair shapes", () => {
     assert.equal(out, expected, text);
     assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
     assert.equal(out.includes("Zq9SecretMarker"), false, `${text} leaked`);
+  }
+});
+
+test("foldWithOffsets and unfoldSpans agree with the cross-surface parity fixture", () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("../../../tests/fold_parity.json", import.meta.url), "utf8"),
+  );
+  assert.ok(fixture.cases.length > 0, "the fixture has fold cases");
+  for (const entry of fixture.cases) {
+    const options = { mode: entry.mode };
+    if (entry.casefold) {
+      options.casefold = true;
+    }
+    if (entry.collapse_whitespace) {
+      options.collapseWhitespace = true;
+    }
+    if (entry.fold_typographic) {
+      options.foldTypographic = true;
+    }
+    const folded = foldWithOffsets(entry.text, options);
+    assert.equal(folded.text, entry.folded, entry.name);
+    assert.equal(folded.utf16Length, entry.utf16_length, entry.name);
+    assert.deepEqual(folded.origins, entry.utf16_origins, entry.name);
+    assert.deepEqual(folded.originEnds ?? null, entry.utf16_origin_ends, entry.name);
+    for (const [index, span] of entry.unfold.entries()) {
+      const [mapped] = unfoldSpans(folded, [span.folded_utf16]);
+      assert.deepEqual(mapped, span.source_utf16, `${entry.name}[${index}]`);
+      assert.equal(
+        entry.text.slice(mapped[0], mapped[1]),
+        span.slice,
+        `${entry.name}[${index}] slice`,
+      );
+    }
   }
 });

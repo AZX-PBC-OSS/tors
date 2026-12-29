@@ -71,6 +71,42 @@ def _validate_spans(value: Any, span_fields: list[str], context: str) -> None:
                 raise ValueError(f"{context} span {index} {key} must be a non-empty string")
 
 
+def _validate_report_counts(value: Any, context: str) -> None:
+    if not isinstance(value, dict):
+        raise ValueError(f"{context} must be an object")
+    for name, count in value.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{context} keys must be non-empty strings")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ValueError(f"{context} {name!r} must be a non-negative integer")
+
+
+def _validate_report_spans(
+    value: Any, span_fields: list[str], redactor: bool, context: str
+) -> None:
+    if not isinstance(value, list):
+        raise ValueError(f"{context} must be a list")
+    for index, span in enumerate(value):
+        if not isinstance(span, dict):
+            raise ValueError(f"{context} span {index} must be an object")
+        _expect_fields(span, span_fields, [], f"{context} span {index}")
+        for key in ("start", "end"):
+            if not isinstance(span[key], int) or isinstance(span[key], bool) or span[key] < 0:
+                raise ValueError(
+                    f"{context} span {index} {key} must be a non-negative integer"
+                )
+        if redactor:
+            for key in ("rule", "label"):
+                if not isinstance(span[key], str) or not span[key]:
+                    raise ValueError(
+                        f"{context} span {index} {key} must be a non-empty string"
+                    )
+        elif not isinstance(span["type"], str) or not span["type"]:
+            raise ValueError(f"{context} span {index} type must be a non-empty string")
+        if not isinstance(span["slice"], str) or not span["slice"].replace("%%", ""):
+            raise ValueError(f"{context} span {index} slice must be a non-empty string")
+
+
 def _validate_spec(case: dict[str, Any], schema: dict[str, Any], context: str) -> None:
     operation = case["operation"]
     spec = case["spec"]
@@ -158,6 +194,9 @@ def validate_corpus(
     error_kinds = schema["error_kinds"]
     fold_modes = schema["fold_modes"]
     span_fields = schema["span_fields"]
+    report_fields = schema["report_fields"]
+    report_typed_span_fields = schema["report_typed_span_fields"]
+    report_redactor_span_fields = schema["report_redactor_span_fields"]
     seen_ids: set[str] = set()
     cases: list[dict[str, Any]] = []
     for domain, document in documents.items():
@@ -279,12 +318,48 @@ def validate_corpus(
                     "expected_text",
                     "expected_error_kind",
                     "expected_spans",
+                    "expected_report",
                     "refusal_code",
                 ):
                     if field in case:
                         raise ValueError(f"{context} {field} is not valid for key_matcher")
             else:
                 raise ValueError(f"{context} has unknown expectation mode {expectation!r}")
+            if "expected_report" in case:
+                if "expected_text" not in case:
+                    raise ValueError(f"{context} expected_report needs an expected_text")
+                allowed_report_fields = report_fields.get(operation)
+                if allowed_report_fields is None:
+                    raise ValueError(
+                        f"{context} expected_report is not valid for {operation!r}"
+                    )
+                report = case["expected_report"]
+                if not isinstance(report, dict):
+                    raise ValueError(f"{context} expected_report must be an object")
+                if not report:
+                    raise ValueError(f"{context} expected_report must not be empty")
+                _expect_fields(
+                    report, [], allowed_report_fields, f"{context} expected_report"
+                )
+                for field in ("redacted", "skipped", "counts"):
+                    if field in report:
+                        _validate_report_counts(
+                            report[field], f"{context} expected_report {field}"
+                        )
+                redactor_report = operation == "redactor"
+                report_span_fields = (
+                    report_redactor_span_fields
+                    if redactor_report
+                    else report_typed_span_fields
+                )
+                for field in ("spans", "folded_spans"):
+                    if field in report:
+                        _validate_report_spans(
+                            report[field],
+                            report_span_fields,
+                            redactor_report,
+                            f"{context} expected_report {field}",
+                        )
             cases.append(case)
     return cases
 
@@ -304,6 +379,28 @@ def _assert_text_case(case: dict[str, Any], output: str) -> None:
     for kept in case["must_preserve"]:
         spliced = _splice(kept)
         assert spliced in output, f"{case['id']}: {spliced!r} was lost"
+
+
+def _assert_report_spans(
+    actual: list[dict[str, Any]], expected: list[dict[str, Any]], text: str, context: str
+) -> None:
+    assert len(actual) == len(expected), context
+    for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        if "type" in want:
+            keys = {"start", "end", "type"}
+        else:
+            keys = {"start", "end", "rule", "label"}
+        assert set(got) == keys, f"{context}[{index}]: {got}"
+        assert got["start"] == want["start"], f"{context}[{index}]: start"
+        assert got["end"] == want["end"], f"{context}[{index}]: end"
+        if "type" in want:
+            assert got["type"] == want["type"], f"{context}[{index}]: type"
+        else:
+            assert got["rule"] == want["rule"], f"{context}[{index}]: rule"
+            assert got["label"] == want["label"], f"{context}[{index}]: label"
+        assert text[got["start"] : got["end"]] == _splice(want["slice"]), (
+            f"{context}[{index}]: slice"
+        )
 
 
 def _assert_error_case(case: dict[str, Any], error: BaseException) -> None:
@@ -498,6 +595,21 @@ def test_scrub_contract_case(case: dict[str, Any]) -> None:
             _assert_error_case(case, raised.value)
             return
         _assert_text_case(case, tors.scrub_secrets(text, case["spec"], **options))
+        if "expected_report" in case:
+            report_options = {
+                key: value
+                for key, value in options.items()
+                if key in ("salt", "max_input_chars")
+            }
+            report = tors.scrub_secrets_report(text, case["spec"], **report_options)
+            assert report["text"] == _splice(case["expected_text"]), case["id"]
+            expected_report = case["expected_report"]
+            if "redacted" in expected_report:
+                assert report["redacted"] == expected_report["redacted"], case["id"]
+            if "spans" in expected_report:
+                _assert_report_spans(
+                    report["spans"], expected_report["spans"], text, case["id"]
+                )
         return
     if operation == "scrub_pii":
         rules = case["spec"]["rules"]
@@ -510,6 +622,25 @@ def test_scrub_contract_case(case: dict[str, Any]) -> None:
         _assert_text_case(
             case, tors.scrub_pii(text, rules, families=families, **options)
         )
+        if "expected_report" in case:
+            report_options = {
+                key: value
+                for key, value in options.items()
+                if key in ("salt", "max_input_chars")
+            }
+            report = tors.scrub_pii_report(
+                text, rules, families=families, **report_options
+            )
+            assert report["text"] == _splice(case["expected_text"]), case["id"]
+            expected_report = case["expected_report"]
+            if "redacted" in expected_report:
+                assert report["redacted"] == expected_report["redacted"], case["id"]
+            if "skipped" in expected_report:
+                assert report["skipped"] == expected_report["skipped"], case["id"]
+            if "spans" in expected_report:
+                _assert_report_spans(
+                    report["spans"], expected_report["spans"], text, case["id"]
+                )
         return
     if operation == "redactor":
         fold_mode = options.pop("fold_mode", None)
@@ -531,6 +662,35 @@ def test_scrub_contract_case(case: dict[str, Any]) -> None:
         _assert_text_case(case, output)
         if "expected_spans" in case:
             assert redactor.find_spans(text) == case["expected_spans"], case["id"]
+        if "expected_report" in case:
+            expected_report = case["expected_report"]
+            if "counts" in expected_report or "spans" in expected_report:
+                report = redactor.scrub_report(text)
+                if fold_mode is None:
+                    assert report["text"] == _splice(case["expected_text"]), case["id"]
+                if "counts" in expected_report:
+                    assert report["counts"] == expected_report["counts"], case["id"]
+                if "spans" in expected_report:
+                    _assert_report_spans(
+                        report["spans"],
+                        expected_report["spans"],
+                        text,
+                        f"{case['id']}: report spans",
+                    )
+                    _assert_report_spans(
+                        redactor.find_spans(text),
+                        expected_report["spans"],
+                        text,
+                        f"{case['id']}: find_spans",
+                    )
+            if "folded_spans" in expected_report:
+                assert fold_mode is not None, case["id"]
+                _assert_report_spans(
+                    redactor.find_spans_folded(text, mode=fold_mode),
+                    expected_report["folded_spans"],
+                    text,
+                    f"{case['id']}: find_spans_folded",
+                )
         return
     if operation == "key_matcher":
         matcher = tors.CompiledKeyMatcher(**case["spec"])

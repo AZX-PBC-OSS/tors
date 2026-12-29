@@ -6212,3 +6212,112 @@ fn log_scrub_anchor_handoffs_and_repr_containers_fail_closed() {
         assert!(!out.contains("raw-secret"));
     }
 }
+
+#[test]
+fn fold_origin_parity_fixture_holds_across_host_core() {
+    let matrix: Value = serde_json::from_str(include_str!("../../tests/fold_parity.json"))
+        .expect("fold parity parses");
+    let cases = matrix["cases"].as_array().expect("fold parity cases");
+    assert!(!cases.is_empty(), "the fold parity fixture has cases");
+
+    fn expected_offsets(value: &Value, context: &str) -> Option<Vec<u32>> {
+        match value {
+            Value::Null => None,
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .map(|item| {
+                        u32::try_from(item.as_u64().unwrap_or_else(|| panic!("{context} offset")))
+                            .unwrap_or_else(|_| panic!("{context} fits u32"))
+                    })
+                    .collect(),
+            ),
+            _ => panic!("{context} must be null or a list"),
+        }
+    }
+
+    fn pair(value: &Value, context: &str) -> (usize, usize) {
+        let items = value.as_array().expect("a span pair");
+        assert_eq!(items.len(), 2, "{context} has two endpoints");
+        (
+            items[0].as_u64().expect("a start") as usize,
+            items[1].as_u64().expect("an end") as usize,
+        )
+    }
+
+    for case in cases {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a source text");
+        let mode = case["mode"].as_str().expect("a mode");
+        let folded = core::fold_with_offsets(
+            text,
+            Some(mode),
+            None,
+            None,
+            case["casefold"].as_bool().unwrap_or(false),
+            case["collapse_whitespace"].as_bool().unwrap_or(false),
+            case["fold_typographic"].as_bool().unwrap_or(false),
+            &[],
+        )
+        .unwrap_or_else(|error| panic!("case {name}: {}", error.to_json()));
+        assert_eq!(
+            folded.text,
+            case["folded"].as_str().expect("a folded text"),
+            "case {name}: folded text"
+        );
+        assert_eq!(
+            folded.utf16_length as usize,
+            case["utf16_length"].as_u64().expect("a UTF-16 length") as usize,
+            "case {name}: UTF-16 length"
+        );
+        assert_eq!(
+            folded.origins,
+            expected_offsets(
+                &case["utf16_origins"],
+                &format!("case {name} utf16_origins")
+            ),
+            "case {name}: UTF-16 origins"
+        );
+        assert_eq!(
+            folded.origin_ends,
+            expected_offsets(
+                &case["utf16_origin_ends"],
+                &format!("case {name} utf16_origin_ends")
+            ),
+            "case {name}: UTF-16 origin ends"
+        );
+
+        for (index, span) in case["unfold"]
+            .as_array()
+            .expect("a span list")
+            .iter()
+            .enumerate()
+        {
+            let context = format!("case {name} span {index}");
+            let expected_source = pair(&span["source_utf16"], &context);
+            assert_eq!(
+                js_slice(text, expected_source.0, expected_source.1),
+                span["slice"].as_str().expect("a slice"),
+                "{context}: fixture source slice"
+            );
+            if let Some(origins) = folded.origins.as_deref() {
+                let (start, end) = pair(&span["folded_utf16"], &context);
+                let source_start = origins[start] as usize;
+                let source_end = folded
+                    .origin_ends
+                    .as_deref()
+                    .map_or(origins[end - 1] as usize + 1, |ends| ends[end - 1] as usize);
+                assert_eq!(
+                    (source_start, source_end),
+                    expected_source,
+                    "{context}: mapped source"
+                );
+                assert_eq!(
+                    js_slice(text, source_start, source_end),
+                    span["slice"].as_str().expect("a slice"),
+                    "{context}: mapped source slice"
+                );
+            }
+        }
+    }
+}

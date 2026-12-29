@@ -24,7 +24,10 @@ use tors::redactor_impl::{
     Validator,
 };
 use tors::scrub_impl::{RuleSet, scrub_log_text, scrub_log_text_with_limit};
-use tors::secret_impl::{SecretRules, scrub_secrets, scrub_secrets_with_limit};
+use tors::secret_impl::{
+    SecretKind, SecretRules, scrub_secrets, scrub_secrets_report, scrub_secrets_report_with_limit,
+    scrub_secrets_with_limit,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExpectedSpan {
@@ -32,6 +35,24 @@ struct ExpectedSpan {
     end: usize,
     rule: String,
     label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedReportSpan {
+    start: usize,
+    end: usize,
+    name: String,
+    label: Option<String>,
+    slice: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExpectedReport {
+    redacted: Option<BTreeMap<String, usize>>,
+    skipped: Option<BTreeMap<String, usize>>,
+    counts: Option<BTreeMap<String, usize>>,
+    spans: Option<Vec<ExpectedReportSpan>>,
+    folded_spans: Option<Vec<ExpectedReportSpan>>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +65,7 @@ struct Case {
     expected_text: Option<String>,
     expected_error_kind: Option<String>,
     expected_spans: Option<Vec<ExpectedSpan>>,
+    expected_report: Option<ExpectedReport>,
     expected_match: Option<Option<String>>,
     expected_sensitive: Option<bool>,
     must_not_contain: Vec<String>,
@@ -222,6 +244,94 @@ fn validate_spans(
         .collect()
 }
 
+fn validate_report_counts(value: &Value, context: &str) -> Result<BTreeMap<String, usize>, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{context} must be an object"))?;
+    object
+        .iter()
+        .map(|(name, count)| {
+            let count = count
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or_else(|| format!("{context} {name:?} must be a non-negative integer"))?;
+            Ok((name.clone(), count))
+        })
+        .collect()
+}
+
+fn validate_report_spans(
+    value: &Value,
+    span_fields: &[String],
+    redactor: bool,
+    context: &str,
+) -> Result<Vec<ExpectedReportSpan>, String> {
+    let spans = value
+        .as_array()
+        .ok_or_else(|| format!("{context} must be a list"))?;
+    spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| {
+            let span_context = format!("{context} span {index}");
+            let object = span
+                .as_object()
+                .ok_or_else(|| format!("{span_context} must be an object"))?;
+            check_fields(object, span_fields, &[], &span_context)?;
+            let start = object["start"]
+                .as_u64()
+                .and_then(|entry| usize::try_from(entry).ok())
+                .ok_or_else(|| format!("{span_context} start must be a non-negative integer"))?;
+            let end = object["end"]
+                .as_u64()
+                .and_then(|entry| usize::try_from(entry).ok())
+                .ok_or_else(|| format!("{span_context} end must be a non-negative integer"))?;
+            let (name, label) = if redactor {
+                (
+                    object["rule"]
+                        .as_str()
+                        .filter(|entry| !entry.is_empty())
+                        .ok_or_else(|| format!("{span_context} rule must be a non-empty string"))?
+                        .to_owned(),
+                    Some(
+                        object["label"]
+                            .as_str()
+                            .filter(|entry| !entry.is_empty())
+                            .ok_or_else(|| {
+                                format!("{span_context} label must be a non-empty string")
+                            })?
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (
+                    object["type"]
+                        .as_str()
+                        .filter(|entry| !entry.is_empty())
+                        .ok_or_else(|| format!("{span_context} type must be a non-empty string"))?
+                        .to_owned(),
+                    None,
+                )
+            };
+            let slice = splice_markers(
+                object["slice"]
+                    .as_str()
+                    .ok_or_else(|| format!("{span_context} slice must be a string"))?,
+            );
+            if slice.is_empty() {
+                return Err(format!("{span_context} slice must be non-empty"));
+            }
+            Ok(ExpectedReportSpan {
+                start,
+                end,
+                name,
+                label,
+                slice,
+            })
+        })
+        .collect()
+}
+
 fn validate_spec(case: &Value, schema: &Value, context: &str) -> Result<(), String> {
     let operation = case["operation"]
         .as_str()
@@ -355,6 +465,17 @@ fn validate_corpus(
     let error_kinds = schema_list(&schema["error_kinds"], "schema error_kinds")?;
     let fold_modes = schema_list(&schema["fold_modes"], "schema fold_modes")?;
     let span_fields = schema_list(&schema["span_fields"], "schema span_fields")?;
+    let report_fields = schema["report_fields"]
+        .as_object()
+        .ok_or_else(|| "schema report_fields must be an object".to_owned())?;
+    let report_typed_span_fields = schema_list(
+        &schema["report_typed_span_fields"],
+        "schema report_typed_span_fields",
+    )?;
+    let report_redactor_span_fields = schema_list(
+        &schema["report_redactor_span_fields"],
+        "schema report_redactor_span_fields",
+    )?;
 
     let mut seen_ids = BTreeSet::new();
     let mut cases = Vec::new();
@@ -582,6 +703,7 @@ fn validate_corpus(
                     "expected_text",
                     "expected_error_kind",
                     "expected_spans",
+                    "expected_report",
                     "refusal_code",
                 ] {
                     if case_object.contains_key(field) {
@@ -599,6 +721,81 @@ fn validate_corpus(
             let expected_spans = match case_object.get("expected_spans") {
                 Some(value) => Some(validate_spans(value, &span_fields, &case_context)?),
                 None => None,
+            };
+            let expected_report = match case_object.get("expected_report") {
+                None => None,
+                Some(value) => {
+                    if !has_text {
+                        return Err(format!(
+                            "{case_context} expected_report needs an expected_text"
+                        ));
+                    }
+                    let allowed_report_fields = report_fields
+                        .get(operation)
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            format!("{case_context} expected_report is not valid for {operation:?}")
+                        })?;
+                    let allowed_report_fields: Vec<String> = allowed_report_fields
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    let object = value.as_object().ok_or_else(|| {
+                        format!("{case_context} expected_report must be an object")
+                    })?;
+                    if object.is_empty() {
+                        return Err(format!("{case_context} expected_report must not be empty"));
+                    }
+                    check_fields(
+                        object,
+                        &[],
+                        &allowed_report_fields,
+                        &format!("{case_context} expected_report"),
+                    )?;
+                    let mut report = ExpectedReport::default();
+                    if let Some(redacted) = object.get("redacted") {
+                        report.redacted = Some(validate_report_counts(
+                            redacted,
+                            &format!("{case_context} expected_report redacted"),
+                        )?);
+                    }
+                    if let Some(skipped) = object.get("skipped") {
+                        report.skipped = Some(validate_report_counts(
+                            skipped,
+                            &format!("{case_context} expected_report skipped"),
+                        )?);
+                    }
+                    if let Some(counts) = object.get("counts") {
+                        report.counts = Some(validate_report_counts(
+                            counts,
+                            &format!("{case_context} expected_report counts"),
+                        )?);
+                    }
+                    let redactor_operation = operation == "redactor";
+                    let report_span_fields = if redactor_operation {
+                        &report_redactor_span_fields
+                    } else {
+                        &report_typed_span_fields
+                    };
+                    if let Some(spans) = object.get("spans") {
+                        report.spans = Some(validate_report_spans(
+                            spans,
+                            report_span_fields,
+                            redactor_operation,
+                            &format!("{case_context} expected_report spans"),
+                        )?);
+                    }
+                    if let Some(spans) = object.get("folded_spans") {
+                        report.folded_spans = Some(validate_report_spans(
+                            spans,
+                            report_span_fields,
+                            redactor_operation,
+                            &format!("{case_context} expected_report folded_spans"),
+                        )?);
+                    }
+                    Some(report)
+                }
             };
             let expected_match = match case_object.get("expected_match") {
                 None => None,
@@ -635,6 +832,7 @@ fn validate_corpus(
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 expected_spans,
+                expected_report,
                 expected_match,
                 expected_sensitive: case_object
                     .get("expected_sensitive")
@@ -1253,6 +1451,127 @@ fn check_text_case(case: &Case, output: &str) {
     }
 }
 
+fn char_slice(text: &str, start: usize, end: usize) -> String {
+    let length = end
+        .checked_sub(start)
+        .unwrap_or_else(|| panic!("span {start}..{end} is inverted"));
+    text.chars().skip(start).take(length).collect()
+}
+
+fn byte_to_char_index(text: &str, byte: usize) -> usize {
+    text.get(..byte)
+        .unwrap_or_else(|| panic!("span byte offset {byte} is not a char boundary"))
+        .chars()
+        .count()
+}
+
+fn expected_report_span(
+    input: &str,
+    start: usize,
+    end: usize,
+    name: String,
+    label: Option<String>,
+) -> ExpectedReportSpan {
+    ExpectedReportSpan {
+        start,
+        end,
+        name,
+        label,
+        slice: char_slice(input, start, end),
+    }
+}
+
+fn secret_report_redacted(summary: &tors::secret_impl::SecretReport) -> BTreeMap<String, usize> {
+    SecretKind::ALL
+        .iter()
+        .zip(summary.kind_counts.iter().copied())
+        .filter(|&(_, count)| count > 0)
+        .map(|(kind, count)| (kind.name().to_owned(), count))
+        .collect()
+}
+
+fn secret_report_spans(
+    input: &str,
+    summary: &tors::secret_impl::SecretReport,
+) -> Vec<ExpectedReportSpan> {
+    summary
+        .spans
+        .iter()
+        .map(|span| {
+            let start = byte_to_char_index(input, span.start);
+            let end = byte_to_char_index(input, span.end);
+            expected_report_span(input, start, end, span.kind.name().to_owned(), None)
+        })
+        .collect()
+}
+
+fn pii_report_redacted(summary: &pii_impl::ScrubReport) -> BTreeMap<String, usize> {
+    let mut redacted = BTreeMap::new();
+    if summary.email_count > 0 {
+        redacted.insert("contact_email".to_owned(), summary.email_count);
+    }
+    if summary.phone_count > 0 {
+        redacted.insert("contact_phone".to_owned(), summary.phone_count);
+    }
+    let keys_total: usize = summary.key_counts.iter().sum();
+    if keys_total > 0 {
+        redacted.insert("api_keys".to_owned(), keys_total);
+    }
+    for (family, &count) in pii_impl::KeyFamily::ALL
+        .iter()
+        .zip(summary.key_counts.iter())
+    {
+        if count > 0 {
+            redacted.insert(family.name().to_owned(), count);
+        }
+    }
+    for (rule, &count) in StructuredRule::ALL
+        .iter()
+        .zip(summary.structured_counts.iter())
+    {
+        if count > 0 {
+            redacted.insert(rule.name().to_owned(), count);
+        }
+    }
+    redacted
+}
+
+fn pii_report_skipped(summary: &pii_impl::ScrubReport) -> BTreeMap<String, usize> {
+    pii_impl::KeyFamily::ALL
+        .iter()
+        .zip(summary.skipped_counts.iter().copied())
+        .filter(|&(_, count)| count > 0)
+        .map(|(family, count)| (family.name().to_owned(), count))
+        .collect()
+}
+
+fn pii_report_spans(input: &str, summary: &pii_impl::ScrubReport) -> Vec<ExpectedReportSpan> {
+    summary
+        .spans
+        .iter()
+        .map(|span| {
+            let start = byte_to_char_index(input, span.start);
+            let end = byte_to_char_index(input, span.end);
+            expected_report_span(input, start, end, span.kind.report_name().to_owned(), None)
+        })
+        .collect()
+}
+
+fn redactor_report_spans(input: &str, spans: &[SpanInfo]) -> Vec<ExpectedReportSpan> {
+    spans
+        .iter()
+        .map(|span| {
+            expected_report_span(
+                input,
+                span.start,
+                span.end,
+                span.rule.clone(),
+                Some(span.label.clone()),
+            )
+        })
+        .collect()
+}
+
 fn run_case(case: &Case) {
     match case.operation.as_str() {
         "scrub_log_text" => {
@@ -1302,6 +1621,36 @@ fn run_case(case: &Case) {
             } else {
                 let output = result.unwrap_or_else(|err| panic!("{}: {err}", case.id));
                 check_text_case(case, &output);
+                if let Some(expected) = &case.expected_report {
+                    let report = if max.is_some() {
+                        scrub_secrets_report_with_limit(&case.input, rules, &salt, max)
+                            .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()))
+                    } else {
+                        scrub_secrets_report(&case.input, rules, &salt)
+                    };
+                    assert_eq!(
+                        Some(report.text.as_str()),
+                        case.expected_text.as_deref(),
+                        "{}: report text",
+                        case.id
+                    );
+                    if let Some(expected_redacted) = &expected.redacted {
+                        assert_eq!(
+                            &secret_report_redacted(&report),
+                            expected_redacted,
+                            "{}: report redacted",
+                            case.id
+                        );
+                    }
+                    if let Some(expected_spans) = &expected.spans {
+                        assert_eq!(
+                            &secret_report_spans(&case.input, &report),
+                            expected_spans,
+                            "{}: report spans",
+                            case.id
+                        );
+                    }
+                }
             }
         }
         "scrub_pii" => {
@@ -1327,6 +1676,44 @@ fn run_case(case: &Case) {
             } else {
                 let output = result.unwrap_or_else(|err| panic!("{}: {err}", case.id));
                 check_text_case(case, &output);
+                if let Some(expected) = &case.expected_report {
+                    let report = if max.is_some() {
+                        pii_impl::scrub_pii_report_with_limit(&case.input, rules, &salt, max)
+                            .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()))
+                    } else {
+                        pii_impl::scrub_pii_report(&case.input, rules, &salt)
+                    };
+                    assert_eq!(
+                        Some(report.text.as_str()),
+                        case.expected_text.as_deref(),
+                        "{}: report text",
+                        case.id
+                    );
+                    if let Some(expected_redacted) = &expected.redacted {
+                        assert_eq!(
+                            &pii_report_redacted(&report),
+                            expected_redacted,
+                            "{}: report redacted",
+                            case.id
+                        );
+                    }
+                    if let Some(expected_skipped) = &expected.skipped {
+                        assert_eq!(
+                            &pii_report_skipped(&report),
+                            expected_skipped,
+                            "{}: report skipped",
+                            case.id
+                        );
+                    }
+                    if let Some(expected_spans) = &expected.spans {
+                        assert_eq!(
+                            &pii_report_spans(&case.input, &report),
+                            expected_spans,
+                            "{}: report spans",
+                            case.id
+                        );
+                    }
+                }
             }
         }
         "redactor" => {
@@ -1396,6 +1783,57 @@ fn run_case(case: &Case) {
                         )
                         .collect();
                     assert_eq!(&actual, expected_spans, "{}", case.id);
+                }
+                if let Some(expected) = &case.expected_report {
+                    if expected.counts.is_some() || expected.spans.is_some() {
+                        let report = redactor
+                            .scrub_report(&case.input)
+                            .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()));
+                        if fold_mode.is_none() {
+                            assert_eq!(
+                                Some(report.text.as_str()),
+                                case.expected_text.as_deref(),
+                                "{}: report text",
+                                case.id
+                            );
+                        }
+                        if let Some(expected_counts) = &expected.counts {
+                            let reported: BTreeMap<String, usize> =
+                                report.counts.iter().cloned().collect();
+                            assert_eq!(&reported, expected_counts, "{}: report counts", case.id);
+                        }
+                        if let Some(expected_spans) = &expected.spans {
+                            assert_eq!(
+                                &redactor_report_spans(&case.input, &report.spans),
+                                expected_spans,
+                                "{}: report spans",
+                                case.id
+                            );
+                            let found = redactor
+                                .find_spans(&case.input, true)
+                                .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()));
+                            assert_eq!(
+                                &redactor_report_spans(&case.input, &found),
+                                expected_spans,
+                                "{}: find_spans",
+                                case.id
+                            );
+                        }
+                    }
+                    if let Some(expected_folded_spans) = &expected.folded_spans {
+                        let mode = fold_mode.unwrap_or_else(|| {
+                            panic!("{}: folded_spans needs a fold_mode option", case.id)
+                        });
+                        let found = redactor
+                            .find_spans_folded(&case.input, mode, mode.folds_fullstop(), None, true)
+                            .unwrap_or_else(|err| panic!("{}: {}", case.id, err.message()));
+                        assert_eq!(
+                            &redactor_report_spans(&case.input, &found),
+                            expected_folded_spans,
+                            "{}: find_spans_folded",
+                            case.id
+                        );
+                    }
                 }
             }
         }
@@ -1688,4 +2126,95 @@ fn shared_schema_validator_rejects_corpus_drift() {
         Value::String("unknown".to_owned());
     let error = validate_corpus(&unknown_expectation, &base).unwrap_err();
     assert!(error.contains("unknown expectation mode"), "{error}");
+}
+
+#[cfg(feature = "fold")]
+#[test]
+fn fold_parity_fixture_holds_across_core_fold_and_source_slices() {
+    let matrix: Value =
+        serde_json::from_str(include_str!("fold_parity.json")).expect("fold parity parses");
+    let cases = matrix["cases"].as_array().expect("fold parity cases");
+    assert!(!cases.is_empty(), "the fold parity fixture has cases");
+
+    fn expected_offsets(value: &Value, context: &str) -> Option<Vec<usize>> {
+        match value {
+            Value::Null => None,
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_u64()
+                            .and_then(|entry| usize::try_from(entry).ok())
+                            .unwrap_or_else(|| panic!("{context} offset must be an integer"))
+                    })
+                    .collect(),
+            ),
+            _ => panic!("{context} must be null or a list"),
+        }
+    }
+
+    fn pair(value: &Value, context: &str) -> (usize, usize) {
+        let items = value.as_array().expect("a span pair");
+        assert_eq!(items.len(), 2, "{context} has two endpoints");
+        (
+            items[0].as_u64().expect("a start") as usize,
+            items[1].as_u64().expect("an end") as usize,
+        )
+    }
+
+    for case in cases {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a source text");
+        let mode_name = case["mode"].as_str().expect("a mode");
+        let mode = tors::fold_impl::FoldMode::from_name(mode_name)
+            .unwrap_or_else(|| panic!("case {name}: unknown mode {mode_name:?}"));
+        let options = tors::fold_impl::FoldOptions::new()
+            .with_casefold(case["casefold"].as_bool().unwrap_or(false))
+            .with_collapse_whitespace(case["collapse_whitespace"].as_bool().unwrap_or(false))
+            .with_fold_typographic(case["fold_typographic"].as_bool().unwrap_or(false));
+        let folded = tors::fold_impl::fold_with_options(text, mode, &options)
+            .unwrap_or_else(|error| panic!("case {name}: fold refused: {error}"));
+        assert_eq!(
+            folded.text.as_ref(),
+            case["folded"].as_str().expect("a folded text"),
+            "case {name}: folded text"
+        );
+        assert_eq!(
+            folded.chars,
+            folded.text.chars().count(),
+            "case {name}: folded char count"
+        );
+        let origins = expected_offsets(&case["origins"], &format!("case {name} origins"));
+        let origin_ends =
+            expected_offsets(&case["origin_ends"], &format!("case {name} origin_ends"));
+        assert_eq!(folded.origins, origins, "case {name}: origins");
+        assert_eq!(folded.origin_ends, origin_ends, "case {name}: origin ends");
+
+        for (index, span) in case["unfold"]
+            .as_array()
+            .expect("a span list")
+            .iter()
+            .enumerate()
+        {
+            let context = format!("case {name} span {index}");
+            let (start, end) = pair(&span["folded_codepoints"], &context);
+            let expected_source = pair(&span["source_codepoints"], &context);
+            let mapped = match folded.origins.as_deref() {
+                None => (start, end),
+                Some(origins) => {
+                    let source_end = folded
+                        .origin_ends
+                        .as_deref()
+                        .map_or(origins[end - 1] + 1, |ends| ends[end - 1]);
+                    (origins[start], source_end)
+                }
+            };
+            assert_eq!(mapped, expected_source, "{context}: mapped source");
+            assert_eq!(
+                char_slice(text, mapped.0, mapped.1),
+                span["slice"].as_str().expect("a slice"),
+                "{context}: mapped source slice"
+            );
+        }
+    }
 }

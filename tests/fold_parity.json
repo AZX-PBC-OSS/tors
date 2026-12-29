@@ -1,0 +1,448 @@
+{
+  "comment": "The canonical cross-surface fold/unfold parity fixture: one shared set of source texts, fold modes, optional stages, folded outputs, and origin maps in both coordinate spaces consumed unchanged by every surface's hermetic suite — Rust core tests in tests/scrub_contract.rs (fold_impl::fold_with_options, Unicode-scalar offsets), the WASM Rust host tests in tors-wasm/tests/builtins.rs (core::fold_with_offsets, UTF-16 code-unit offsets), Python tests/test_fold.py (tors.fold_with_offsets + tors.unfold_spans, Unicode-scalar offsets), and the built package's tors-wasm/js/tests/builtins.test.mjs (foldWithOffsets + unfoldSpans, UTF-16 code-unit offsets). `origins` and `origin_ends` are the canonical Unicode-scalar maps; `utf16_origins` and `utf16_origin_ends` are the matching UTF-16 code-unit maps (per code unit, so an astral scalar occupies two entries). Each `unfold` entry names one span in folded coordinates — `folded_codepoints`/`source_codepoints` for the scalar-coordinate surfaces and `folded_utf16`/`source_utf16` for the UTF-16 surfaces — and the exact source `slice` both must select; entries that split an identity-fold surrogate pair map back to the whole source scalar. `mode` is required; `casefold`, `collapse_whitespace`, and `fold_typographic` default to false.",
+  "cases": [
+    {
+      "name": "ascii-identity-fold",
+      "text": "plain ascii 123",
+      "mode": "minimal",
+      "folded": "plain ascii 123",
+      "origins": null,
+      "origin_ends": null,
+      "utf16_length": 15,
+      "utf16_origins": null,
+      "utf16_origin_ends": null,
+      "unfold": [
+        {
+          "folded_codepoints": [0, 5],
+          "source_codepoints": [0, 5],
+          "folded_utf16": [0, 5],
+          "source_utf16": [0, 5],
+          "slice": "plain"
+        },
+        {
+          "folded_codepoints": [6, 11],
+          "source_codepoints": [6, 11],
+          "folded_utf16": [6, 11],
+          "source_utf16": [6, 11],
+          "slice": "ascii"
+        },
+        {
+          "folded_codepoints": [12, 15],
+          "source_codepoints": [12, 15],
+          "folded_utf16": [12, 15],
+          "source_utf16": [12, 15],
+          "slice": "123"
+        }
+      ]
+    },
+    {
+      "name": "ascii-invisible-drop",
+      "text": "a\u200bb\u200bc",
+      "mode": "minimal",
+      "folded": "abc",
+      "origins": [0, 2, 4],
+      "origin_ends": null,
+      "utf16_length": 3,
+      "utf16_origins": [0, 2, 4],
+      "utf16_origin_ends": null,
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 1],
+          "source_utf16": [0, 1],
+          "slice": "a"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [1, 2],
+          "source_utf16": [2, 3],
+          "slice": "b"
+        },
+        {
+          "folded_codepoints": [2, 3],
+          "source_codepoints": [4, 5],
+          "folded_utf16": [2, 3],
+          "source_utf16": [4, 5],
+          "slice": "c"
+        },
+        {
+          "folded_codepoints": [0, 3],
+          "source_codepoints": [0, 5],
+          "folded_utf16": [0, 3],
+          "source_utf16": [0, 5],
+          "slice": "a\u200bb\u200bc"
+        }
+      ]
+    },
+    {
+      "name": "bmp-multibyte-invisible-drop",
+      "text": "é\u200b日本",
+      "mode": "minimal",
+      "folded": "é日本",
+      "origins": [0, 2, 3],
+      "origin_ends": null,
+      "utf16_length": 3,
+      "utf16_origins": [0, 2, 3],
+      "utf16_origin_ends": null,
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 1],
+          "source_utf16": [0, 1],
+          "slice": "é"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [1, 2],
+          "source_utf16": [2, 3],
+          "slice": "日"
+        },
+        {
+          "folded_codepoints": [2, 3],
+          "source_codepoints": [3, 4],
+          "folded_utf16": [2, 3],
+          "source_utf16": [3, 4],
+          "slice": "本"
+        },
+        {
+          "folded_codepoints": [0, 3],
+          "source_codepoints": [0, 4],
+          "folded_utf16": [0, 3],
+          "source_utf16": [0, 4],
+          "slice": "é\u200b日本"
+        }
+      ]
+    },
+    {
+      "name": "astral-kept-spanning-surrogate-pair",
+      "text": "🔐\u200bsecret",
+      "mode": "minimal",
+      "folded": "🔐secret",
+      "origins": [0, 2, 3, 4, 5, 6, 7],
+      "origin_ends": null,
+      "utf16_length": 8,
+      "utf16_origins": [0, 0, 3, 4, 5, 6, 7, 8],
+      "utf16_origin_ends": [2, 2, 4, 5, 6, 7, 8, 9],
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 2],
+          "source_utf16": [0, 2],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [2, 3],
+          "source_utf16": [3, 4],
+          "slice": "s"
+        },
+        {
+          "folded_codepoints": [0, 7],
+          "source_codepoints": [0, 8],
+          "folded_utf16": [0, 8],
+          "source_utf16": [0, 9],
+          "slice": "🔐\u200bsecret"
+        }
+      ]
+    },
+    {
+      "name": "astral-nfkc-to-bmp",
+      "text": "x\u200b𝐀",
+      "mode": "nfkc_invisible",
+      "folded": "xA",
+      "origins": [0, 2],
+      "origin_ends": null,
+      "utf16_length": 2,
+      "utf16_origins": [0, 2],
+      "utf16_origin_ends": [1, 4],
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 1],
+          "source_utf16": [0, 1],
+          "slice": "x"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [1, 2],
+          "source_utf16": [2, 4],
+          "slice": "𝐀"
+        },
+        {
+          "folded_codepoints": [0, 2],
+          "source_codepoints": [0, 3],
+          "folded_utf16": [0, 2],
+          "source_utf16": [0, 4],
+          "slice": "x\u200b𝐀"
+        }
+      ]
+    },
+    {
+      "name": "astral-expansion-and-kept-surrogate-pair",
+      "text": "ﬁ\u200b🔐",
+      "mode": "nfkc_invisible",
+      "folded": "fi🔐",
+      "origins": [0, 0, 2],
+      "origin_ends": null,
+      "utf16_length": 4,
+      "utf16_origins": [0, 0, 2, 2],
+      "utf16_origin_ends": [1, 1, 4, 4],
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 1],
+          "source_utf16": [0, 1],
+          "slice": "ﬁ"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [1, 2],
+          "source_utf16": [0, 1],
+          "slice": "ﬁ"
+        },
+        {
+          "folded_codepoints": [2, 3],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [2, 3],
+          "source_utf16": [2, 4],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [2, 3],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [2, 4],
+          "source_utf16": [2, 4],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [0, 3],
+          "source_codepoints": [0, 3],
+          "folded_utf16": [0, 4],
+          "source_utf16": [0, 4],
+          "slice": "ﬁ\u200b🔐"
+        }
+      ]
+    },
+    {
+      "name": "astral-identity-surrogate-split",
+      "text": "a🔐b",
+      "mode": "minimal",
+      "folded": "a🔐b",
+      "origins": null,
+      "origin_ends": null,
+      "utf16_length": 4,
+      "utf16_origins": null,
+      "utf16_origin_ends": null,
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 1],
+          "source_utf16": [0, 1],
+          "slice": "a"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [1, 2],
+          "folded_utf16": [1, 2],
+          "source_utf16": [1, 3],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [1, 2],
+          "folded_utf16": [2, 3],
+          "source_utf16": [1, 3],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [1, 2],
+          "folded_utf16": [1, 3],
+          "source_utf16": [1, 3],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [2, 3],
+          "source_codepoints": [2, 3],
+          "folded_utf16": [3, 4],
+          "source_utf16": [3, 4],
+          "slice": "b"
+        },
+        {
+          "folded_codepoints": [1, 3],
+          "source_codepoints": [1, 3],
+          "folded_utf16": [1, 4],
+          "source_utf16": [1, 4],
+          "slice": "🔐b"
+        },
+        {
+          "folded_codepoints": [0, 3],
+          "source_codepoints": [0, 3],
+          "folded_utf16": [0, 4],
+          "source_utf16": [0, 4],
+          "slice": "a🔐b"
+        }
+      ]
+    },
+    {
+      "name": "astral-collapsed-whitespace-with-casefold",
+      "text": "🔐  Straße",
+      "mode": "minimal",
+      "casefold": true,
+      "collapse_whitespace": true,
+      "folded": "🔐 strasse",
+      "origins": [0, 1, 3, 4, 5, 6, 7, 7, 8],
+      "origin_ends": [1, 3, 4, 5, 6, 7, 8, 8, 9],
+      "utf16_length": 10,
+      "utf16_origins": [0, 0, 2, 4, 5, 6, 7, 8, 8, 9],
+      "utf16_origin_ends": [2, 2, 4, 5, 6, 7, 8, 9, 9, 10],
+      "unfold": [
+        {
+          "folded_codepoints": [0, 1],
+          "source_codepoints": [0, 1],
+          "folded_utf16": [0, 2],
+          "source_utf16": [0, 2],
+          "slice": "🔐"
+        },
+        {
+          "folded_codepoints": [1, 2],
+          "source_codepoints": [1, 3],
+          "folded_utf16": [2, 3],
+          "source_utf16": [2, 4],
+          "slice": "  "
+        },
+        {
+          "folded_codepoints": [2, 3],
+          "source_codepoints": [3, 4],
+          "folded_utf16": [3, 4],
+          "source_utf16": [4, 5],
+          "slice": "S"
+        },
+        {
+          "folded_codepoints": [6, 8],
+          "source_codepoints": [7, 8],
+          "folded_utf16": [7, 9],
+          "source_utf16": [8, 9],
+          "slice": "ß"
+        },
+        {
+          "folded_codepoints": [0, 9],
+          "source_codepoints": [0, 9],
+          "folded_utf16": [0, 10],
+          "source_utf16": [0, 10],
+          "slice": "🔐  Straße"
+        }
+      ]
+    },
+    {
+      "name": "nfkc-fullstop-and-typographic",
+      "text": "end。 “Straße” ‐",
+      "mode": "nfkc_invisible",
+      "casefold": true,
+      "fold_typographic": true,
+      "folded": "end. \"strasse\" -",
+      "origins": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14],
+      "origin_ends": null,
+      "utf16_length": 16,
+      "utf16_origins": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14],
+      "utf16_origin_ends": null,
+      "unfold": [
+        {
+          "folded_codepoints": [3, 4],
+          "source_codepoints": [3, 4],
+          "folded_utf16": [3, 4],
+          "source_utf16": [3, 4],
+          "slice": "。"
+        },
+        {
+          "folded_codepoints": [6, 13],
+          "source_codepoints": [6, 12],
+          "folded_utf16": [6, 13],
+          "source_utf16": [6, 12],
+          "slice": "Straße"
+        },
+        {
+          "folded_codepoints": [10, 12],
+          "source_codepoints": [10, 11],
+          "folded_utf16": [10, 12],
+          "source_utf16": [10, 11],
+          "slice": "ß"
+        },
+        {
+          "folded_codepoints": [13, 14],
+          "source_codepoints": [12, 13],
+          "folded_utf16": [13, 14],
+          "source_utf16": [12, 13],
+          "slice": "”"
+        },
+        {
+          "folded_codepoints": [15, 16],
+          "source_codepoints": [14, 15],
+          "folded_utf16": [15, 16],
+          "source_utf16": [14, 15],
+          "slice": "‐"
+        },
+        {
+          "folded_codepoints": [0, 16],
+          "source_codepoints": [0, 15],
+          "folded_utf16": [0, 16],
+          "source_utf16": [0, 15],
+          "slice": "end。 “Straße” ‐"
+        }
+      ]
+    },
+    {
+      "name": "compact-alnum-casefold",
+      "text": "Straße-1234!",
+      "mode": "compact_alnum",
+      "casefold": true,
+      "folded": "strasse1234",
+      "origins": [0, 1, 2, 3, 4, 4, 5, 7, 8, 9, 10],
+      "origin_ends": null,
+      "utf16_length": 11,
+      "utf16_origins": [0, 1, 2, 3, 4, 4, 5, 7, 8, 9, 10],
+      "utf16_origin_ends": null,
+      "unfold": [
+        {
+          "folded_codepoints": [0, 7],
+          "source_codepoints": [0, 6],
+          "folded_utf16": [0, 7],
+          "source_utf16": [0, 6],
+          "slice": "Straße"
+        },
+        {
+          "folded_codepoints": [4, 6],
+          "source_codepoints": [4, 5],
+          "folded_utf16": [4, 6],
+          "source_utf16": [4, 5],
+          "slice": "ß"
+        },
+        {
+          "folded_codepoints": [7, 11],
+          "source_codepoints": [7, 11],
+          "folded_utf16": [7, 11],
+          "source_utf16": [7, 11],
+          "slice": "1234"
+        },
+        {
+          "folded_codepoints": [0, 11],
+          "source_codepoints": [0, 11],
+          "folded_utf16": [0, 11],
+          "source_utf16": [0, 11],
+          "slice": "Straße-1234"
+        }
+      ]
+    }
+  ]
+}

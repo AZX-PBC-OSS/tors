@@ -372,6 +372,83 @@
       "must_not_contain": ["AbcdefGhijKlmnop", "SECRETALPHA"],
       "must_preserve": ["Authorization: "],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "match-dense-report-spans-across-astral-and-bmp",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "literals",
+          "name": "alpha",
+          "label": "Alpha Marker",
+          "literals": ["SECRETALPHA"]
+        },
+        {
+          "kind": "literals",
+          "name": "beta",
+          "label": "Beta Marker",
+          "literals": ["SECRETBETA"]
+        }
+      ],
+      "input": "🔐 SECRETALPHA é SECRETBETA 𝐀 SECRETALPHA 日本 SECRETBETA🔐 SECRETALPHA é SECRETBETA 𝐀 SECRETALPHA 日本 SECRETBETA🔐 SECRETALPHA é SECRETBETA 𝐀 SECRETALPHA 日本 SECRETBETA end",
+      "options": {},
+      "expected_text": "🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 *** end",
+      "expected_report": {
+        "counts": {"alpha": 6, "beta": 6},
+        "spans": [
+          {"start": 2, "end": 13, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 16, "end": 26, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 29, "end": 40, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 44, "end": 54, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 56, "end": 67, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 70, "end": 80, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 83, "end": 94, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 98, "end": 108, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 110, "end": 121, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 124, "end": 134, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 137, "end": 148, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 152, "end": 162, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"}
+        ]
+      },
+      "must_not_contain": ["SECRETALPHA", "SECRETBETA"],
+      "must_preserve": ["🔐 ", " é ", " 𝐀 ", " 日本 ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "match-dense-folded-report-spans-across-astral-and-bmp",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "literals",
+          "name": "folded",
+          "label": "Folded Marker",
+          "literals": ["FOLDSECRET"]
+        }
+      ],
+      "input": "🔐 ＦＯＬＤ\u200bSECRET é 𝐅𝐎𝐋𝐃\u200bSECRET 𝐀 ＦＯＬＤ\u200bSECRET 日本 𝐅𝐎𝐋𝐃\u200bSECRET🔐 ＦＯＬＤ\u200bSECRET é 𝐅𝐎𝐋𝐃\u200bSECRET 𝐀 ＦＯＬＤ\u200bSECRET 日本 𝐅𝐎𝐋𝐃\u200bSECRET🔐 ＦＯＬＤ\u200bSECRET é 𝐅𝐎𝐋𝐃\u200bSECRET 𝐀 ＦＯＬＤ\u200bSECRET 日本 𝐅𝐎𝐋𝐃\u200bSECRET end",
+      "options": {"fold_mode": "nfkc_invisible"},
+      "expected_text": "🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 *** end",
+      "expected_report": {
+        "folded_spans": [
+          {"start": 2, "end": 13, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 16, "end": 27, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 30, "end": 41, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 45, "end": 56, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 58, "end": 69, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 72, "end": 83, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 86, "end": 97, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 101, "end": 112, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 114, "end": 125, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 128, "end": 139, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 142, "end": 153, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 157, "end": 168, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"}
+        ]
+      },
+      "must_not_contain": ["FOLDSECRET"],
+      "must_preserve": ["🔐 ", " é ", " 𝐀 ", " 日本 ", " end"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

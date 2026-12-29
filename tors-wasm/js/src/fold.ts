@@ -198,8 +198,11 @@ function trustedFoldOf(folded: FoldedText): TrustedFold | undefined {
 }
 
 /** Refuse a value that has no JSON spelling with the legacy `invalid_json` cause. */
-function refuseUnspellable(argument: string): never {
-  const cause = new TypeError("Do not know how to serialize a BigInt");
+function refuseUnspellable(
+  argument: string,
+  message = "Do not know how to serialize a BigInt",
+): never {
+  const cause = new TypeError(message);
   throw rejection("invalid_json", `${argument} has no JSON spelling: ${reason(cause)}`, cause);
 }
 
@@ -220,38 +223,66 @@ function snapshotFolded(folded: FoldedText): FoldSnapshot {
   return { utf16Length, origins, originEnds };
 }
 
-/** Refuse span metadata that has no JSON spelling (a `BigInt` anywhere in one span). */
-function assertSpansSpellable(spans: unknown): asserts spans is readonly unknown[] {
+/** Snapshot each span once and refuse metadata that has no JSON spelling. */
+function snapshotSpans(spans: unknown): readonly unknown[] {
   if (typeof spans === "bigint") {
     refuseUnspellable("the spans");
   }
   if (!Array.isArray(spans)) {
     throw rejection("invalid_argument", `spans must be an array, not ${kindOf(spans)}`);
   }
-  const pending: unknown[] = [];
+  const snapshots: unknown[] = [];
+  const pending: { value: unknown; exiting: boolean }[] = [];
   for (const span of spans) {
-    pending.push(span);
+    // Reading an accessor twice can validate one coordinate and map another.
+    // One shallow snapshot per span gives validation and mapping the same values.
+    const snapshot =
+      Array.isArray(span)
+        ? [...span]
+        : typeof span === "object" && span !== null
+          ? { ...span }
+          : span;
+    snapshots.push(snapshot);
+    pending.push({ value: snapshot, exiting: false });
   }
+  const visiting = new Set<object>();
   const visited = new Set<object>();
   while (pending.length > 0) {
-    const value = pending.pop();
+    const next = pending.pop();
+    if (next === undefined) {
+      break;
+    }
+    const { value, exiting } = next;
     if (typeof value === "bigint") {
       refuseUnspellable("the spans");
     }
-    if (typeof value !== "object" || value === null || visited.has(value)) {
+    if (typeof value !== "object" || value === null) {
       continue;
     }
-    visited.add(value);
+    if (exiting) {
+      visiting.delete(value);
+      visited.add(value);
+      continue;
+    }
+    if (visiting.has(value)) {
+      refuseUnspellable("the spans", "Converting circular structure to JSON");
+    }
+    if (visited.has(value)) {
+      continue;
+    }
+    visiting.add(value);
+    pending.push({ value, exiting: true });
     if (Array.isArray(value)) {
       for (const item of value) {
-        pending.push(item);
+        pending.push({ value: item, exiting: false });
       }
     } else {
       for (const item of Object.values(value)) {
-        pending.push(item);
+        pending.push({ value: item, exiting: false });
       }
     }
   }
+  return snapshots;
 }
 
 /** One map entry as a valid non-negative 32-bit offset. */
@@ -440,7 +471,7 @@ function mapCoordinates(folded: FoldMaps, start: number, end: number): [number, 
 }
 
 /** Map every span, preserving pair/object shape and extra object fields. */
-function mapSpans(folded: FoldMaps, spans: readonly SpanInput[]): SpanInput[] {
+function mapSpans(folded: FoldMaps, spans: readonly unknown[]): SpanInput[] {
   const mapped: SpanInput[] = [];
   for (const span of spans as readonly unknown[]) {
     if (Array.isArray(span)) {
@@ -458,7 +489,7 @@ function mapSpans(folded: FoldMaps, spans: readonly SpanInput[]): SpanInput[] {
       const start = coordinateOf(source["start"], "start");
       const end = coordinateOf(source["end"], "end");
       const [mappedStart, mappedEnd] = mapCoordinates(folded, start, end);
-      mapped.push({ ...source, start: mappedStart, end: mappedEnd } as SpanInput);
+      mapped.push(Object.assign(source, { start: mappedStart, end: mappedEnd }));
       continue;
     }
     throw rejection(
@@ -611,10 +642,11 @@ export function unfoldSpans<T extends SpanInput>(
   assertObject(folded, "folded");
   const trusted = trustedFoldOf(folded);
   let maps: FoldMaps;
+  let spanSnapshots: readonly unknown[];
   if (trusted !== undefined) {
     // The module only emits well-formed UTF-16, and `trustedFoldOf` has just
     // confirmed the object still carries its exact text and origin maps.
-    assertSpansSpellable(spans);
+    spanSnapshots = snapshotSpans(spans);
     maps = {
       text: trusted.text,
       utf16Length: trusted.utf16Length,
@@ -624,10 +656,10 @@ export function unfoldSpans<T extends SpanInput>(
   } else {
     assertValidUtf16(folded.text, "folded.text");
     const snapshot = snapshotFolded(folded);
-    assertSpansSpellable(spans);
+    spanSnapshots = snapshotSpans(spans);
     maps = validatedFoldMaps(folded.text, snapshot);
   }
   // Mapping preserves the input element shape; the validation above restored
   // the concrete span type the runtime widening erased.
-  return mapSpans(maps, spans) as T[];
+  return mapSpans(maps, spanSnapshots) as T[];
 }
