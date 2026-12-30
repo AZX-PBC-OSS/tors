@@ -208,7 +208,7 @@ impl DeadlineMeter {
             return true;
         }
         if let Some((deadline_ms, elapsed_ms)) =
-            crate::diff_impl::elapsed_exceeds(started, Some(ms))
+            crate::deadline_impl::elapsed_exceeds(started, Some(ms))
         {
             *self.error.borrow_mut() = Some(deadline_exceeded_payload(deadline_ms, elapsed_ms));
             return true;
@@ -755,7 +755,7 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
 
     if let Some(&(started, ms)) = deadline.as_ref()
         && let Some((deadline_ms, elapsed_ms)) =
-            crate::diff_impl::elapsed_exceeds(started, Some(ms))
+            crate::deadline_impl::elapsed_exceeds(started, Some(ms))
     {
         return Err(deadline_exceeded_payload(deadline_ms, elapsed_ms));
     }

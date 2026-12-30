@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::super::xlsx::{xlsx_profile_passes, xlsx_workbook_clones};
+use super::super::xlsx::{structure_xlsx, xlsx_profile_passes, xlsx_workbook_clones};
 use super::*;
 
 #[test]
@@ -1199,6 +1199,17 @@ fn xlsx_non_value_text_fields_are_capped_and_flagged() {
     );
 }
 
+fn raw_xlsx_with_sheet_name(sheet_name: &str) -> office_oxide::xlsx::XlsxDocument {
+    const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let sheet_xml = format!(
+        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
+    );
+    let zip = structure_xlsx_with_extras(&sheet_xml, None, None, "", sheet_name);
+    office_oxide::xlsx::XlsxDocument::from_reader(Cursor::new(&zip))
+        .expect("fixture parses cleanly")
+}
+
 #[test]
 fn xlsx_cumulative_text_budget_bounds_comments_and_formulas() {
     // 65 comments of 1 MiB each under a 2 MiB per-field cap: the sheet
@@ -1206,49 +1217,20 @@ fn xlsx_cumulative_text_budget_bounds_comments_and_formulas() {
     // also charge the 64 MiB cumulative budget, so 63 complete 1 MiB
     // comments fit and the 64th exceeds 64 MiB — tripping
     // `entries_truncated`, `text_truncated`, and `sheet.comments_truncated`.
-    const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    // The raw document is built directly instead of parsing a 65 MiB XML
+    // fixture: the budget walk under test is the builder's, and the parser
+    // round-trip is already covered by the small comment/formula fixtures.
     let one_mib = "c".repeat(1024 * 1024);
-    let mut comment_entries = String::new();
-    for idx in 1..=65 {
-        comment_entries.push_str(&format!(
-            "<comment ref=\"A{idx}\"><text><t>{one_mib}</t></text></comment>"
-        ));
-    }
-    let comments_xml = format!(
-        "<?xml version=\"1.0\"?><comments xmlns=\"{M}\"><commentList>{comment_entries}</commentList></comments>"
-    );
-    let sheet_xml = format!(
-        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
-             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
-    );
-    let sheet_rels = format!(
-        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
-             <Relationship Id=\"rId1\" Type=\"{R}/comments\" Target=\"../comments1.xml\"/>\
-             </Relationships>"
-    );
-    let zip = structure_xlsx_with_extras(
-        &sheet_xml,
-        Some(&comments_xml),
-        Some(&sheet_rels),
-        "",
-        "Comments",
-    );
-    let options = StructureOptions::default()
-        .with_max_bytes(128 * 1024 * 1024)
-        .with_max_cell_chars(2 * 1024 * 1024);
-    let report = document_structure(
-        zip,
-        Some("many-comments.xlsx"),
-        None,
-        Backend::Auto,
-        &options,
-    )
-    .unwrap();
-    let StructurePayload::Xlsx(xlsx) = report.payload else {
-        panic!("xlsx payload expected");
-    };
+    let mut raw = raw_xlsx_with_sheet_name("Comments");
+    raw.worksheets[0].comments = (1..=65)
+        .map(|idx| office_oxide::xlsx::worksheet::SheetComment {
+            cell_ref: format!("A{idx}"),
+            author: None,
+            text: one_mib.clone(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let xlsx = structure_xlsx(&raw, Some(2 * 1024 * 1024));
     assert!(xlsx.entries_truncated);
     assert!(xlsx.text_truncated);
     let sheet = &xlsx.sheets[0];
@@ -1259,27 +1241,25 @@ fn xlsx_cumulative_text_budget_bounds_comments_and_formulas() {
     // 8 bytes each) are charged in Phase 1, leaving 64 MiB - 16 bytes -> 63
     // complete 1 MiB formula cells fit and the 64th trips the cumulative budget.
     let one_mib_formula = "a".repeat(1024 * 1024);
-    let mut rows = String::new();
-    for idx in 1..=65 {
-        rows.push_str(&format!(
-            "<row r=\"{idx}\"><c r=\"A{idx}\"><f>{one_mib_formula}</f><v>1</v></c></row>"
-        ));
-    }
-    let formula_sheet = format!(
-        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{rows}</sheetData></worksheet>"
-    );
-    let formula_zip = structure_xlsx_with_extras(&formula_sheet, None, None, "", "Formulas");
-    let formula_report = document_structure(
-        formula_zip,
-        Some("many-formulas.xlsx"),
-        None,
-        Backend::Auto,
-        &options,
-    )
-    .unwrap();
-    let StructurePayload::Xlsx(formula_xlsx) = formula_report.payload else {
-        panic!("xlsx payload expected");
-    };
+    let mut formula_raw = raw_xlsx_with_sheet_name("Formulas");
+    formula_raw.worksheets[0].rows = (1..=65u32)
+        .map(|idx| {
+            let mut cell = office_oxide::xlsx::Cell::new(
+                office_oxide::xlsx::CellRef {
+                    col: 0,
+                    row: idx - 1,
+                },
+                office_oxide::xlsx::CellValue::Number(1.0),
+                None,
+            );
+            cell.set_formula(Some(one_mib_formula.clone()));
+            office_oxide::xlsx::worksheet::Row {
+                index: idx,
+                cells: vec![cell],
+            }
+        })
+        .collect();
+    let formula_xlsx = structure_xlsx(&formula_raw, Some(2 * 1024 * 1024));
     assert!(formula_xlsx.entries_truncated);
     assert!(formula_xlsx.text_truncated);
     assert_eq!(formula_xlsx.sheets[0].cells.len(), 63);
@@ -2694,14 +2674,21 @@ fn xlsx_tab_entry_cap_emits_a_prefix_and_sets_entries_truncated() {
 
 #[test]
 fn xlsx_tab_text_budget_stops_tabs_with_both_flags() {
+    // Drive the builder directly with 65 1 MiB declared tab names (the
+    // budget walk is the builder's; factoring the 65 MiB workbook XML through
+    // the debug-profile parser cost ~16s on top of the same walk).
     let name = "s".repeat(1024 * 1024);
-    let decls: Vec<TabFixtureDecl<'_>> = (0..65)
-        .map(|_| tab_decl(&name, TabFixtureKind::Partless))
+    let mut raw = raw_xlsx_with_sheet_name("Base");
+    raw.worksheets.clear();
+    raw.workbook.sheets = (0..65u32)
+        .map(|index| office_oxide::xlsx::workbook::SheetInfo {
+            name: name.clone(),
+            sheet_id: index + 1,
+            rel_id: format!("rId{}", index + 1),
+            state: office_oxide::xlsx::SheetState::Visible,
+        })
         .collect();
-    let options = StructureOptions::default()
-        .with_max_bytes(128 * 1024 * 1024)
-        .with_max_cell_chars(2 * 1024 * 1024);
-    let xlsx = xlsx_structure_with(xlsx_tab_package(&decls), &options);
+    let xlsx = structure_xlsx(&raw, Some(2 * 1024 * 1024));
     assert_eq!(xlsx.tabs.len(), 64);
     assert!(
         xlsx.tabs

@@ -8,19 +8,18 @@ bound with a generous margin — a linear path doubles ~2.0-2.3x per
 doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
 suite's "doubling less than triples" band) sits ~1.3x
 above the measured band while any quadratic (4x per doubling) blows
-straight through it. Ratios use wall-clock, process CPU, or thread CPU time,
-never absolute times. Wall-clock pairs are measured over the SAME wall
-(``_assert_linear_pair``: the short size repeats to the long one's span),
-so a shared-runner slowdown inflates both sides together. Measuring wall-clock sizes
-separately is duration-asymmetric — the longer side absorbs proportionally more
-pre-emption — and read up to 11x on a 4x-oversubscribed runner against
-bands of ~2.1x (the same defect test_chunk_text_overlap_scaling.py's
-cells were recalibrated out of).
+straight through it. Ratios use calling-thread or process CPU time, never
+absolute times or wall-clock: wall-clock pairs stayed scheduler-sensitive even
+when the shorter size repeated to the longer side's span, misreading linear
+pairs as 18-40x on a saturated runner against bands of ~2-4x. Calling-thread
+pairs use ``min_thread_cpu_pair_ms`` (the short side repeated to the long
+one's CPU span), excluding descheduling and co-tenant stalls; cells that run
+work on a scoped worker thread use ``min_process_cpu_ms``.
 
 Every shape below targets a known superlinear risk class: PEM-flood
 and escape-dense scrub_pii inputs, separator-heavy chunk_hierarchical
 hierarchies, traceback-shaped scrub_log_text corpora (the parity
-suite's ``test_scrub_userinfo_fail_chain_wall_stays_linear`` covers
+suite's ``test_scrub_userinfo_fail_chain_stays_linear`` covers
 the userinfo fail-chain; this adds the DETAIL/traceback shape), the
 api_key_headers comma-OWS list floods (one growing header value, where a
 per-comma lookahead to line end or a preserved-prefix walk restarted from
@@ -40,9 +39,9 @@ nested-anchor link, main-content boilerplate, and transcript-structure
 shapes, and the retrieval trio at their documented cost ceilings.
 
 Every measurement cell below carries the ``timing`` marker: each one is a
-wall-clock or CPU ratio band, a load-sensitive measurement cell by
-the marker's own definition regardless of how small its two walls are --
-magnitude is not a reason to expose per-PR legs to scheduler noise.
+CPU ratio band, a load-sensitive measurement cell by the marker's own
+definition regardless of how small its two draws are -- magnitude is not a
+reason to expose per-PR legs to scheduler noise.
 """
 
 from __future__ import annotations
@@ -60,7 +59,6 @@ from loop_harness import (
     min_process_cpu_ms,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
-    min_wall_pair_ms,
 )
 
 # The growth gate per doubling: a linear path measures ~2.0-2.3x on a
@@ -79,32 +77,30 @@ def _assert_linear_pair(
     gate: float = LINEAR_GATE_PER_DOUBLING,
     label: str,
 ) -> None:
-    """The equal-span growth assert: ``large``'s wall must stay under
-    ``gate`` per doubling of its size over ``small``'s, both measured over the
-    same wall (``loop_harness.min_wall_pair_ms`` repeats the short side to the
-    long one's span) and judged on the first clean window over up to 3
-    (``loop_harness.first_clean_ratio``, which excuses a window set whose own
-    draws swing too far to judge).
+    """The equal-span growth assert: ``large``'s calling-thread CPU must stay
+    under ``gate`` per doubling of its size over ``small``'s, both measured over
+    the same CPU span (``loop_harness.min_thread_cpu_pair_ms`` repeats the short
+    side to the long one's CPU span) and judged on the first clean window over
+    up to 3 (``loop_harness.first_clean_ratio``, which excuses a window set whose
+    own draws swing too far to judge).
 
-    A separately measured pair is duration-asymmetric: every slice the long
-    side runs is another chance to catch co-tenant pre-emption, so the ratio
-    inflates although neither side's cost class changed (measured 23ms ->
-    256ms, 11x, on a 4x-oversubscribed runner, against the same shape's ~2.1x
-    clean band). Equal spans make a shared slowdown inflate both sides
-    together."""
+    Thread CPU excludes runner descheduling and co-tenant stalls, and the
+    equal-span repeat equalises exposure to frequency shifts and per-call
+    overhead, so a shared slowdown cannot turn a linear pair into a false
+    superlinear reading."""
 
     def measure() -> list[float]:
-        small_ms, large_ms = min_wall_pair_ms(small, large)
+        small_ms, large_ms = min_thread_cpu_pair_ms(small, large)
         return [small_ms, large_ms]
 
-    def check(walls: list[float]) -> None:
-        _assert_linear_per_doubling(walls[0], walls[1], factor, gate)
+    def check(cpus: list[float]) -> None:
+        _assert_linear_per_doubling(cpus[0], cpus[1], factor, gate)
 
     first_clean_ratio(measure, check, samples=3, label=label)
 
 
 def _assert_linear_per_doubling(small_ms: float, large_ms: float, factor: int, gate: float) -> None:
-    """The shared ratio assert: the large wall must stay under the gate
+    """The shared ratio assert: the large cost must stay under the gate
     per doubling of the input. factor is the large/small SIZE ratio."""
     import math
 
@@ -163,37 +159,53 @@ def _assert_linear_sweep(
     `str` allocation, so timing it would add a per-byte constant to both sides
     of every ratio and dilute the growth signal the cell exists to carry (the
     file's own convention, e.g. `_lsh_signatures`). Each adjacent pair keeps
-    its own shared-wall measurement (``min_wall_pair_ms``), so a co-tenant
-    slowdown inflates both sides of every checked ratio together."""
+    its own shared-CPU measurement (``min_thread_cpu_pair_ms``), so ambient
+    load and frequency shifts affect both sides of every checked ratio
+    together."""
     texts = [build(int(mib * _MIB)) for mib in sizes]
 
     def measure() -> list[float]:
-        walls: list[float] = []
+        cpus: list[float] = []
         for index in range(len(texts) - 1):
-            small_ms, large_ms = min_wall_pair_ms(
+            small_ms, large_ms = min_thread_cpu_pair_ms(
                 lambda text=texts[index]: call(text),
                 lambda text=texts[index + 1]: call(text),
             )
-            walls.extend([small_ms, large_ms])
-        return walls
+            cpus.extend([small_ms, large_ms])
+        return cpus
 
-    def check(walls: list[float]) -> None:
-        small, large = walls
+    def check(cpus: list[float]) -> None:
+        small, large = cpus
         _assert_linear_per_doubling(small, large, 2, gate)
 
     first_clean_ratio(measure, check, samples=3, label="the linear size sweep")
 
 
 def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -> None:
-    """A later pair must use its own equal-span small wall, not the previous
-    pair's independently measured large wall."""
+    """A later pair must use its own equal-span small CPU draw, not the
+    previous pair's independently measured large CPU draw."""
     pairs = iter([(1.0, 2.0), (0.1, 1.0), (1.0, 2.0)] * 3)
     monkeypatch.setattr(
-        f"{__name__}.min_wall_pair_ms", lambda _small, _large: next(pairs)
+        f"{__name__}.min_thread_cpu_pair_ms", lambda _small, _large: next(pairs)
     )
 
     with pytest.raises(AssertionError, match=r"0\.10ms -> 1\.00ms.*10\.00x"):
         _assert_linear_sweep(lambda size: size, lambda _text: None)
+
+
+def test_thread_cpu_linear_pair_convicts_a_quadratic_ratio(monkeypatch) -> None:
+    """The thread-CPU assert convicts a quadratic growth ratio through
+    ``min_thread_cpu_pair_ms``, the primitive the shared linear-growth helper
+    uses."""
+    pairs = iter([(1.0, 16.0)] * 3)
+    monkeypatch.setattr(
+        f"{__name__}.min_thread_cpu_pair_ms", lambda _small, _large: next(pairs)
+    )
+
+    with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
+        _assert_linear_pair(
+            lambda: None, lambda: None, factor=4, label="the thread-CPU growth pin"
+        )
 
 
 def test_process_cpu_growth_convicts_a_quadratic_ratio(monkeypatch) -> None:
@@ -627,7 +639,7 @@ class TestKeyHyphenLeftBoundaryScaling:
 
 # --- scrub_log_text: traceback-shaped corpora --------------------------------------
 #
-# The parity suite's `test_scrub_userinfo_fail_chain_wall_stays_linear`
+# The parity suite's `test_scrub_userinfo_fail_chain_stays_linear`
 # covers the userinfo fail-chain; this cell pins the OTHER corpus shape the
 # chain's DETAIL rule walks: repr-flattened traceback frames, one
 # DSN-bearing exception per unit.
@@ -1104,12 +1116,13 @@ def _assert_exact_then_linear_steps(
     label: str,
 ) -> None:
     """Pin the exact scrub output at ``N``, ``2N``, and ``4N``, then assert
-    linear growth across both doublings in one shared-wall measurement.
+    linear growth across both doublings in one shared-CPU measurement.
 
     Two adjacent equal-span pairs judged together guard the whole sweep: the
     first doubling catches an early superlinear knee and the second catches a
-    later one. Each pair repeats its shorter side to the longer side's wall so
-    ambient load inflates both sides together (the file's shared convention).
+    later one. Each pair repeats its shorter side to the longer side's CPU span
+    so ambient load and frequency shifts affect both sides together (the file's
+    shared convention).
     """
     sizes = (small, 2 * small, 4 * small)
     texts = [build(count) for count in sizes]
@@ -1119,14 +1132,14 @@ def _assert_exact_then_linear_steps(
         assert tors.scrub_log_text(out, rules) == out
 
     def measure() -> list[float]:
-        walls: list[float] = []
+        cpus: list[float] = []
         for index in range(len(texts) - 1):
-            small_ms, large_ms = min_wall_pair_ms(
+            small_ms, large_ms = min_thread_cpu_pair_ms(
                 lambda text=texts[index]: tors.scrub_log_text(text, rules),
                 lambda text=texts[index + 1]: tors.scrub_log_text(text, rules),
             )
-            walls.extend([small_ms, large_ms])
-        return walls
+            cpus.extend([small_ms, large_ms])
+        return cpus
 
     def check(pair: Sequence[float]) -> None:
         _assert_linear_per_doubling(pair[0], pair[1], 2, LINEAR_GATE_PER_DOUBLING)
@@ -2488,14 +2501,14 @@ class TestAuthHeadersStrictFloodScaling:
             assert redactor.scrub(out) == out
 
         def measure() -> list[float]:
-            walls: list[float] = []
+            cpus: list[float] = []
             for index in range(len(texts) - 1):
-                small_ms, large_ms = min_wall_pair_ms(
+                small_ms, large_ms = min_thread_cpu_pair_ms(
                     lambda text=texts[index]: redactor.scrub(text),
                     lambda text=texts[index + 1]: redactor.scrub(text),
                 )
-                walls.extend([small_ms, large_ms])
-            return walls
+                cpus.extend([small_ms, large_ms])
+            return cpus
 
         def check(pair: Sequence[float]) -> None:
             _assert_linear_per_doubling(pair[0], pair[1], 2, LINEAR_GATE_PER_DOUBLING)
@@ -4066,18 +4079,17 @@ class TestScoreFusionScaling:
         large_lists = _scored_lists(40_000)
 
         def measure() -> list[float]:
-            walls: list[float] = []
+            cpus: list[float] = []
             for m in ("combmnz", "borda", "linear"):
-                small_ms, large_ms = min_wall_pair_ms(
+                small_ms, large_ms = min_thread_cpu_pair_ms(
                     lambda m=m: tors.score_fuse(small_lists, method=m),
                     lambda m=m: tors.score_fuse(large_lists, method=m),
                 )
-                walls.extend([small_ms, large_ms])
-            return walls
+                cpus.extend([small_ms, large_ms])
+            return cpus
 
-        def check(walls: list[float]) -> None:
-            small, large = walls
-            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+        def check(pair: Sequence[float]) -> None:
+            _assert_linear_per_doubling(pair[0], pair[1], 4, LINEAR_GATE_PER_DOUBLING)
 
         first_clean_ratio(measure, check, samples=3, label="the score_fuse scaling pin")
 
@@ -4115,21 +4127,21 @@ class TestGroundingBatchScaling:
         clean window under co-tenant load while the large side's draws
         all hit bursts (the ratio read 3.45x against the 3.0x gate, the
         test_chunk_text_overlap_scaling.py sub-slice skew); both sides
-        now time multi-slice floors that inflate together. Load
-        robustness (tests/loop_harness.py): a real per-sentence rescan
-        holds the ratio in every measurement window, so the cell passes
-        on the first clean window over up to 3."""
+        now time multi-slice CPU spans that inflate together. Load
+        robustness (tests/loop_harness.py): a real per-sentence rescan holds
+        the ratio in every measurement window, so the cell passes on the
+        first clean window over up to 3."""
         small_text = ("Word. " * (32_000 // 2))[:-1]
         large_text = ("Word. " * (64_000 // 2))[:-1]
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: tors.ground_sentences(small_text, "word"),
                 lambda: tors.ground_sentences(large_text, "word"),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
             _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
 
         first_clean_ratio(measure, check, samples=3, label="the ground_sentences scaling pin")
@@ -4349,13 +4361,13 @@ class TestDedupNearDupPairSweepScaling:
         large_corpus = _dedup_corpus(4_000)
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: tors.dedup_near_dup(small_corpus),
                 lambda: tors.dedup_near_dup(large_corpus),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            _assert_quadratic_per_doubling(walls[0], walls[1], 4, 4.5)
+        def check(cpus: tuple[float, float]) -> None:
+            _assert_quadratic_per_doubling(cpus[0], cpus[1], 4, 4.5)
 
         first_clean_ratio(measure, check, samples=3, label="the dedup pair-sweep class pin")
 
@@ -4590,13 +4602,13 @@ class TestChunkQualityScanScaling:
         large_chunks = tors.chunk_text(large_text, 50)
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: tors.chunk_quality(small_chunks, small_text),
                 lambda: tors.chunk_quality(large_chunks, large_text),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
             assert large < 3.5 * small, (
                 f"cost grew {small:.2f}ms -> {large:.2f}ms for a 3x input "
                 f"({large / small:.2f}x, allowed 3.5x): the sentence/chunk "
@@ -4735,13 +4747,13 @@ class TestCompiledRedactorScaling:
         assert large.scrub(large_text) == large_text
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: small.scrub(small_text),
                 lambda: large.scrub(large_text),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small_ms, large_ms = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small_ms, large_ms = cpus
             assert large_ms < 3.0 * small_ms, (
                 f"2x key/delimiter windows cost {small_ms:.2f}ms -> {large_ms:.2f}ms "
                 f"({large_ms / small_ms:.2f}x): every delimiter rescanned the "
@@ -4781,10 +4793,10 @@ class TestCompiledRedactorScaling:
                 redactor.scrub(text)
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(lambda: calls(small), lambda: calls(large))
+            return min_thread_cpu_pair_ms(lambda: calls(small), lambda: calls(large))
 
-        def check(walls: tuple[float, float]) -> None:
-            small_ms, large_ms = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small_ms, large_ms = cpus
             assert large_ms < 4.0 * small_ms, (
                 f"64 nested keys cost {small_ms:.2f}ms and 350 cost "
                 f"{large_ms:.2f}ms ({large_ms / small_ms:.2f}x): the substring "
@@ -5317,13 +5329,13 @@ class TestTruncateSuffixScaling:
         large_text = "\U0001f1fa" * 40_000
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: tors.truncate_suffix_to_bounds(small_text, 5_000, "word"),
                 lambda: tors.truncate_suffix_to_bounds(large_text, 20_000, "word"),
             )
 
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
             _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
         first_clean_ratio(
@@ -5436,7 +5448,7 @@ class TestKeyMatcherScaling:
         cost linearly more per call.
 
         The gate is 2.0x, well below the linear-rescan class it must fail on.
-        Walls are per 50,000-call batches so the Python call overhead is the
+        Each draw is per 50,000-call batch so the Python call overhead is the
         same on both sides and the ratio measures the per-call path, not the
         loop."""
 
@@ -5464,10 +5476,10 @@ class TestKeyMatcherScaling:
                 matcher.matching_key(text)
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(lambda: calls(small), lambda: calls(large))
+            return min_thread_cpu_pair_ms(lambda: calls(small), lambda: calls(large))
 
-        def check(walls: tuple[float, float]) -> None:
-            small_ms, large_ms = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small_ms, large_ms = cpus
             assert large_ms < 2.0 * small_ms, (
                 f"64 registered {axis} cost {small_ms:.2f}ms per 50,000 calls and "
                 f"4,096 cost {large_ms:.2f}ms ({large_ms / small_ms:.2f}x): the "
@@ -5498,10 +5510,10 @@ class TestKeyMatcherScaling:
                 matcher.matching_key(text)
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(lambda: calls(small), lambda: calls(large))
+            return min_thread_cpu_pair_ms(lambda: calls(small), lambda: calls(large))
 
-        def check(walls: tuple[float, float]) -> None:
-            small_ms, large_ms = walls
+        def check(cpus: tuple[float, float]) -> None:
+            small_ms, large_ms = cpus
             assert large_ms < 2.0 * small_ms, (
                 f"64 equivalent registrations cost {small_ms:.2f}ms and 4,096 cost "
                 f"{large_ms:.2f}ms ({large_ms / small_ms:.2f}x): resolving one "
@@ -5515,7 +5527,7 @@ class TestStripHtmlTagsScaling:
     """The single-pass tag scanner's complexity pins: each adversarial
     shape repeats one scanner trap 20,000 and 40,000 times, with fast
     memchr-dominated cells repeated per timed call so both small and large
-    walls sit in the ~0.5-4ms band (free of microsecond timer jitter while
+    CPU draws sit in the ~0.5-4ms band (free of microsecond timer jitter while
     keeping both sizes cache-resident). A correct pass is strictly monotonic
     (one hop per byte, at most one unterminated-tag EOF break), so the
     doubling stays near 2x; a rescan per `<` (the quadratic trap) blows
@@ -5631,7 +5643,7 @@ class TestDocumentsPdfAnalysisScaling:
         assert large_sample.visual_order is not None
         assert len(large_sample.visual_order) == len(large_sample.spans)
 
-        _assert_linear_pair(
+        _assert_process_cpu_growth(
             lambda: documents.page_layout(data=small_pdf),
             lambda: documents.page_layout(data=large_pdf),
             factor=4,

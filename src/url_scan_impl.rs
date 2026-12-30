@@ -105,8 +105,9 @@ use std::ops::ControlFlow;
 
 use memchr::memmem;
 
+use crate::char_class_impl::{is_python_word, is_scheme_byte};
 use crate::redactor_error::{RedactorError, Result};
-use crate::scrub_impl::{is_host_byte, is_python_word, is_scheme_byte, is_valid_host_prefix};
+use crate::scrub_impl::{is_host_byte, is_valid_host_prefix};
 
 /// The most schemes one `url` rule may accept.
 pub const MAX_SCHEMES: usize = 32;

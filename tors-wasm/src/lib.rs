@@ -107,10 +107,14 @@ pub fn log_rules_all_json() -> Result<String, String> {
     js(core::log_rules_all_json())
 }
 
-/// Forward to [`core::scrub_log_text`].
+/// Forward to `core::parity_tables_json`.
+///
+/// Internal parity hook, not part of the package's typed surface: the JavaScript
+/// suite reaches it through the compiled module directly and compares every
+/// published preset, salt tag, and closed vocabulary against it.
 #[wasm_bindgen]
-pub fn scrub_log_text(text: &str, rules_json: Option<String>) -> Result<String, String> {
-    js(core::scrub_log_text(text, rules_json.as_deref()))
+pub fn parity_tables_json() -> Result<String, String> {
+    js(core::parity_tables_json())
 }
 
 /// Forward to [`core::scrub_log_text_with_limit`], extracting `max_input_chars`
@@ -130,20 +134,6 @@ pub fn scrub_log_text_with_limit(
         max_input_chars,
         on_limit_exceeded.as_deref(),
         overflow_replacement.as_deref(),
-    ))
-}
-
-/// Forward to [`core::scrub_secrets`].
-#[wasm_bindgen]
-pub fn scrub_secrets(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_secrets(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
     ))
 }
 
@@ -169,20 +159,6 @@ pub fn scrub_secrets_with_limit(
     ))
 }
 
-/// Forward to [`core::scrub_secrets_report_json`].
-#[wasm_bindgen]
-pub fn scrub_secrets_report_json(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_secrets_report_json(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
-    ))
-}
-
 /// Forward to [`core::scrub_secrets_report_with_limit`].
 #[wasm_bindgen]
 pub fn scrub_secrets_report_with_limit(
@@ -197,22 +173,6 @@ pub fn scrub_secrets_report_with_limit(
         rules_json.as_deref(),
         salt.as_deref(),
         max_input_chars,
-    ))
-}
-
-/// Forward to [`core::scrub_pii`].
-#[wasm_bindgen]
-pub fn scrub_pii(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-    families_json: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_pii(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
-        families_json.as_deref(),
     ))
 }
 
@@ -237,22 +197,6 @@ pub fn scrub_pii_with_limit(
         max_input_chars,
         on_limit_exceeded.as_deref(),
         overflow_replacement.as_deref(),
-    ))
-}
-
-/// Forward to [`core::scrub_pii_report_json`].
-#[wasm_bindgen]
-pub fn scrub_pii_report_json(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-    families_json: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_pii_report_json(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
-        families_json.as_deref(),
     ))
 }
 

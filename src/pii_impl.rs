@@ -391,9 +391,9 @@ pub const DEFAULT_SALT: &str = "tors/scrub_pii/v1";
 /// One api-key family: the evidence-backed closed set's identity, in the
 /// canonical order the `families=` names and the `tors.KEY_FAMILIES`
 /// tuple mirror. The discriminant IS the selection-mask bit (bit i is
-/// `ALL[i]`): the families fit a `u32`, and the binding walks names into
-/// that mask — an implementation detail, never a public bit arithmetic
-/// surface. The first fourteen discriminants are the 0.18 surface and
+/// `ALL[i]`): the families fit a `u32`, and the bindings resolve names to
+/// that mask through [`KeyFamily::mask_from_name`], never public bit
+/// arithmetic. The first fourteen discriminants are the 0.18 surface and
 /// stay exactly where they were; new families append after them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyFamily {
@@ -520,6 +520,16 @@ impl KeyFamily {
     /// The selection-mask bit for this family.
     pub(crate) const fn bit(&self) -> u32 {
         1u32 << (*self as u32)
+    }
+
+    /// The family one of [`KEY_FAMILY_NAMES`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|family| family.name() == name)
+    }
+
+    /// The selection-mask bit for the family one of [`KEY_FAMILY_NAMES`] names.
+    pub fn mask_from_name(name: &str) -> Option<u32> {
+        Self::from_name(name).map(|family| family.bit())
     }
 }
 
@@ -1489,7 +1499,7 @@ const UUID_LEN: usize = 36;
 /// hex digit in either case, with no version or variant nibble check —
 /// the phone pass must treat a UUID-shaped identifier as opaque, not
 /// validate it. The byte-level parser is local because the `uuid` crate
-/// and `uuid_impl::parse_canonical` are gated on `feature = "full"`,
+/// and `uuid_impl::parse_canonical` are gated on `feature = "random"`,
 /// while this module compiles in the lean `redaction,utf16` WASM-safe
 /// graph (where `uuid_impl` does not exist at all).
 ///
@@ -4559,6 +4569,28 @@ pub struct PiiRules {
 }
 
 impl PiiRules {
+    /// The empty selection (`rules=[]`): no rule active, every key family
+    /// selected so a later `families=` assignment keeps its default domain.
+    pub const NONE: PiiRules = PiiRules {
+        email: false,
+        phone: false,
+        keys: false,
+        key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::NONE,
+    };
+
+    /// The union of two selections: every rule active in either is active in
+    /// the result, with duplicate names and caller order irrelevant.
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            email: self.email || other.email,
+            phone: self.phone || other.phone,
+            keys: self.keys || other.keys,
+            key_families: self.key_families | other.key_families,
+            structured: StructuredRules(self.structured.0 | other.structured.0),
+        }
+    }
+
     /// The default `rules=None`: the canonical pipeline — keys first,
     /// then email, then phone — over every key family this version
     /// knows, and NO structured rule: those are opt-in through
@@ -7355,7 +7387,14 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             assert_eq!(f.name(), KEY_FAMILY_NAMES[i]);
             assert_eq!(f.bit(), 1u32 << i);
             assert_eq!(*f as usize, i);
+            assert_eq!(KeyFamily::from_name(KEY_FAMILY_NAMES[i]), Some(*f));
+            assert_eq!(
+                KeyFamily::mask_from_name(KEY_FAMILY_NAMES[i]),
+                Some(1u32 << i)
+            );
         }
+        assert_eq!(KeyFamily::from_name("not_a_family"), None);
+        assert_eq!(KeyFamily::mask_from_name("not_a_family"), None);
         assert_eq!(KEY_FAMILY_MASK_ALL, (1u32 << 23) - 1);
     }
 
@@ -8773,6 +8812,15 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 "{name} is in no preset"
             );
         }
+        let merged = |names: &[&str]| {
+            names.iter().fold(PiiRules::NONE, |rules, name| {
+                rules.merge(rules_from_name(name).expect("a known PII rule"))
+            })
+        };
+        assert_eq!(merged(&PII_RULES_DEFAULT_NAMES), PiiRules::BOTH);
+        assert_eq!(merged(&PII_RULES_STRUCTURED_NAMES), PiiRules::STRUCTURED);
+        assert_eq!(merged(&PII_RULES_ALL_NAMES), PiiRules::ALL);
+        assert_eq!(rules_from_name("not_a_rule"), None);
     }
 
     #[test]

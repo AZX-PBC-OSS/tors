@@ -234,6 +234,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use memchr::memchr2_iter;
 
+use crate::char_class_impl::is_python_space;
 use crate::fold_impl::{self, PrintabilityMask};
 use crate::key_matcher_impl::{KeyScanScratch, KvSuffixHit, is_key_continue};
 use crate::limit_impl;
@@ -243,7 +244,7 @@ use crate::scrub_impl::{
     ANCHOR_FAMILY_API_KEY, ANCHOR_FAMILY_AUTH_LEGACY, ANCHOR_FAMILY_AUTH_STRICT,
     ANCHOR_FAMILY_COOKIE, ANCHOR_FAMILY_OAUTH, ANCHOR_FAMILY_PEM, AllowMatch, AnchorFrame,
     AnchorScanMemo, LogRule, PreparedFoldedAnchors, PreservedAnchors, RuleSet,
-    active_anchor_frames, header_left_boundary_ok, is_inside_exempt_region, is_python_space,
+    active_anchor_frames, header_left_boundary_ok, is_inside_exempt_region,
     legacy_hyphen_suffix_frame_end, merge_exempt_regions, preserved_anchor_frame_end_with_memo,
     preserved_anchor_raw_frame_valid, preserved_anchor_spans_split,
 };
@@ -254,8 +255,17 @@ pub use crate::key_matcher_impl::{
     CompiledKeyMatcher, KeyCaseFold, KeyMatcherLimitPolicy, KeyMatcherOptions, KeyMode,
     LimitedKeyMatcher, MAX_KEY_MATCHER_BYTES, MAX_KEY_MATCHER_KEYS,
 };
-pub use crate::limit_impl::LimitPolicy;
+pub use crate::limit_impl::{LIMIT_POLICY_NAMES, LimitPolicy, MAX_BINDING_INTEGER};
 pub use crate::redactor_error::{MAX_SPEC_BYTES, RedactorError, RedactorErrorKind};
+
+/// The `rule` schema's `kind` discriminants, in documentation order.
+pub const RULE_KIND_NAMES: &[&str] = &[
+    "builtin", "prefix", "segment", "context", "kv", "literals", "url",
+];
+/// The `segment` schema's `kind` discriminants, in documentation order.
+pub const SEGMENT_KIND_NAMES: &[&str] = &["literal", "run", "delimited", "repeat"];
+/// The `replace` descriptor's `mode` discriminants, in documentation order.
+pub const REPLACE_MODE_NAMES: &[&str] = &["literal", "template", "token", "drop", "mask_capture"];
 
 /// The `Replace.token` domain-separation salt `salt=None` resolves to: a
 /// distinct tag from every other tors surface's digest, so a compiled

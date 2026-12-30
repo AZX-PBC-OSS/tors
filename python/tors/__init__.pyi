@@ -1498,6 +1498,10 @@ class CompiledRedactor:
     character indices; printability-sensitive fold modes treat the neutralized
     surrogate as non-printable, while ``nfkc_invisible`` and
     ``nfkc_default_ignorable`` retain ordinary ``U+FFFD`` behavior).
+    Every integer limit and spec numeric field is parsed through the shared
+    binding-parser ceiling ``0..=u32::MAX`` (4294967295): negative or
+    above-``u32::MAX`` values are refused with ``ValueError`` before any
+    narrower semantic cap (such as ``max_rounds``' ``1..=32``) applies.
     ``max_rounds`` (``1..=32``, default ``1``) bounds how many value-changing
     passes may run over the four stages. One round is the single pass every
     earlier release shipped; a larger value repeats the stages until a round
@@ -3271,7 +3275,10 @@ def minhash_signature(
 # strict int convention (lsh_candidates's: negative ValueError, past
 # 2**64 - 1 OverflowError, non-int including bool TypeError). Mixing
 # signatures from different engines, parameters, or seeds is a caller
-# error nothing here can detect, so the contract is documentation.
+# error nothing here can detect, so the contract is documentation. Both
+# row walks are bounded at the shared 1,000,000-row batch bound and never
+# trust a reported __len__: a Sequence yielding past the batch bound
+# raises a catchable ValueError.
 # O(len(sig_a)) integer comparisons: no aio twin (the
 # lsh_probability stay-sync class -- the thread hop costs more than the
 # call).
@@ -3343,6 +3350,9 @@ def weighted_minhash_signature(
 # (ValueError naming the shape -- an odd row count is not an ICWS
 # signature); the result is in [0.0, 1.0] and estimates
 # sum_k min(w_a, w_b) / sum_k max(w_a, w_b) over the two token multisets.
+# The row walks are bounded at the shared 1,000,000-row batch bound and
+# never trust a reported __len__: a Sequence yielding past the batch bound
+# raises a catchable ValueError.
 # O(len(sig_a) / 2) integer comparisons: no aio twin (the
 # lsh_probability stay-sync class).
 def minhash_weighted_jaccard(sig_a: Sequence[int], sig_b: Sequence[int]) -> float: ...
@@ -3448,13 +3458,23 @@ def dedup_near_dup(
 # a recall-biased filter to SCORE downstream (shingle_jaccard,
 # dedup_near_dup), never a verdict.
 #
-# Bounds: bands and rows each at least 1 and every signature's length
-# equal to bands * rows, else ValueError before any work; the two shape
-# parameters ride __index__ (int-likes work, bool rejected). Signature
-# elements are STRICT (the bytes-element surfaces' convention): exact
-# non-negative ints within 2**64 - 1 (negative: ValueError, past the
-# range: OverflowError, non-int including bool: TypeError; no per-element
-# __index__ dispatch, so numpy int-likes convert first).
+# Bounds: bands and rows each at least 1, their product at most
+# 2**32 - 1 (u32::MAX; else ValueError naming the product), and every
+# signature's length equal to bands * rows, else ValueError before any
+# work; the two shape parameters ride __index__ (int-likes work, bool
+# rejected). Signature elements are STRICT (the bytes-element surfaces'
+# convention): exact non-negative ints within 2**64 - 1 (negative:
+# ValueError, past the range: OverflowError, non-int including bool:
+# TypeError; no per-element __index__ dispatch, so numpy int-likes convert
+# first). The signatures walk is bounded and never trusts a reported
+# __len__: at most 1,000,000 signatures, each signature at most its
+# declared bands * rows rows, and at most 67,108,864 rows (2**26) across
+# the whole batch; an empty signatures list accepts any valid shape. An
+# outer or inner Sequence yielding past its bound aborts with a catchable
+# ValueError. The cap check runs after processing each yielded item
+# (per-item errors keep precedence) and admits one row past the remaining
+# budget to the aggregate guard, so the transient extraction peak is
+# bounded by 67,108,864 + 2 rows.
 # Cost: one pass, O(n * num_perm) band hashing plus pair emission ONLY
 # inside shared buckets (O(output)); memory O(n + pairs).
 #

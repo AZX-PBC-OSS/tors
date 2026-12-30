@@ -12912,6 +12912,278 @@ def _legacy_redacted_auth_header_frame_at(
     )
 
 
+def _legacy_unknown_scheme_space_end(text: str, pos: int, limit: int) -> int | None:
+    if pos >= limit:
+        return None
+    ch = text[pos]
+    if ch in " \t":
+        return pos + 1
+    if ch == "\\":
+        end = _literal_whitespace_escape_end(text, pos)
+        if end is not None and end <= limit and text[end - 1] == "t":
+            return end
+    return None
+
+
+def _legacy_unknown_scheme_skip_space(text: str, pos: int, limit: int) -> int:
+    while True:
+        nxt = _legacy_unknown_scheme_space_end(text, pos, limit)
+        if nxt is None:
+            return pos
+        pos = nxt
+
+
+def _legacy_unknown_scheme_quote_open(text: str, pos: int, limit: int) -> bool:
+    return pos < limit and _auth_param_quote_frame(text, pos) is not None
+
+
+def _legacy_unknown_scheme_auth_param_start(text: str, start: int, limit: int) -> bool:
+    if start >= limit or not _is_ascii_alnum(text[start]):
+        return False
+    i = start + 1
+    while i < limit and (_is_ascii_alnum(text[i]) or text[i] in "_.-"):
+        i += 1
+    i = _legacy_unknown_scheme_skip_space(text, i, limit)
+    if i >= limit or text[i] != "=":
+        return False
+    i = _legacy_unknown_scheme_skip_space(text, i + 1, limit)
+    if i >= limit:
+        return False
+    if _legacy_unknown_scheme_quote_open(text, i, limit):
+        return True
+    ch = text[i]
+    is_stop = ch.isspace() or ch in ",=\"'\\])}>"
+    if not is_stop and ch != ";":
+        return True
+    return ch not in "=;)]}>\r\n"
+
+
+def _legacy_unknown_scheme_comma_list_proof(
+    text: str, start: int, limit: int, stop_at_amp: bool
+) -> bool:
+    i = start
+    while i < limit:
+        ch = text[i]
+        if ch in ",;\r\n" or (stop_at_amp and ch == "&"):
+            break
+        if _legacy_unknown_scheme_space_end(text, i, limit) is not None:
+            break
+        i += 1
+    if i == start:
+        return False
+    i = _legacy_unknown_scheme_skip_space(text, i, limit)
+    if i >= limit or text[i] != ",":
+        return False
+    i = _legacy_unknown_scheme_skip_space(text, i + 1, limit)
+    return i < limit and text[i] not in "\r\n,"
+
+
+def _legacy_unknown_scheme_single_token_proof(
+    text: str, start: int, limit: int, stop_at_amp: bool
+) -> bool:
+    i = start
+    while i < limit:
+        ch = text[i]
+        if ch in "\r\n,;" or (stop_at_amp and ch == "&"):
+            break
+        if _legacy_unknown_scheme_space_end(text, i, limit) is not None:
+            break
+        i += 1
+    token = text[start:i]
+    return bool(token) and (
+        token.startswith("***")
+        or _is_opaque_auth_credential(token)
+        or len(token.encode("utf-8")) >= _OPAQUE_AUTH_MIN_BYTES
+        or token.endswith("=")
+    )
+
+
+def _legacy_unknown_scheme_credential_proof(
+    text: str,
+    credential_start: int,
+    limit: int,
+    stop_at_amp: bool,
+    *,
+    allow_nested_known: bool = True,
+) -> bool:
+    if credential_start >= limit or text[credential_start] in "\r\n":
+        return False
+    if stop_at_amp and text[credential_start] == "&":
+        return False
+    if _is_pem_private_key_header_at(text, credential_start):
+        return False
+    if _legacy_unknown_scheme_quote_open(text, credential_start, limit):
+        return True
+    if allow_nested_known:
+        scheme_end = _leading_known_scheme_end(text, credential_start)
+        if scheme_end is not None and scheme_end < limit:
+            nested_start = _skip_known_scheme_credential_start(text, scheme_end)
+            if nested_start < limit and text[nested_start] not in "\r\n":
+                if _legacy_unknown_scheme_credential_proof(
+                    text,
+                    nested_start,
+                    limit,
+                    stop_at_amp,
+                    allow_nested_known=False,
+                ):
+                    return True
+    if not _is_glued_eq_padding_before_hspace(
+        text, credential_start
+    ) and _legacy_unknown_scheme_auth_param_start(
+        text, credential_start, limit
+    ):
+        return True
+    if _legacy_unknown_scheme_comma_list_proof(
+        text, credential_start, limit, stop_at_amp
+    ):
+        return True
+    return _legacy_unknown_scheme_single_token_proof(
+        text, credential_start, limit, stop_at_amp
+    )
+
+
+def _legacy_unknown_scheme_start(
+    text: str, value_start: int, limit: int
+) -> tuple[int, int] | None:
+    if value_start >= limit:
+        return None
+    token_end = _correlation_token_end(text, value_start)
+    if token_end is not None and token_end <= limit and _is_strict_value_boundary(
+        text, token_end
+    ):
+        return None
+    if _is_pem_private_key_header_at(
+        text, value_start
+    ) or _classify_anchor_at(text, value_start) is not None:
+        return None
+    scheme_end = value_start
+    while scheme_end < limit:
+        ch = text[scheme_end]
+        if ch not in _AUTH_TCHAR or ch in "'&":
+            break
+        is_word = _is_ascii_alnum(ch) or ch == "_"
+        if (
+            not is_word
+            and ch != "-"
+            and scheme_end + 1 < limit
+            and (
+                _is_pem_private_key_header_at(text, scheme_end + 1)
+                or _classify_anchor_at(text, scheme_end + 1) is not None
+            )
+        ):
+            return None
+        scheme_end += 1
+    if scheme_end == value_start:
+        return None
+    if not (text[value_start].isascii() and text[value_start].isalpha()):
+        return None
+    sep_end = _legacy_unknown_scheme_space_end(text, scheme_end, limit)
+    if sep_end is None:
+        return None
+    credential_start = _legacy_unknown_scheme_skip_space(text, sep_end, limit)
+    return scheme_end, credential_start
+
+
+def _legacy_unknown_scheme_frame_at(
+    text: str, pos: int, *, word_only: bool = False
+) -> bool:
+    """Whether a legacy header frame at `pos` carries an eligible unknown
+    HTTP scheme whose credential proof the owning legacy lane masks (mirroring
+    the Rust anchor recognizer's unknown-scheme arm)."""
+    m = _AUTH_HEADER_FRAME_RE.match(text, pos)
+    if m is None:
+        return False
+    if m.group("framed") is not None:
+        if not _auth_word_left_boundary_ok(text, pos):
+            return False
+        delimiter = ":"
+        key_had_closing_quote = m.group("framed_key_quote") is not None
+        delimiter_pos = text.index(":", pos, m.end())
+    else:
+        if word_only or not _header_left_boundary_ok(text, pos):
+            return False
+        delimiter = m.group("delimiter")
+        if (
+            delimiter == ":"
+            and _ascii_lower(m.group("named_name")) != "proxy_authorization"
+        ):
+            return False
+        key_had_closing_quote = m.group("named_key_quote") is not None
+        delimiter_pos = m.start("delimiter")
+    value_quote = m.group("value_quote")
+    raw = m.start("value_quote") if value_quote is not None else m.end()
+    if (
+        delimiter == "="
+        and m.group("named_key_quote") is None
+        and pos > 0
+        and text[pos - 1] in "?&"
+    ):
+        raw = _skip_uri_query_leading_space(text, raw)
+    frame_start = _skip_quote_frame(text, raw)
+    scheme = _LEGACY_AUTH_SCHEME_RE.match(text, frame_start)
+    if (
+        scheme is not None
+        and scheme.end() < len(text)
+        and text[scheme.end()] in " \t"
+    ):
+        # The known-scheme branch owns this frame shape (and rejects it when
+        # the value's first byte is not legacy-valid); never reinterpret it
+        # as an unknown scheme anchor.
+        return False
+    memo = _AnchorScanMemo()
+    (
+        frame,
+        value_start,
+        _raw_value_start,
+        _key_q,
+        _empty_wrapper_closer,
+        _enclosing_wrapper,
+    ) = _auth_value_frame_at(
+        text, pos, delimiter_pos, key_had_closing_quote, memo
+    )
+    if frame[0] == "bare":
+        limit = len(text)
+    else:
+        outcome, closer = _scan_auth_quote_closer(
+            text,
+            value_start,
+            frame[0],
+            frame[1],
+            delimiter == "=",
+            memo.quote_closer,
+        )
+        if frame[0] in ("quoted", "wrapper_quoted") or outcome in (
+            "closed",
+            "unclosed",
+        ):
+            limit = closer
+        else:
+            limit = len(text)
+            for break_ch in ("\r", "\n"):
+                index = text.find(break_ch, closer)
+                if index != -1:
+                    limit = min(limit, index)
+    start = _legacy_unknown_scheme_start(text, frame_start, limit)
+    if start is None:
+        return False
+    _scheme_end, credential_start = start
+    if credential_start >= limit:
+        return False
+    value_is_quoted = value_quote is not None or (
+        _wrapper_quote_frame(text, pos, key_had_closing_quote) is not None
+    )
+    if (
+        delimiter == "="
+        and not value_is_quoted
+        and text[credential_start] == "&"
+    ):
+        return False
+    stop_at_amp = delimiter == "=" and not value_is_quoted
+    return _legacy_unknown_scheme_credential_proof(
+        text, credential_start, limit, stop_at_amp
+    )
+
+
 def _legacy_auth_header_frame_at(
     text: str, pos: int, *, word_only: bool = False
 ) -> bool:
@@ -12919,14 +13191,15 @@ def _legacy_auth_header_frame_at(
     grammar owns: `Authorization:` behind its historical word-byte boundary,
     `proxy_authorization:` behind the shared header-name boundary, or any
     shared auth name behind `=`, each carrying a legacy scheme
-    (`Bearer`/`Token`/`Basic`), horizontal whitespace, and a non-empty value,
-    or an already-redacted `***` value at a legacy redacted boundary.
+    (`Bearer`/`Token`/`Basic`), an eligible unknown scheme with a proved
+    credential, horizontal whitespace, and a non-empty value, or an
+    already-redacted `***` value at a legacy redacted boundary.
     """
     if _legacy_redacted_auth_header_frame_at(text, pos, word_only=word_only):
         return True
     m = _LEGACY_AUTH_ANCHOR_FRAME_RE.match(text, pos)
     if m is None:
-        return False
+        return _legacy_unknown_scheme_frame_at(text, pos, word_only=word_only)
     if word_only:
         return m.group("word") is not None and _auth_word_left_boundary_ok(text, pos)
     if m.group("word") is not None:

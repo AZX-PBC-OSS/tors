@@ -210,7 +210,7 @@
 //! same `deadline_ms` machinery (the budget check in plain Rust inside the
 //! detached pass; the `TimeoutError` constructed after the GIL is
 //! reacquired; an enormous-but-finite budget saturates to unbounded instead
-//! of panicking, per `diff_impl::budget_from_ms`).
+//! of panicking, per `deadline_impl::budget_from_ms`).
 //!
 //! The v0.9 surface (`word_count`, `sentence_count`, `count_matches`,
 //! `find_patterns_iter`) adds no residue class at all: the three counts are
@@ -568,125 +568,186 @@
 //!
 //! The crate publishes one additive feature graph (`Cargo.toml`'s
 //! `[features]`), so a pure-Rust consumer can take just the surface it
-//! needs:
+//! needs. Every feature enables only the `*_impl` modules it names and the
+//! optional dependencies those modules use; `full` is their union.
 //!
 //! - `full` — the whole pure-Rust library (every module below except the
-//!   `python` binding layer and the `documents` engines). This is what
-//!   `tors-core` publishes to crates.io (`publish.yml` verifies with
+//!   `python` binding layer and the `documents` engines): the union of every
+//!   base surface feature below. This is what `tors-core` publishes to
+//!   crates.io (`publish.yml` verifies with
 //!   `--no-default-features --features full`) and the base of the default
 //!   Python build.
 //! - `redaction` + `utf16` — the lean WASM-safe graph: every module gated on
-//!   `redaction` below (the redaction family, the folding core and its
-//!   range tables, the control-run scrub, the declarative redaction
+//!   `redaction` below (the redaction family, the folding core's table-only
+//!   modes and range tables, the control-run scrub, the declarative redaction
 //!   engine) plus the UTF-16 interop cores, on
-//!   `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
-//!   no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
+//!   `memchr`/`anstyle-parse`/`sha2`/`const-hex`/`aho-corasick` and `std`.
+//!   It pulls no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
 //!   no clock, and no document engine; `make lint`/`ci.yml` pin that with a
 //!   `cargo tree` check over the library graph.
-//! - `fold` — the `unicode-normalization` dependency the evasion-resistant
-//!   folding core's NFKC modes build on (part of `full`, never part of the
-//!   lean graph; the fold core's table-only modes ride on `redaction`).
-//! - `documents` — the document-format extraction cores plus their engines.
-//! - `pdf-render-tests`: the test-only opt-in that adds pdf_oxide's renderer
-//!   for the render-anchored `pdf_impl` oracles. It implies `documents` and is
-//!   absent from the shipped wheels.
+//! - `fold`: the folding core (`fold_impl`, `fold_table`, `casefold_table`):
+//!   the table-only modes are pure table work, and the NFKC modes add the
+//!   held `unicode-normalization` tables. Standalone `fold` compiles the whole
+//!   folding API with only `unicode-normalization` (and its transitives); it
+//!   is part of `full` and `tors-wasm`, never part of the lean
+//!   `redaction,utf16` graph.
+//! - `utf16`: the UTF-16 interop cores (`utf16_impl`): std only.
+//! - `encoding`: base64, charset validation, encoding detection/decoding,
+//!   UTF-8/UTF-16/UTF-32 codecs, and percent-encoding (`b64_impl`,
+//!   `charset_impl`, `encoding_impl`, `decode_impl`, `url_impl`, `utf*_impl`).
+//! - `search`: multi-pattern search and the escape/length scanners
+//!   (`search_impl`, `scan_impl`); `regex` adds the compiled-regex core
+//!   (`regex_impl`) on top.
+//! - `phonetic`: the phonetic encoders (`phonetic_impl`) via `rphonetic`,
+//!   which transitively pulls `regex` (the crate's Beider-Morse dependency).
+//! - `random`: random generation and UUID parsing/building (`random_impl`,
+//!   `uuid_impl`).
+//! - `hashing`: one-shot digests/HMAC and Merkle integrity (`hash_impl`,
+//!   `merkle_impl`).
+//! - `json`: JSON validity, repair, schema-guided validation, and canonical
+//!   JSON/JCS forms (`json_valid_impl`, `json_repair`, `json_schema_impl`,
+//!   `canon_impl`, `jcs_impl`); it builds on `fuzzy` for suggestion metrics.
+//! - `diff`, `fuzzy`, `grounding`: diff opcodes, the fuzzy metrics and token
+//!   alignment, and grounding/coverage scoring (`diff_impl`, `fuzzy_impl`,
+//!   `fuzzy_align_impl`, `grounded_impl`, `grounding_impl`).
+//! - `normalize`: the normalization/finalize pipeline, Unicode forms, and the
+//!   HTML text surface (`normalize_impl`, `finalize_impl`, `forms_impl`,
+//!   `html_impl`, `html_table`).
+//! - `chunk`: grapheme/word/sentence segmentation, truncation, fence and
+//!   Markdown block parsing, and the chunkers including FastCDC
+//!   (`segmentation_impl`, `truncate_impl`, `chunk_*`, `fence_impl`,
+//!   `markdown_blocks_impl`).
+//! - `retrieval`: tokenization, stemming, TF-IDF/BM25, rank/score fusion,
+//!   MinHash/LSH/SimHash near-duplicate detection, and pipelines
+//!   (`tokenize_impl`, `forms_impl`, `tfidf_impl`, `bm25_impl`,
+//!   `rank_fusion_impl`, `score_fusion_impl`, `minhash_impl`, `lsh_impl`,
+//!   `simhash_impl`, `near_dup_impl`, `pipeline_impl`).
+//! - `chunk-quality`: the intrinsic chunk-quality metrics over chunk spans
+//!   (`chunk_quality_impl`); it builds on `grounding` and `retrieval`.
+//! - `documents`: the document-format extraction cores plus their engines.
+//! - `pdf-render-tests`: test-only opt-in adding pdf_oxide's renderer for the
+//!   render-anchored `pdf_impl` oracles; implies `documents` and is absent from
+//!   the shipped wheels.
 //! - `python` — the pyo3 binding layer; `extension-module` adds maturin's
 //!   extension-module build on top (the default set is
 //!   `full` + `extension-module`).
 //!
-//! Each module is gated on the feature that owns its dependencies. A module
-//! that needs only `std` gets a feature of its own only when something wants
-//! that module without the rest: `utf16` is the lean graph's. Everything else
-//! that needs no dependency of its own rides under `full` rather than
-//! inventing a feature no consumer would enable alone. Shared modules used by
-//! the documents surface (`decode_impl`, `encoding_impl`, `html_impl`,
-//! `html_table`, `utf8_impl`, `utf16_impl`, `utf32_impl`) are also enabled by
-//! `documents` so that feature builds standalone.
+//! Shared modules used by more than one surface (`decode_impl`, `forms_impl`,
+//! `encoding_impl`, `html_impl`, `html_table`, `utf8_impl`, `utf16_impl`,
+//! `utf32_impl`, `fence_impl`, `segmentation_impl`, `truncate_impl`, plus the
+//! crate-private `char_class_impl` and `deadline_impl` helpers) are enabled by
+//! each feature whose modules use them, so every feature above builds
+//! standalone and pulls only its own dependency cluster. The `documents`
+//! surface shares `decode_impl`, `encoding_impl`, `html_impl`, `html_table`,
+//! `utf8_impl`, `utf16_impl`, and `utf32_impl`.
 //!
 //! With no features at all (`cargo check --no-default-features`, the base-graph
 //! check in CI's MSRV job) this is an empty library: every module is gated, so
 //! that configuration proves the manifest carries no always-on dependency and
 //! nothing else. Test lanes name the surface they mean
 //! (`--features full,python`, `--features full,documents`,
-//! `--features full,documents,pdf-render-tests`, or the lean
-//! `--features redaction,utf16`).
+//! `--features full,documents,pdf-render-tests`, the lean
+//! `--features redaction,utf16`, or standalone `--features fold`).
 
-#[cfg(feature = "full")]
+// Crate-private pure-std helpers shared by the per-surface features below:
+// CPython-exact word/space classification and whitespace collapsing
+// (`char_class_impl`), and the wall-clock deadline arithmetic
+// (`deadline_impl`). Enabling any surface that needs a helper compiles it
+// without pulling another surface's optional dependencies.
+#[cfg(any(
+    feature = "fold",
+    feature = "redaction",
+    feature = "search",
+    feature = "normalize",
+    feature = "chunk",
+    feature = "json",
+    feature = "retrieval"
+))]
+mod char_class_impl;
+#[cfg(any(
+    feature = "diff",
+    feature = "fuzzy",
+    feature = "grounding",
+    feature = "json"
+))]
+mod deadline_impl;
+
+#[cfg(feature = "encoding")]
 pub mod b64_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod bm25_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "json")]
 pub mod canon_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "encoding")]
 pub mod charset_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub mod chunk_budget_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub mod chunk_by_segment_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub mod chunk_hierarchical_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub mod chunk_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub mod chunk_markdown_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk-quality")]
 pub mod chunk_quality_impl;
-#[cfg(any(feature = "full", feature = "documents"))]
+#[cfg(any(feature = "encoding", feature = "normalize", feature = "documents"))]
 pub mod decode_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "diff")]
 pub mod diff_impl;
-#[cfg(any(feature = "full", feature = "documents"))]
+#[cfg(any(feature = "encoding", feature = "documents"))]
 pub mod encoding_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "chunk", feature = "json"))]
 pub mod fence_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 pub mod finalize_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "normalize", feature = "retrieval"))]
 pub mod forms_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "fuzzy")]
 pub mod fuzzy_align_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "fuzzy")]
 pub mod fuzzy_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "grounding")]
 pub mod grounded_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "grounding")]
 pub mod grounding_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "hashing")]
 pub mod hash_impl;
-// Shared by the two surfaces that unescape HTML: `html_unescape` (full) and
-// `gfm_strip_impl`'s entity pass (documents). `html_table` is its generated
-// data file, so it rides along with it.
-#[cfg(any(feature = "full", feature = "documents"))]
+// Shared by the two surfaces that unescape HTML: the `normalize` HTML text
+// surface and `gfm_strip_impl`'s entity pass (documents). `html_table` is its
+// generated data file, so it rides along with it.
+#[cfg(any(feature = "normalize", feature = "documents"))]
 pub mod html_impl;
-#[cfg(any(feature = "full", feature = "documents"))]
+#[cfg(any(feature = "normalize", feature = "documents"))]
 pub mod html_table;
 // RFC 8785 (JSON Canonicalization Scheme): the canonical UTF-8 form and its
-// SHA-256, over its own value tree. Behind `full` because `ryu-js` (the
-// ECMA-262 number serializer) is a `full`-only dependency; the lean
+// SHA-256, over its own value tree. Behind `json` because `ryu-js` (the
+// ECMA-262 number serializer) is owned by that surface; the lean
 // `redaction,utf16` graph and tors-wasm stay free of it.
-#[cfg(feature = "full")]
+#[cfg(feature = "json")]
 pub mod jcs_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "json")]
 pub mod json_repair;
-#[cfg(feature = "full")]
+#[cfg(feature = "json")]
 pub mod json_schema_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "json")]
 pub mod json_valid_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod lsh_impl;
 // The shared top-level Markdown block grammar behind `chunk_markdown_impl` and
 // `chunk_hierarchical_impl`'s heading level: crate-private, no Python surface.
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub(crate) mod markdown_blocks_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "hashing")]
 pub mod merkle_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod minhash_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod near_dup_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 pub mod normalize_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "phonetic")]
 pub mod phonetic_impl;
 // The redaction family (lean WASM-safe graph): contact material and key
 // families, vendor secret grammars, and named-rule log scrubbing. `scrub_impl`
@@ -697,19 +758,19 @@ pub mod pii_impl;
 // The evasion-resistant folding core: the table-only modes (`minimal`,
 // `default_ignorable`, `renderless`, `ascii_printable`) are pure table work
 // with no dependency of their own, so they ride on `redaction` (the lean
-// WASM-safe graph must ship them); the NFKC modes need the UCD normalization
-// tables and are compiled only under `fold`.
-#[cfg(feature = "redaction")]
+// WASM-safe graph must ship them) and on standalone `fold`; the NFKC modes
+// need the UCD normalization tables and are compiled only under `fold`.
+#[cfg(any(feature = "redaction", feature = "fold"))]
 pub mod fold_impl;
 // The generated Unicode 16.0.0 printable-scalar and letters-and-digits tables
 // the folding core reads.
-#[cfg(feature = "redaction")]
+#[cfg(any(feature = "redaction", feature = "fold"))]
 pub mod fold_table;
 // Control-run scrub (`strip_controls`): `std` plus `fold_impl::is_printable`,
 // the printability oracle above, `memchr` for the ANSI introducer scan, and
 // `anstyle-parse`'s ECMA-48 transition table for `strip_ansi`. All three ride
 // on `redaction`, so the lean WASM-safe graph ships it alongside the fold it
-// leans on (`full` implies `redaction`, so the full surface keeps it too).
+// leans on (`full` includes `redaction`, so the full surface keeps it too).
 #[cfg(feature = "redaction")]
 pub mod controls_impl;
 // The documents surface is feature-gated (`documents`): its engines and
@@ -751,11 +812,11 @@ pub(crate) mod pdf_page_analysis_impl;
 pub(crate) mod bounded_io;
 #[cfg(feature = "documents")]
 pub(crate) mod html_encoding;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod pipeline_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "random")]
 pub mod random_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod rank_fusion_impl;
 #[cfg(feature = "documents")]
 mod xlsx_temporal;
@@ -763,8 +824,9 @@ mod xlsx_temporal;
 pub(crate) mod zip_audit;
 // The generated Unicode 17.0.0 simple and full case-folding tables shared by
 // `fold_impl`, `key_matcher_impl`, and `search_impl`: pure data and lookups, so
-// they ride on `redaction`, which `full` includes.
-#[cfg(feature = "redaction")]
+// they ride on `redaction`, `fold`, and `search` without a dependency of
+// their own.
+#[cfg(any(feature = "redaction", feature = "fold", feature = "search"))]
 mod casefold_table;
 // The refusal type the redaction engine and its key matcher both return,
 // re-exported through `redactor_impl` so the public path stays one module.
@@ -787,15 +849,15 @@ mod key_matcher_impl;
 #[cfg(feature = "redaction")]
 pub mod redactor_impl;
 // The `tors.CompiledRegex` core: one caller-supplied pattern compiled through
-// the `regex` crate (a `full` dependency since json_repair's extraction
-// grammars), with this surface's pattern/size ceilings, `O(m * n)` searches,
-// and bounded match lists and replace output. Never reachable from the lean
-// `redaction,utf16` graph or from `tors-wasm` (both pin `regex` out).
-#[cfg(feature = "full")]
+// the `regex` crate (owned by the `regex` feature), with this surface's
+// pattern/size ceilings, `O(m * n)` searches, and bounded match lists and
+// replace output. Never reachable from the lean `redaction,utf16` graph or
+// from `tors-wasm` (both pin `regex` out).
+#[cfg(feature = "regex")]
 pub mod regex_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "search")]
 pub mod scan_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod score_fusion_impl;
 #[cfg(feature = "redaction")]
 pub mod scrub_impl;
@@ -811,35 +873,35 @@ pub mod scrub_impl;
 // definition; this is the stable top-level spelling.
 #[cfg(feature = "redaction")]
 pub use scrub_impl::AUTH_HEADER_SCHEMES;
-#[cfg(feature = "full")]
+#[cfg(feature = "search")]
 pub mod search_impl;
 #[cfg(feature = "redaction")]
 pub mod secret_impl;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "chunk", feature = "grounding", feature = "retrieval"))]
 pub mod segmentation_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod simhash_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod tfidf_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "retrieval")]
 pub mod tokenize_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "chunk")]
 pub mod truncate_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "encoding")]
 pub mod url_impl;
 // The zero-regex URL scanner behind the redactor's `url` rule: `std` and
 // `memchr` only, so it rides on `redaction` and compiles in the lean
-// WASM-safe graph. `url_impl` is the percent-encoding surface and stays
-// `full`-only.
+// WASM-safe graph. `url_impl` is the percent-encoding surface and belongs to
+// the `encoding` feature.
 #[cfg(feature = "redaction")]
 pub mod url_scan_impl;
 #[cfg(any(feature = "utf16", feature = "documents"))]
 pub mod utf16_impl;
-#[cfg(any(feature = "full", feature = "documents"))]
+#[cfg(any(feature = "encoding", feature = "documents"))]
 pub mod utf32_impl;
-#[cfg(any(feature = "full", feature = "documents"))]
+#[cfg(any(feature = "encoding", feature = "documents"))]
 pub mod utf8_impl;
-#[cfg(feature = "full")]
+#[cfg(feature = "random")]
 pub mod uuid_impl;
 
 #[cfg(feature = "python")]
@@ -946,7 +1008,7 @@ impl<T: Copy> EagerIter<T> {
 /// The `deadline_ms` validation shared by both diff spellings: `None` (the
 /// unbounded spelling) or a positive finite number of milliseconds. An
 /// enormous-but-finite value is legal: the core saturates any `Duration`
-/// overflow to unbounded (`diff_impl::budget_from_ms`) instead of panicking
+/// overflow to unbounded (`deadline_impl::budget_from_ms`) instead of panicking
 /// in `Duration::from_secs_f64`.
 #[cfg(feature = "python")]
 pub(crate) fn validate_deadline_ms(deadline_ms: Option<f64>) -> PyResult<()> {

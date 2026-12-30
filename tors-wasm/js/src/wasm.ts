@@ -91,7 +91,6 @@ interface WasmModule {
   readonly WasmRedactor: { from_json(specJson: string): WasmRedactorHandle };
   readonly WasmKeyMatcher: { from_json(specJson: string): WasmKeyMatcherHandle };
   version(): string;
-  scrub_log_text(text: string, rulesJson?: string | null): string;
   scrub_log_text_with_limit(
     text: string,
     rulesJson: string | null,
@@ -99,7 +98,6 @@ interface WasmModule {
     onLimitExceeded: string | null,
     overflowReplacement: string | null,
   ): string;
-  scrub_secrets(text: string, rulesJson?: string | null, salt?: string | null): string;
   scrub_secrets_with_limit(
     text: string,
     rulesJson: string | null,
@@ -108,18 +106,11 @@ interface WasmModule {
     onLimitExceeded: string | null,
     overflowReplacement: string | null,
   ): string;
-  scrub_secrets_report_json(text: string, rulesJson?: string | null, salt?: string | null): string;
   scrub_secrets_report_with_limit(
     text: string,
     rulesJson: string | null,
     salt: string | null,
     maxInputChars: number | null,
-  ): string;
-  scrub_pii(
-    text: string,
-    rulesJson?: string | null,
-    salt?: string | null,
-    familiesJson?: string | null,
   ): string;
   scrub_pii_with_limit(
     text: string,
@@ -129,12 +120,6 @@ interface WasmModule {
     maxInputChars: number | null,
     onLimitExceeded: string | null,
     overflowReplacement: string | null,
-  ): string;
-  scrub_pii_report_json(
-    text: string,
-    rulesJson?: string | null,
-    salt?: string | null,
-    familiesJson?: string | null,
   ): string;
   scrub_pii_report_with_limit(
     text: string,
@@ -169,15 +154,10 @@ const EXPORTS = [
   "WasmRedactor",
   "WasmKeyMatcher",
   "version",
-  "scrub_log_text",
   "scrub_log_text_with_limit",
-  "scrub_secrets",
   "scrub_secrets_with_limit",
-  "scrub_secrets_report_json",
   "scrub_secrets_report_with_limit",
-  "scrub_pii",
   "scrub_pii_with_limit",
-  "scrub_pii_report_json",
   "scrub_pii_report_with_limit",
   "has_visible_ink",
   "strip_invisible",

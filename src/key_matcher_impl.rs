@@ -2874,9 +2874,9 @@ mod tests {
     // binding layer applies, mirrored here rather than imported — the core
     // has no production JSON API), and the assertions pin identical
     // `is_sensitive` / `matching_key` / refusal outcomes. serde_json is a
-    // `full` dependency, so the lean redaction lane (which shares the file
+    // `json` dependency, so the lean redaction lane (which shares the file
     // but not the JSON edge) leaves this cell out.
-    #[cfg(feature = "full")]
+    #[cfg(feature = "json")]
     fn parity_strings(spec: &serde_json::Value, field: &str) -> Vec<String> {
         match spec.get(field) {
             Some(value) => value
@@ -2889,7 +2889,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "json")]
     fn parity_options(spec: &serde_json::Value) -> KeyMatcherOptions {
         let mut options = KeyMatcherOptions::default();
         if let Some(value) = spec.get("match_mode") {
@@ -2920,7 +2920,7 @@ mod tests {
         options
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "json")]
     fn parity_policy(spec: &serde_json::Value) -> KeyMatcherLimitPolicy {
         match spec.get("on_limit_exceeded") {
             None => KeyMatcherLimitPolicy::Throw,
@@ -2933,14 +2933,14 @@ mod tests {
 
     /// The refusal kind an expectation spells as `{"refused": "<kind>"}`, or
     /// `None` for a value expectation.
-    #[cfg(feature = "full")]
+    #[cfg(feature = "json")]
     fn parity_refusal(value: &serde_json::Value) -> Option<&str> {
         value.get("refused").and_then(|kind| kind.as_str())
     }
 
     /// The matcher a portable spec document compiles to, or a panic naming the
     /// parity case that expected it to be accepted.
-    #[cfg(feature = "full")]
+    #[cfg(feature = "json")]
     fn parity_matcher(spec: &serde_json::Value, name: &str) -> CompiledKeyMatcher {
         CompiledKeyMatcher::compile_with_options(
             parity_strings(spec, "keys"),
@@ -2950,7 +2950,7 @@ mod tests {
         .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()))
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "json")]
     #[test]
     fn key_matcher_matches_the_cross_surface_parity_matrix() {
         let matrix: serde_json::Value =

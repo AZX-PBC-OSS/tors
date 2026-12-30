@@ -154,12 +154,14 @@
 //!
 //! # Feature gating
 //!
-//! The table-only modes ride on the `redaction` feature (this module's
-//! owner): they are pure table lookups with no dependency of their own, which
-//! is what lets a lean WASM-safe `redaction,utf16` build ship them without
-//! pulling `unicode-normalization`. The NFKC modes need the UCD
-//! normalization tables and are therefore behind `fold`, the feature that
-//! carries that dependency.
+//! The table-only modes are pure table lookups with no dependency of their
+//! own, which is what lets a lean WASM-safe `redaction,utf16` build ship them
+//! without pulling `unicode-normalization`; `redaction` without `fold` is the
+//! table-only configuration. The NFKC modes need the UCD normalization tables
+//! and are therefore gated behind the `fold` feature, which carries that
+//! dependency. A standalone `fold` build always compiles NFKC in: `fold` has
+//! no separate table-only flag, and `lib.rs` enables this module for either
+//! `redaction` or `fold`.
 
 use std::borrow::Cow;
 
@@ -167,6 +169,7 @@ use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::casefold_table::{FullFold, full_fold};
+use crate::char_class_impl::is_py_whitespace;
 use crate::fold_table::{ALNUM_RANGES, PRINTABLE_RANGES};
 
 /// The `minimal` mode's eight codepoints, as four inclusive ranges: soft
@@ -309,31 +312,6 @@ fn is_ascii_printable(c: char) -> bool {
 /// `Lo`, `Nd`): the `compact_alnum` mode's kept set.
 fn is_alnum(c: char) -> bool {
     in_ranges(c as u32, ALNUM_RANGES)
-}
-
-/// Whether `c` is whitespace in Python's `str.isspace()` sense.
-///
-/// Crate-visible so the folding core's `collapse_whitespace` option and
-/// `normalize_impl`'s `collapse_whitespace_runs_cow` share one predicate
-/// rather than spelling the set twice.
-/// `char::is_whitespace` is the Unicode `White_Space` property, which differs
-/// from `str.isspace()` only by the four `U+001C..=U+001F` separators.
-pub(crate) fn is_py_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{09}'..='\u{0d}'
-            | '\u{1c}'..='\u{1f}'
-            | ' '
-            | '\u{85}'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-    )
 }
 
 /// The typographic scalars `fold_typographic` maps to their ASCII spelling:

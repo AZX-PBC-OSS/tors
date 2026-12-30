@@ -37,15 +37,13 @@ from __future__ import annotations
 import asyncio
 import os
 import random
-import subprocess
-import sys
 import warnings
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded, assert_heartbeat_clean
+from loop_harness import assert_bounded, assert_heartbeat_clean, run_in_fresh_interpreter
 from reference import (
     CROSS_UCD_MINHASH_CASES,
     reference_minhash_tokens,
@@ -445,7 +443,9 @@ class TestArgumentContract:
 
 class TestBoundaryWalks:
     """The token-list and mapping spellings are walked, never sized from
-    ``__len__``, and the walks are bounded. pyo3's ``Vec<String>``
+    ``__len__``, and the walks are bounded, as are the
+    ``minhash_weighted_jaccard`` row walks (same shared helper, same
+    pins below). pyo3's ``Vec<String>``
     extraction reserved ``with_capacity(__len__())`` before iterating, so a
     ``Sequence`` whose ``__len__`` lied (2**62) died as a ``PanicException``
     -- ``except Exception`` cannot catch it. ``PyMapping.items()``
@@ -455,22 +455,8 @@ class TestBoundaryWalks:
     Honest inputs answer exactly as before; a lying size changes nothing;
     past the batch bound the refusal is a catchable ``ValueError``."""
 
-    @staticmethod
-    def _run_in_fresh_interpreter(source: str) -> str:
-        """Run a hostile-input case in a fresh interpreter, so a
-        regression to ``PanicException`` fails this cell instead of taking
-        the runner down."""
-        done = subprocess.run(
-            [sys.executable, "-c", "import tors\n" + source],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
     def test_a_token_len_that_lies_huge_is_never_a_panic(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class LyingList(list):\n"
             "    def __len__(self): return 2**62\n"
@@ -488,7 +474,7 @@ class TestBoundaryWalks:
         assert out.strip() == "OK"
 
     def test_a_token_walk_past_the_batch_bound_is_a_catchable_value_error(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -510,7 +496,7 @@ class TestBoundaryWalks:
         # The items view is iterated directly instead of through the
         # materializing PyMapping API, so an endless mapping is refused
         # while it is being pulled, not after CPython has built every pair.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Mapping\n"
             "class Endless(Mapping):\n"
             "    def __getitem__(self, key): return 1.0\n"
@@ -576,6 +562,67 @@ class TestBoundaryWalks:
                 TypeError, match="must be a str, a sequence of str, or a mapping"
             ):
                 weighted_minhash_signature(bad, num_perm=4)  # type: ignore[arg-type]
+
+    def test_an_endless_weighted_sig_a_walk_is_a_catchable_value_error(self) -> None:
+        # `minhash_weighted_jaccard` reads its rows through the same
+        # bounded walk as the binary estimator: an endless `Sequence` in
+        # either argument aborts catchably instead of holding the GIL.
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 1\n"
+            "try:\n"
+            "    tors.minhash_weighted_jaccard(Endless(), [1, 2, 3, 4])\n"
+            "except ValueError as exc:\n"
+            "    assert 'sig_a yielded too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_an_endless_weighted_sig_b_walk_is_a_catchable_value_error(self) -> None:
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 1\n"
+            "try:\n"
+            "    tors.minhash_weighted_jaccard([1, 2, 3, 4], Endless())\n"
+            "except ValueError as exc:\n"
+            "    assert 'sig_b yielded too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_a_weighted_signature_len_that_lies_huge_estimates_the_same(self) -> None:
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class LyingList(list):\n"
+            "    def __len__(self): return 2**62\n"
+            "class LyingSeq(Sequence):\n"
+            "    def __init__(self, items): self._items = items\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i):\n"
+            "        if i >= len(self._items): raise IndexError\n"
+            "        return self._items[i]\n"
+            "a = tors.weighted_minhash_signature('a b c d', num_perm=4)\n"
+            "b = tors.weighted_minhash_signature('a b c e', num_perm=4)\n"
+            "expected = tors.minhash_weighted_jaccard(a, b)\n"
+            "assert tors.minhash_weighted_jaccard(LyingSeq(a), b) == expected\n"
+            "assert tors.minhash_weighted_jaccard(a, LyingList(b)) == expected\n"
+            "print('OK')\n"
+        )
+        assert out.strip() == "OK"
 
 
 class TestEstimatorContract:

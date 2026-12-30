@@ -50,28 +50,26 @@ import time
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from test_gil_release import (
-    _BAND_RATIO_MULTIPLE,
-    _BAND_STRETCH_MULTIPLE,
-    _strikes_within_band,
-)
+from test_gil_release import _advisory_band_verdict
 
 import tors
 from loop_harness import _gap_was_starved, _runqueue_wait_s
 from reference import reference_score_fuse
 
-# The aio twin's advisory-band magnitude gate inputs (test_gil_release.py's
-# ``_strikes_within_band``): the by-design GIL-held pair walk's band and its
-# ratio top (0.74), with the twin's final ratio budget (0.85). The
+# The aio twin's shared advisory-verdict inputs (test_gil_release.py's
+# ``_advisory_band_verdict``): the by-design GIL-held pair walk's band and
+# its ratio top (0.74), with the twin's final ratio budget (0.85). The
 # workload is the 200k shape (the sync cell's enlargement recalibration:
 # the 100k walls straddle the 10ms ping floor on the fast 32-core box,
 # where the ratio is the sub-ping artifact -- 0.54-1.10 measured -- and
 # no budget can hold); the band top is the dev box's 200k blocked-ms
 # worst (~0.74 x its 230ms wall = 170ms; the 32-core box's measured top
-# at 200k is 32.6ms). The gate's bound: 4 x 170ms = 680ms of gap AND
+# at 200k is 32.6ms). The gate's bound: 4 x 170ms = 680ms of gap (load-scaled
+# unconditionally by 1/share for ratio cells under the saturation floor) AND
 # max(0.85, 1.15 x 0.74) = 0.851 of ratio; a GIL-signature strike at/above
-# either raises (the lost-detach shape, ratio ~1.0, convicts on the ratio
-# axis).
+# either raises, except the shared control exception: when every strike is
+# CPU-starved under the saturation share floor, inside the load-scaled gap
+# band, and the idle-loop control also cannot beat the smallest strike.
 _AIO_FINAL_RATIO_BUDGET = 0.85
 _AIO_BAND_GAP_TOP_S = 0.170
 _AIO_BAND_RATIO_TOP = 0.74
@@ -915,9 +913,11 @@ class TestScoreFuseAioTwins:
         # time starves the heartbeat thread's WAKEUPS while burning CPU --
         # the loop thread's runqueue wait (schedstat) separates
         # runnable-but-unrun (the runner's, excused) from futex-blocked
-        # (the GIL's, convicted -- then the magnitude gate below arbitrates:
-        # in-band strikes are the advisory band stretching, out-of-band
-        # strikes raise).
+        # (the GIL's, convicted -- then the shared advisory verdict below
+        # arbitrates: in-band strikes are the advisory band stretching,
+        # out-of-band strikes raise unless the load-scaled gap band,
+        # saturation share floor, and idle-loop control exception excuse a
+        # CPU-starved runner).
         lists = _scored_lists_workload(200_000)
         import tors.aio  # the single-node-isolation contract: no sibling-import side effect
 
@@ -997,51 +997,25 @@ class TestScoreFuseAioTwins:
                     "(tests/loop_harness.py, _gap_was_starved)"
                 )
                 return
-            # The magnitude gate (test_gil_release.py's advisory-band gate,
-            # ``_strikes_within_band``/``_excuse_band_or_raise`` -- the
-            # reviewer's mutation finding: this branch used to print-and-
-            # return unconditionally, so a sustained >0.85 ratio could never
-            # fail the twin). The advisory excuse covers only strikes
-            # CONSISTENT with the twin's own by-design band: under 4 x
-            # 170ms = 680ms of gap AND under max(0.85, 1.15 x 0.74) =
-            # 0.851 of ratio. A strike at/above either bound RAISES: a lost
-            # detach (the fusion pass pulled under the GIL) holds the whole
-            # call at ratio ~1.0 and convicts on the ratio axis, exactly as
-            # it does through the shared harness's advisory branch. The
-            # idle-loop control (the former final arbiter here) no longer
-            # arbitrates this branch: the shared verdict's advisory class
-            # raises through the magnitude gate BEFORE tier 3 -- the
-            # control excuses wall RATIOS a saturated box cannot judge, not
-            # a whole-wall hold past the band's magnitude, which no
-            # environment produces.
-            if _strikes_within_band(
+            # The shared advisory verdict (test_gil_release.py's
+            # ``_advisory_band_verdict`` -- the same verdict the shared and
+            # dense cells run): the magnitude gate covers only strikes
+            # CONSISTENT with the twin's own by-design band (under 4 x 170ms
+            # = 680ms of load-scaled gap AND under max(0.85, 1.15 x 0.74) =
+            # 0.851 of ratio), while a ratio-failing strike on a
+            # CPU-starved box (every strike under the saturation share floor
+            # and inside the load-scaled gap band) consults the idle-loop
+            # control before raising, matching the shared cells exactly.
+            await _advisory_band_verdict(
+                "the score_fuse aio twin",
                 [(worst_gap, wall, gap_cpu, cpu_share, gap_wait)],
-                _AIO_FINAL_RATIO_BUDGET,
-                _AIO_BAND_GAP_TOP_S,
-                _AIO_BAND_RATIO_TOP,
-            ):
-                print(
-                    f"the aio twin blocked {worst_gap * 1e3:.0f}ms of a "
-                    f"{wall * 1e3:.0f}ms call ({worst_gap / wall:.0%}) with the "
-                    "process burning through the missed window, but the strike "
-                    "stayed within the by-design pair walk's magnitude bound "
-                    "(the advisory band: its load-stretched wall is "
-                    "unjudgeable against a lost detach at this magnitude) -- "
-                    "excused as an advisory band pin under load "
-                    "(tests/test_gil_release.py, _excuse_band_stretch)"
-                )
-                return
-            raise AssertionError(
-                f"the aio twin blocked {worst_gap * 1e3:.0f}ms of a "
-                f"{wall * 1e3:.0f}ms call ({worst_gap / wall:.0%}) with the "
-                "process burning through the missed window, past the by-design "
-                "pair walk's magnitude bound (gap < "
-                f"{_BAND_STRETCH_MULTIPLE * _AIO_BAND_GAP_TOP_S * 1e3:.0f}ms, "
-                "ratio < "
-                f"{max(_AIO_FINAL_RATIO_BUDGET, _BAND_RATIO_MULTIPLE * _AIO_BAND_RATIO_TOP):.0%}) "
-                "in every sample: a lost detach (the fusion pass held under "
-                "the GIL) or the walk blown past its measured band "
-                "(tests/test_gil_release.py, _excuse_band_or_raise)"
+                samples=1,
+                excused=0,
+                ratio_budget=_AIO_FINAL_RATIO_BUDGET,
+                band_top_s=_AIO_BAND_GAP_TOP_S,
+                band_ratio_top=_AIO_BAND_RATIO_TOP,
+                regression="the score_fuse pass lost its detach (held under "
+                "the GIL) or the pair walk blew past its measured band",
             )
 
         asyncio.run(run())

@@ -1197,6 +1197,14 @@ class TestArgumentContracts:
         with pytest.raises(TypeError):
             tors.fold_with_offsets("abc", max_chars=True)  # type: ignore[arg-type]
 
+    def test_max_chars_uses_the_portable_binding_ceiling(self) -> None:
+        ceiling = 2**32 - 1
+        assert tors.fold_with_offsets("abc", max_chars=ceiling).text == "abc"
+        with pytest.raises(ValueError) as exc_info:
+            tors.fold_with_offsets("abc", max_chars=ceiling + 1)
+        assert "max_chars must be an integer in 0..=4294967295" in str(exc_info.value)
+        assert exc_info.value.kind == "refused"
+
     def test_index_only_int_likes_work_for_fold_and_redactor_budgets(self) -> None:
         class IndexOnly:
             def __init__(self, value: int) -> None:

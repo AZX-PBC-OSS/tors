@@ -29,9 +29,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The WASM-safe half of tors-core: the redaction family, the UTF-16 interop
 # cores, and the folding surface — the NFKC modes are what give Node/Bun the
-# same evasion resistance Python and Rust ship. On memchr/sha2/const-hex/
-# aho-corasick, unicode-normalization, and std. No pyo3, no OS randomness, no
-# regex engine, no clock. `unicode-normalization` is held at UCD 17.0.0
+# same evasion resistance Python and Rust ship. On memchr/anstyle-parse/sha2/
+# const-hex/aho-corasick, unicode-normalization, and std. No pyo3, no OS
+# randomness, no regex engine, no clock. `unicode-normalization` is held at UCD 17.0.0
 # (`=0.1.25`) in this crate's lockfile, the same version the root,
 # tors-documents, and fuzz locks resolve.
 tors-core = { path = "..", default-features = false, features = ["redaction", "fold", "utf16"] }

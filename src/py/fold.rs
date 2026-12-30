@@ -37,7 +37,7 @@ use crate::py::_borrow::{
     MAX_QUALITY_SPANS, UsizeFloor, borrow_str_surrogate_safe, detached_transform_surrogate_safe,
     extract_optional_usize_with_kind, quoted_names,
 };
-use crate::py::_limit::with_refused_kind;
+use crate::py::_limit::{check_binding_ceiling, with_refused_kind};
 use crate::py::{ChunkedYield, slice_to_list};
 use crate::redactor_error::RedactorErrorKind;
 
@@ -265,6 +265,9 @@ pub fn fold_with_offsets(
         UsizeFloor::NonNegative,
         RedactorErrorKind::Refused.as_str(),
     )?;
+    let max_chars = max_chars
+        .map(|value| check_binding_ceiling(py, value, "max_chars"))
+        .transpose()?;
     let options = FoldOptions {
         fold_fullstop,
         casefold,

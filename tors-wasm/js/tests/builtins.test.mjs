@@ -21,10 +21,13 @@ import {
   CompiledRedactor,
   LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
+  PII_DEFAULT_SALT,
   PII_RULES_ALL,
   PII_RULES_DEFAULT,
   PII_RULES_STRUCTURED,
+  REDACTOR_DEFAULT_SALT,
   Rule,
+  SECRETS_DEFAULT_SALT,
   SECRET_RULES_ALL,
   SECRET_RULES_DEFAULT,
   foldWithOffsets,
@@ -39,6 +42,29 @@ import {
   stripUnstorable,
   unfoldSpans,
 } from "@azx-pbc/tors";
+import {
+  ANCHOR_NAMES,
+  BOUNDARY_NAMES,
+  CHARSET_NAMES,
+  CONTROL_MODE_NAMES,
+  CONTROL_REPLACEMENT_NAMES,
+  FOLD_MODE_NAMES,
+  FOLD_WITH_OFFSETS_MODE_NAMES,
+  KEY_CASE_FOLD_NAMES,
+  KEY_MATCH_NAMES,
+  KEY_MATCHER_LIMIT_POLICY_NAMES,
+  LIMIT_POLICY_NAMES,
+  LOG_RULE_PRESET_NAMES,
+  PII_RULE_PRESET_NAMES,
+  QUOTE_MODE_NAMES,
+  REDACT_TARGET_NAMES,
+  REPLACE_MODE_NAMES,
+  RULE_KIND_NAMES,
+  SECRET_RULE_PRESET_NAMES,
+  SEGMENT_KIND_NAMES,
+  STRIP_MODE_NAMES,
+  VALIDATOR_NAMES,
+} from "../dist/vocabulary.js";
 
 import { refused, test, withHandle } from "./support.mjs";
 
@@ -574,6 +600,51 @@ test("the log preset constants select what the module selects", () => {
     scrubLogText(allSamples, LOG_RULES_DEFAULT),
   );
   assert.doesNotMatch(scrubLogText(allSamples, LOG_RULES_DEFAULT), /sid=abc/);
+});
+
+test("published presets, salts, and closed vocabularies match the crate's authoritative tables", () => {
+  const rawModule = createRequire(import.meta.url)("../dist/pkg/tors_wasm.cjs");
+  const tables = JSON.parse(rawModule.parity_tables_json());
+
+  // The older single-table hooks remain exact views of the same tables.
+  assert.deepEqual(JSON.parse(rawModule.auth_header_schemes_json()), tables.auth_header_schemes);
+  assert.deepEqual(JSON.parse(rawModule.log_rules_all_json()), tables.log_rules_all);
+
+  assert.deepEqual(LOG_RULES_DEFAULT, tables.log_rules_default);
+  assert.deepEqual(LOG_RULES_ALL, tables.log_rules_all);
+  assert.deepEqual(AUTH_HEADER_SCHEMES, tables.auth_header_schemes);
+  assert.deepEqual(SECRET_RULES_DEFAULT, tables.secret_rules_default);
+  assert.deepEqual(SECRET_RULES_ALL, tables.secret_rules_all);
+  assert.deepEqual(PII_RULES_DEFAULT, tables.pii_rules_default);
+  assert.deepEqual(PII_RULES_STRUCTURED, tables.pii_rules_structured);
+  assert.deepEqual(PII_RULES_ALL, tables.pii_rules_all);
+  assert.equal(REDACTOR_DEFAULT_SALT, tables.redactor_default_salt);
+  assert.equal(SECRETS_DEFAULT_SALT, tables.secrets_default_salt);
+  assert.equal(PII_DEFAULT_SALT, tables.pii_default_salt);
+
+  // Every public TypeScript literal union derives from these tables, which the
+  // runtime checks here against Rust's authoritative exports.
+  assert.deepEqual(CHARSET_NAMES, tables.charset_names);
+  assert.deepEqual(BOUNDARY_NAMES, tables.boundary_names);
+  assert.deepEqual(VALIDATOR_NAMES, tables.validator_names);
+  assert.deepEqual(KEY_MATCH_NAMES, tables.key_match_names);
+  assert.deepEqual(ANCHOR_NAMES, tables.anchor_names);
+  assert.deepEqual(QUOTE_MODE_NAMES, tables.quote_mode_names);
+  assert.deepEqual(REDACT_TARGET_NAMES, tables.redact_target_names);
+  assert.deepEqual(KEY_CASE_FOLD_NAMES, tables.key_case_fold_names);
+  assert.deepEqual(LOG_RULE_PRESET_NAMES, tables.builtin_presets.log);
+  assert.deepEqual(SECRET_RULE_PRESET_NAMES, tables.builtin_presets.secret);
+  assert.deepEqual(PII_RULE_PRESET_NAMES, tables.builtin_presets.pii);
+  assert.deepEqual(RULE_KIND_NAMES, tables.rule_kind_names);
+  assert.deepEqual(SEGMENT_KIND_NAMES, tables.segment_kind_names);
+  assert.deepEqual(REPLACE_MODE_NAMES, tables.replace_mode_names);
+  assert.deepEqual(LIMIT_POLICY_NAMES, tables.limit_policy_names);
+  assert.deepEqual(KEY_MATCHER_LIMIT_POLICY_NAMES, tables.key_matcher_limit_policy_names);
+  assert.deepEqual(STRIP_MODE_NAMES, tables.strip_mode_names);
+  assert.deepEqual(CONTROL_MODE_NAMES, tables.control_mode_names);
+  assert.deepEqual(CONTROL_REPLACEMENT_NAMES, tables.control_replacement_names);
+  assert.deepEqual(FOLD_MODE_NAMES, tables.fold_mode_names);
+  assert.deepEqual(FOLD_WITH_OFFSETS_MODE_NAMES, tables.fold_with_offsets_mode_names);
 });
 
 test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", () => {

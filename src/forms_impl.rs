@@ -160,6 +160,7 @@ pub fn strip_accents(text: &str) -> Cow<'_, str> {
 /// explicitly (`apply_pipeline(nfd=True, strip_accents=True)`): composing here
 /// would silently undo the step the caller asked for first. Already-NFD
 /// mark-free text is returned borrowed by [`nfd`]'s own quick check.
+#[cfg(feature = "retrieval")]
 pub(crate) fn strip_accents_nfd(text: &str) -> Cow<'_, str> {
     let decomposed = nfd(text);
     if !decomposed.chars().any(is_combining_mark) {
@@ -469,6 +470,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "retrieval")]
     #[test]
     fn strip_accents_nfd_keeps_the_decomposition() {
         // The sibling explicit `nfd=True` asks for: Hangul stays jamo, the
@@ -480,6 +482,7 @@ mod tests {
         assert_eq!(strip_accents_nfd("cafe\u{301}"), "cafe");
     }
 
+    #[cfg(feature = "retrieval")]
     #[test]
     fn strip_accents_nfd_borrows_already_decomposed_mark_free_input() {
         for text in ["", "plain text", "\u{65e5}\u{672c}\u{8a9e}"] {

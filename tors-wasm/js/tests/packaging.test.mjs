@@ -30,7 +30,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { TorsError, VERSION } from "@azx-pbc/tors";
+import { AUTH_HEADER_SCHEMES, LOG_RULES_ALL, TorsError, VERSION } from "@azx-pbc/tors";
 
 import { refused, test } from "./support.mjs";
 
@@ -654,6 +654,29 @@ test("the package, public version(), manifest, and compiled module agree on one 
   assert.equal(VERSION, MANIFEST.version, "the constant matches the manifest");
   assert.equal(pkg.version(), VERSION, "version() answers the package version");
   assert.equal(rawModule.version(), MANIFEST.version, "the module matches the manifest");
+});
+
+test("the compiled module drops the retired no-limit scrubbers and keeps the parity hooks", () => {
+  const rawModule = createRequire(import.meta.url)("../dist/pkg/tors_wasm.cjs");
+
+  // The package calls only the `*_with_limit` scrubbers, so the no-limit
+  // wrappers stay out of the runtime load contract. (The exports the package
+  // does require are checked by name when the module loads, and the
+  // behavioural suites drive them against this same compiled module.)
+  for (const name of [
+    "scrub_log_text",
+    "scrub_secrets",
+    "scrub_secrets_report_json",
+    "scrub_pii",
+    "scrub_pii_report_json",
+  ]) {
+    assert.equal(rawModule[name], undefined, `${name} must not be exported`);
+  }
+
+  // The internal parity hooks still answer with the tables the package
+  // publishes, so the TypeScript mirrors cannot drift from Rust.
+  assert.deepEqual(JSON.parse(rawModule.auth_header_schemes_json()), AUTH_HEADER_SCHEMES);
+  assert.deepEqual(JSON.parse(rawModule.log_rules_all_json()), LOG_RULES_ALL);
 });
 
 test("the published module is the build output", () => {

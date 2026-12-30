@@ -237,12 +237,20 @@ def test_a_boolean_cap_is_refused_as_a_value_not_a_type(name: str, value: bool) 
 
 
 @pytest.mark.parametrize("name", list(CAPPED_SURFACES))
-@pytest.mark.parametrize("value", [-1, 2**64], ids=["negative", "out-of-range"])
+@pytest.mark.parametrize("value", [-1, 2**32, 2**64], ids=["negative", "above-u32", "out-of-range"])
 def test_an_unusable_cap_is_refused_as_a_value(name: str, value: int) -> None:
     scrub = CAPPED_SURFACES[name]
     with pytest.raises(ValueError, match="max_input_chars") as error:
         scrub("x", max_input_chars=value)
     assert getattr(error.value, "kind", None) == "refused"
+    if value == 2**32:
+        assert "max_input_chars must be an integer in 0..=4294967295" in str(error.value)
+
+
+@pytest.mark.parametrize("name", list(CAPPED_SURFACES))
+def test_the_cap_ceiling_is_u32_max(name: str) -> None:
+    scrub = CAPPED_SURFACES[name]
+    assert scrub("x", max_input_chars=2**32 - 1) == scrub("x")
 
 
 @pytest.mark.parametrize("name", list(CAPPED_SURFACES))

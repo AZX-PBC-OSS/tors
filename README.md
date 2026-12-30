@@ -72,6 +72,19 @@ The underlying Rust crate is also on crates.io, published separately as
 `Cargo.toml` keeps the importable crate name `tors` regardless of the
 published package name.
 
+### Cargo features
+
+`tors-core` exposes one additive feature graph. `full` is the complete
+pure-Rust library (the default base of the Python build); `python` adds the
+PyO3 binding layer; `documents` adds the document-format engines; and
+`redaction,utf16` is the lean WASM-safe graph. `fold` builds the folding API
+standalone on `unicode-normalization`, and the per-surface features
+(`encoding`, `utf16`, `search`, `regex`, `phonetic`, `random`, `hashing`,
+`json`, `diff`, `fuzzy`, `grounding`, `normalize`, `chunk`, `chunk-quality`,
+`retrieval`) let a Rust consumer take only the surface and dependency
+cluster it needs. (`phonetic` keeps `rphonetic`, so it pulls the `regex` crate
+transitively.)
+
 ### Node and Bun
 
 The redaction, secret/PII scrubbing, and folding cores are OS-free Rust, so

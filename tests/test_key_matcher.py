@@ -126,10 +126,11 @@ def test_key_matcher_refuses_an_invalid_limit_configuration() -> None:
     with pytest.raises(ValueError, match="must be an int, not bool") as error:
         tors.CompiledKeyMatcher(["token"], max_input_chars=True)
     assert getattr(error.value, "kind", None) == "refused"
-    for value in (-1, 2**100):
+    for value in (-1, 2**32, 2**100):
         with pytest.raises(ValueError) as error:
             tors.CompiledKeyMatcher(["token"], max_input_chars=value)
         assert getattr(error.value, "kind", None) == "refused"
+    tors.CompiledKeyMatcher(["token"], max_input_chars=2**32 - 1)
     with pytest.raises(TypeError):
         tors.CompiledKeyMatcher(["token"], max_input_chars="5")
     with pytest.raises(TypeError):

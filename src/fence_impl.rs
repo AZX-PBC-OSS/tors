@@ -27,7 +27,7 @@ use std::borrow::Cow;
 
 use memchr::memchr;
 
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::is_py_whitespace;
 
 /// One fenced code block: `language` is the info string's first
 /// whitespace-delimited word (`None` if the info string is empty or

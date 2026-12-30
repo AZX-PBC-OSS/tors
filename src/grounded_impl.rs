@@ -173,7 +173,7 @@ use std::time::Instant;
 use memchr::memmem;
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 
-use crate::diff_impl::{budget_from_ms, elapsed_exceeds};
+use crate::deadline_impl::{budget_from_ms, elapsed_exceeds};
 
 /// Refinement candidates: the highest-scoring coarse windows that the
 /// refinement pass may re-scan. Constant, so the refinement's worst-case

@@ -3887,6 +3887,202 @@ fn spec_integer_upper_bound_is_inclusive() {
 }
 
 #[test]
+fn spec_integer_ceiling_distinguishes_parser_and_semantic_limits() {
+    let ceiling = u64::from(u32::MAX);
+    let over = ceiling + 1;
+    let prefix = |fields: Value| {
+        let mut rule = json!({
+            "kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 1
+        });
+        for (key, value) in fields.as_object().expect("fields") {
+            rule[key] = value.clone();
+        }
+        json!({"rules": [rule]})
+    };
+    let segment = |segment: Value| json!({"rules": [{"kind": "segment", "name": "x", "segments": [segment]}]});
+
+    let parser_bounded = [
+        (
+            "min_tail",
+            prefix(json!({"min_tail": ceiling})),
+            prefix(json!({"min_tail": over})),
+        ),
+        (
+            "max_tail",
+            prefix(json!({"max_tail": ceiling})),
+            prefix(json!({"max_tail": over})),
+        ),
+        (
+            "min",
+            segment(json!({"kind": "run", "charset": "digits", "min": ceiling})),
+            segment(json!({"kind": "run", "charset": "digits", "min": over})),
+        ),
+        (
+            "max",
+            segment(json!({"kind": "run", "charset": "digits", "min": 1, "max": ceiling})),
+            segment(json!({"kind": "run", "charset": "digits", "min": 1, "max": over})),
+        ),
+        (
+            "min_parts",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": over}),
+            ),
+        ),
+        (
+            "max_parts",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": 1, "max_parts": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": 1, "max_parts": over}),
+            ),
+        ),
+        (
+            "min_part_len",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": over}),
+            ),
+        ),
+        (
+            "max_part_len",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": 1, "max_part_len": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": 1, "max_part_len": over}),
+            ),
+        ),
+    ];
+    for (field, accepted, refused) in parser_bounded {
+        assert!(
+            Redactor::from_json(&accepted.to_string()).is_ok(),
+            "{field} accepts u32::MAX"
+        );
+        let error = Redactor::from_json(&refused.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} rejects u32::MAX + 1"));
+        assert_eq!(error.code(), ErrorCode::InvalidSpec, "{field}");
+        assert!(
+            error
+                .message()
+                .contains(&format!("{field} must be an integer in 0..={}", u32::MAX)),
+            "{field}: {}",
+            error.message()
+        );
+    }
+
+    let semantic_cases = [
+        (
+            "max_sep_bytes",
+            json!({"rules": [{"kind": "context", "name": "x", "phrases": ["id"],
+                "value_segments": [{"kind": "run", "charset": "digits", "min": 1}],
+                "max_sep_bytes": ceiling}]}),
+            json!({"rules": [{"kind": "context", "name": "x", "phrases": ["id"],
+                "value_segments": [{"kind": "run", "charset": "digits", "min": 1}],
+                "max_sep_bytes": over}]}),
+            "max_sep_bytes must be in 1..=32",
+        ),
+        (
+            "max",
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": 1, "max": ceiling}),
+            ),
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": 1, "max": over}),
+            ),
+            "repeat max must be in 1..=16",
+        ),
+        (
+            "min",
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": ceiling, "max": 1}),
+            ),
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": over, "max": 1}),
+            ),
+            "repeat min must be <= max",
+        ),
+    ];
+    for (field, accepted, refused, semantic) in semantic_cases {
+        let semantic_error = Redactor::from_json(&accepted.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} reaches its semantic refusal at u32::MAX"));
+        assert_eq!(semantic_error.code(), ErrorCode::InvalidSpec);
+        assert!(
+            semantic_error.message().contains(semantic),
+            "{field}: {}",
+            semantic_error.message()
+        );
+        let parser_error = Redactor::from_json(&refused.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} rejects u32::MAX + 1"));
+        assert_eq!(parser_error.code(), ErrorCode::InvalidSpec);
+        assert!(
+            parser_error
+                .message()
+                .contains(&format!("{field} must be an integer in 0..={}", u32::MAX)),
+            "{field}: {}",
+            parser_error.message()
+        );
+    }
+
+    let rounds = Redactor::from_json(&json!({"rules": [], "max_rounds": ceiling}).to_string())
+        .err()
+        .expect("u32::MAX passes the parser and reaches the semantic round cap");
+    assert_eq!(rounds.code(), ErrorCode::InvalidSpec);
+    assert!(
+        rounds.message().contains("max_rounds must be in 1..=32"),
+        "{}",
+        rounds.message()
+    );
+    let rounds_over = Redactor::from_json(&json!({"rules": [], "max_rounds": over}).to_string())
+        .err()
+        .expect("u32::MAX + 1 is refused by the parser ceiling");
+    assert_eq!(rounds_over.code(), ErrorCode::InvalidSpec);
+    assert!(
+        rounds_over.message().contains(&format!(
+            "max_rounds must be an integer in 0..={}",
+            u32::MAX
+        )),
+        "{}",
+        rounds_over.message()
+    );
+
+    let accepted_limits =
+        compiled(json!({"rules": [], "max_spans": ceiling, "max_input_chars": ceiling}));
+    assert_eq!(accepted_limits.max_input_chars(), Some(u32::MAX));
+    for (field, spec) in [
+        ("max_spans", json!({"rules": [], "max_spans": over})),
+        (
+            "max_input_chars",
+            json!({"rules": [], "max_input_chars": over}),
+        ),
+    ] {
+        let error = Redactor::from_json(&spec.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} rejects u32::MAX + 1"));
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert!(
+            error
+                .message()
+                .contains(&format!("{field} must be an integer in 0..={}", u32::MAX)),
+            "{field}: {}",
+            error.message()
+        );
+    }
+    assert_eq!(
+        accepted_limits.scrub("unchanged").expect("a scan"),
+        "unchanged"
+    );
+}
+
+#[test]
 fn rule_cap_accepts_256_and_rejects_257() {
     let rule = |index: usize| {
         json!({"kind": "prefix", "name": format!("r{index}"),

@@ -5,8 +5,10 @@
 //! strings that no outer container holds — `&[u8]` lists, `&str` dict pairs),
 //! the single-argument str-in
 //! conversion, the `[0.0, 1.0]` closed-interval check, the chunkers'
-//! count/overlap triple, the `TimeoutError` construction, and the
-//! surrogate-safe str-in boundary ([`SurrogateSafeStr`],
+//! count/overlap triple, the `TimeoutError` construction, the bounded
+//! strict-u64 MinHash row walks ([`bounded_sequence_walk`],
+//! [`bounded_u64_rows`]), and the surrogate-safe str-in boundary
+//! ([`SurrogateSafeStr`],
 //! [`borrow_str_surrogate_safe`], [`detached_transform_surrogate_safe`],
 //! [`detached_try_transform_surrogate_safe`]):
 //! the one place a Python `str` holding lone surrogates is made UTF-8
@@ -29,7 +31,7 @@
 
 use std::borrow::Cow;
 
-use pyo3::exceptions::{PyTimeoutError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTimeoutError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PySequence, PyString, PyTuple,
@@ -457,6 +459,154 @@ pub(crate) fn bounded_str_list_capped(
     }
     Ok(())
 }
+
+/// The bounded `PySequence` walk behind the MinHash-row surfaces:
+/// `lsh_candidates`' outer `signatures` walk and inner per-signature row
+/// walk, and `minhash_jaccard`/`minhash_weighted_jaccard`'s `sig_a`/`sig_b`
+/// rows. The same discipline as [`bounded_str_list_capped`] over the
+/// sequence gate those surfaces' `PySequence` cast enforced: never trust
+/// `__len__` (the walk reserves nothing, memory tracks the items one push
+/// at a time), refuse a bare `str` up front (its characters would silently
+/// extract one by one), run `push` once per yielded item so per-item
+/// extraction errors propagate in iteration order, and abort past
+/// `max_items` with a catchable `ValueError` ([`too_many_items_err`]): a
+/// custom `__iter__`/`__getitem__` that never ends would otherwise hold
+/// the GIL growing the batch until the process dies. `subject` is the
+/// call site's label for the walked argument in every message
+/// (`signatures`, `signatures[3]`, `sig_a`), `element_kind` the noun for
+/// what its elements must be (`ints`, `int sequences`), so every refusal
+/// reads exactly as each surface's pre-consolidation message. The cap check
+/// runs after `push` on each yielded item, so per-item extraction and
+/// validation errors keep their precedence and a refusing walk processes
+/// one item past `max_items` (the bounded overshoot) before returning the
+/// error.
+pub(crate) fn bounded_sequence_walk(
+    obj: &Bound<'_, PyAny>,
+    subject: &str,
+    element_kind: &str,
+    max_items: usize,
+    mut push: impl FnMut(&Bound<'_, PyAny>) -> PyResult<()>,
+) -> PyResult<()> {
+    if obj.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(format!(
+            "{subject} must be a sequence of {element_kind}, not str"
+        )));
+    }
+    let seq = obj.cast::<PySequence>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{subject} must be a sequence of {element_kind}, not {}",
+            obj.get_type()
+                .qualname()
+                .map(|q| q.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "object".into())
+        ))
+    })?;
+    let mut count = 0usize;
+    for item in seq.try_iter()? {
+        let item = item?;
+        push(&item)?;
+        count += 1;
+        if count > max_items {
+            return Err(too_many_items_err(subject));
+        }
+    }
+    Ok(())
+}
+
+/// The bounded walks' cap refusal, one spelling shared by every call
+/// site: a catchable `ValueError` naming "too many items", deliberately
+/// generic (no numeric cap value); the bound is a DoS backstop, not a
+/// contract to advertise to sequence authors.
+pub(crate) fn too_many_items_err(subject: &str) -> PyErr {
+    PyValueError::new_err(format!(
+        "{subject} yielded too many items: refusing an unbounded sequence"
+    ))
+}
+
+/// One MinHash signature's rows for the LSH/estimator surfaces: a bounded
+/// walk ([`bounded_sequence_walk`]) whose elements are STRICT u64s, the
+/// values `minhash_signature` returns: exact ints, `bool` rejected, no
+/// per-element `__index__` dispatch (one dunder hop per element is an
+/// O(n * num_perm) interpreter cost no corpus-scale caller should buy;
+/// int-likes are the scalar-parameter courtesy, which `bands`/`rows`
+/// keep). A negative element is a `ValueError` (MinHash values are
+/// unsigned; a negative is a caller bug, the simhash-fingerprint
+/// convention) and an element past 2^64 - 1 raises `OverflowError` (the
+/// out-of-range-int pattern); the classification is
+/// [`u64_row_element_error`], shared so the LSH and estimator refusals
+/// cannot drift.
+pub(crate) fn bounded_u64_rows(
+    obj: &Bound<'_, PyAny>,
+    subject: &str,
+    max_rows: usize,
+) -> PyResult<Vec<u64>> {
+    let mut rows: Vec<u64> = Vec::new();
+    bounded_sequence_walk(obj, subject, "ints", max_rows, |item| {
+        if item.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(format!(
+                "{subject} elements must be ints, not bool"
+            )));
+        }
+        match item.extract::<u64>() {
+            Ok(value) => rows.push(value),
+            Err(_) => return Err(u64_row_element_error(item, subject)),
+        }
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+/// The precise error for a row element the fast u64 extraction refused:
+/// re-derive WHICH contract failed (negative, past 2^64 - 1, or not an
+/// int at all) instead of surfacing the generic conversion message. The
+/// `PyInt` fallback keeps arbitrary-precision Python ints numeric when
+/// they do not fit the i128 classification narrowing.
+fn u64_row_element_error(item: &Bound<'_, PyAny>, subject: &str) -> PyErr {
+    let type_name = item
+        .get_type()
+        .qualname()
+        .map(|q| q.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "object".into());
+    match item.extract::<i128>() {
+        Ok(value) if value < 0 => PyValueError::new_err(format!(
+            "{subject} elements must be non-negative ints: MinHash values are unsigned"
+        )),
+        Ok(value) => PyOverflowError::new_err(format!(
+            "{subject} element {value} is too large for a u64 MinHash value (max 2**64 - 1)"
+        )),
+        Err(_) if item.is_instance_of::<PyInt>() => match item.lt(0) {
+            Ok(true) => PyValueError::new_err(format!(
+                "{subject} elements must be non-negative ints: MinHash values are unsigned"
+            )),
+            // Do not stringify an arbitrary-precision integer here: CPython's
+            // integer-string digit limit would replace this OverflowError with
+            // its own ValueError. Values that fit i128 keep the detailed arm above.
+            Ok(false) => PyOverflowError::new_err(format!(
+                "{subject} element is too large for a u64 MinHash value (max 2**64 - 1)"
+            )),
+            Err(err) => err,
+        },
+        Err(_) => PyTypeError::new_err(format!("{subject} elements must be ints, not {type_name}")),
+    }
+}
+
+/// The 2D grid bound for `lsh_candidates`' signature batch: the total u64
+/// rows the whole extraction may pull across every signature. The outer
+/// walk caps the signature count at [`MAX_BATCH_ITEMS`] and each inner row
+/// walk at the signature's declared shape length or the remaining batch
+/// budget plus one row (so an over-budget finite signature reaches the
+/// aggregate guard); those per-walk caps bound each dimension alone, while
+/// a hostile 2D `Sequence` (an endless outer yielding endless inners)
+/// would otherwise still grow the batch without limit inside their
+/// product, so the whole batch's row pull is bounded too. 2^26 rows is a
+/// 512 MiB u64 ceiling, above the documented honest scale (tens of
+/// thousands of signatures at the `num_perm <= 1024` ceiling
+/// `minhash_signature` enforces is under 2^26 rows) by design margin, so a
+/// legitimate call is never near it; the refusal is
+/// [`too_many_items_err`]'s, the same generic backstop shape as every
+/// other cap. The check-after-push discipline and the one-row guard margin
+/// bound the transient peak to `MAX_BATCH_ROWS + 2` rows.
+pub(crate) const MAX_BATCH_ROWS: usize = 1 << 26;
 
 /// The data-scale span cap shared by `chunk_quality`'s `chunks=` walk and
 /// `unfold_spans`'s `spans` walk: 2,000,000 spans (twenty times the

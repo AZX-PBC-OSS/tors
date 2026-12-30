@@ -32,7 +32,7 @@
 //! - `str.isdigit()` sites use `char::is_ascii_digit` (documented divergence
 //!   §9.3: Python's isdigit accepts non-ASCII Nd digits); `str.isalnum` uses
 //!   `char::is_alphanumeric`, `str.isspace` uses
-//!   `crate::normalize_impl::is_py_whitespace`.
+//!   `crate::char_class_impl::is_py_whitespace`.
 //! - `\uXXXX` escapes decoding to lone surrogates become U+FFFD (§9.2: a
 //!   Rust `String` cannot hold a lone surrogate); every other 4-hex-digit
 //!   value is a valid codepoint.
@@ -43,7 +43,7 @@
 
 use super::Value;
 use super::parser::{Ctx, LookaheadEntry, LookaheadKey, Parser};
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::is_py_whitespace;
 
 /// parse_string.py's `stream_stable`: not ported (§9.1) and always `False`
 /// upstream, so the guards that read it are constant. Kept as a named const

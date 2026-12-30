@@ -37,7 +37,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import assert_bounded, assert_heartbeat_clean
+from loop_harness import assert_bounded, assert_heartbeat_clean, run_in_fresh_interpreter
 from reference import (
     _MINHASH_EMPTY,
     CROSS_UCD_MINHASH_CASES,
@@ -714,6 +714,76 @@ class TestBoundsContract:
         sig = minhash_signature(full, num_perm=8, shingle_size=1_025)
         assert len(sig) == 8
         assert all(v != _MINHASH_EMPTY for v in sig)
+
+
+class TestBoundaryWalks:
+    """The estimator row walks are bounded and never sized from
+    ``__len__``: an endless ``Sequence`` passed as ``sig_a`` or ``sig_b``
+    used to hold the GIL growing the extracted rows until the process
+    died; now the walk aborts past the shared batch bound with a
+    catchable ``ValueError`` naming the argument. A ``Sequence`` whose
+    ``__len__`` lies huge (``2**62``, the capacity-overrun class)
+    estimates exactly as the honest list. The hostile cases run in a
+    fresh interpreter (the ``tests/test_weighted_minhash.py`` pattern),
+    so a regression fails this cell instead of taking the runner down."""
+
+    def test_an_endless_sig_a_walk_is_a_catchable_value_error(self) -> None:
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 1\n"
+            "try:\n"
+            "    tors.minhash_jaccard(Endless(), [1, 2])\n"
+            "except ValueError as exc:\n"
+            "    assert 'sig_a yielded too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_an_endless_sig_b_walk_is_a_catchable_value_error(self) -> None:
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 1\n"
+            "try:\n"
+            "    tors.minhash_jaccard([1, 2], Endless())\n"
+            "except ValueError as exc:\n"
+            "    assert 'sig_b yielded too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_a_len_that_lies_huge_estimates_exactly_as_the_honest_list(self) -> None:
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class LyingList(list):\n"
+            "    def __len__(self): return 2**62\n"
+            "class LyingSeq(Sequence):\n"
+            "    def __init__(self, items): self._items = items\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i):\n"
+            "        if i >= len(self._items): raise IndexError\n"
+            "        return self._items[i]\n"
+            "a, b = [1, 2, 3, 4], [1, 2, 3, 5]\n"
+            "expected = tors.minhash_jaccard(a, b)\n"
+            "assert tors.minhash_jaccard(LyingSeq(a), b) == expected\n"
+            "assert tors.minhash_jaccard(a, LyingList(b)) == expected\n"
+            "assert tors.minhash_jaccard(LyingSeq(a), LyingList(b)) == expected\n"
+            "print('OK')\n"
+        )
+        assert out.strip() == "OK"
 
 
 class TestSeedContract:

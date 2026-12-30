@@ -39,21 +39,37 @@
 
 import { assertKnownOptionKeys, assertObject, optionalOptions, rejection } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
+// The closed rule vocabulary lives in the internal runtime table module so the
+// public literal unions and the runtime parity checks share one definition.
+import type {
+  AnchorName,
+  BoundaryName,
+  CharsetName,
+  KeyCaseFold,
+  KeyMatchName,
+  LogRulePreset,
+  PiiRulePreset,
+  QuoteModeName,
+  RedactTargetName,
+  SecretRulePreset,
+  ValidatorName,
+} from "./vocabulary.js";
+
+export type {
+  AnchorName,
+  BoundaryName,
+  CharsetName,
+  KeyCaseFold,
+  KeyMatchName,
+  LogRulePreset,
+  PiiRulePreset,
+  QuoteModeName,
+  RedactTargetName,
+  SecretRulePreset,
+  ValidatorName,
+} from "./vocabulary.js";
 
 // --- the spec vocabulary --------------------------------------------------
-
-/** A named character class. */
-export type CharsetName =
-  | "alnum"
-  | "alpha"
-  | "base64"
-  | "digits"
-  | "hex"
-  | "non_ws_delim"
-  | "path_seg"
-  | "token"
-  | "token_dot"
-  | "upper_alnum";
 
 /** A caller-defined ASCII character class. */
 export interface CustomCharset {
@@ -64,9 +80,6 @@ export interface CustomCharset {
 /** A character class: a name, or a set of ASCII characters. */
 export type CharsetSpec = CharsetName | CustomCharset;
 
-/** A named text boundary. */
-export type BoundaryName = "none" | "token" | "word";
-
 /** A boundary that excludes a character class. */
 export interface ExcludeBoundary {
   readonly exclude: CharsetSpec;
@@ -74,51 +87,6 @@ export interface ExcludeBoundary {
 
 /** A boundary: a name, or a class the anchor must not be in. */
 export type BoundarySpec = BoundaryName | ExcludeBoundary;
-
-/** A check a match's captured text must pass. */
-export type ValidatorName =
-  | "calendar_date"
-  | "geo_coordinates"
-  | "has_digit"
-  | "iban_mod97"
-  | "ipv4"
-  | "luhn"
-  | "us_aba_routing"
-  | "us_npi_luhn"
-  | "us_ssn";
-
-/** How a `kv` rule's configured key relates to the key path before the delimiter. */
-export type KeyMatchName = "exact" | "segment" | "substring";
-
-/** Where a `kv` rule's key may start. */
-export type AnchorName = "conninfo" | "header" | "json" | "query";
-
-/** How a `kv` rule's value is quoted. */
-export type QuoteModeName = "double" | "json_escaped" | "libpq_single" | "single" | "unquoted";
-
-/** What a `context` rule redacts: the value alone, or the phrase and value. */
-export type RedactTargetName = "full" | "value";
-
-/**
- * How a `kv` rule's key lookup, and a compiled key matcher, fold case.
- *
- * It lives here, beside the rule vocabulary, so both the builders module and the
- * compiled key matcher spell one definition and `@azx-pbc/tors/builders` stays free of
- * the WASM loader.
- */
-export type KeyCaseFold = "ascii" | "unicode";
-
-/**
- * A log rule preset name: the whole `LOG_RULES_DEFAULT` or `LOG_RULES_ALL`
- * family selected as ONE built-in rule.
- */
-export type LogRulePreset = "default" | "all";
-
-/** A secret rule preset name: `SECRET_RULES_DEFAULT` or `SECRET_RULES_ALL`. */
-export type SecretRulePreset = "default" | "all";
-
-/** A PII rule preset name: `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`, or `PII_RULES_ALL`. */
-export type PiiRulePreset = "default" | "structured" | "all";
 
 /**
  * A built-in rule the engine already knows: one named rule, or a namespace

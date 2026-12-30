@@ -456,7 +456,7 @@
 use super::dumps::push_escaped_char;
 use super::strict::loads_strict;
 use super::{MAX_NESTING, STRING_DELIMITERS, Value, dumps as serializer, normalize_big_int_text};
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::is_py_whitespace;
 
 /// The close-time cascade's LOCAL copy of one frame's state (the
 /// cascade retracts renderings and walks the stack without touching

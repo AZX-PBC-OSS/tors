@@ -1469,6 +1469,65 @@ fn every_log_rule_name_selects_the_canonical_rule() {
 }
 
 #[test]
+fn parity_tables_hook_publishes_the_presets_salts_and_vocabularies() {
+    let tables = json(&tors_wasm::parity_tables_json().expect("the parity tables export answers"));
+    assert_eq!(
+        tables["log_rules_all"],
+        json(&tors_wasm::log_rules_all_json().expect("the log rule export answers"))
+    );
+    assert_eq!(
+        tables["auth_header_schemes"],
+        json(&tors_wasm::auth_header_schemes_json().expect("the scheme table export answers"))
+    );
+    assert_eq!(tables["redactor_default_salt"], "tors/compiled_redactor/v1");
+    assert_eq!(tables["secrets_default_salt"], "tors/scrub_secrets/v1");
+    assert_eq!(tables["pii_default_salt"], "tors/scrub_pii/v1");
+    for (key, expected) in [
+        ("log_rules_default", 11),
+        ("log_rules_all", 20),
+        ("auth_header_schemes", 19),
+        ("secret_rules_default", 24),
+        ("secret_rules_all", 26),
+        ("pii_rules_default", 3),
+        ("pii_rules_structured", 4),
+        ("pii_rules_all", 7),
+        ("charset_names", 10),
+        ("boundary_names", 3),
+        ("validator_names", 9),
+        ("key_match_names", 3),
+        ("anchor_names", 4),
+        ("quote_mode_names", 5),
+        ("redact_target_names", 2),
+        ("key_case_fold_names", 2),
+        ("limit_policy_names", 2),
+        ("key_matcher_limit_policy_names", 2),
+        ("strip_mode_names", 3),
+        ("control_mode_names", 2),
+        ("control_replacement_names", 2),
+        ("fold_mode_names", 7),
+        ("fold_with_offsets_mode_names", 8),
+        ("segment_kind_names", 4),
+        ("rule_kind_names", 7),
+        ("replace_mode_names", 5),
+    ] {
+        assert_eq!(
+            tables[key].as_array().map(Vec::len),
+            Some(expected),
+            "{key}"
+        );
+    }
+    assert_eq!(tables["builtin_presets"]["log"], json!(["default", "all"]));
+    assert_eq!(
+        tables["builtin_presets"]["secret"],
+        json!(["default", "all"])
+    );
+    assert_eq!(
+        tables["builtin_presets"]["pii"],
+        json!(["default", "structured", "all"])
+    );
+}
+
+#[test]
 fn every_published_auth_scheme_masks_in_both_header_lanes() {
     // The parsed module export is the table the scanners run against, so a
     // scheme missing from it fails here rather than in a downstream lane.

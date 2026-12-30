@@ -158,7 +158,7 @@ dev:
 # block defined beside it below; the parity guard in
 # tests/test_development_gates.py pins the two sides to ci.yml's lint job;
 # requires cargo-deny on PATH, installed with `cargo install cargo-deny --locked`),
-# clippy in every feature configuration the crate ships
+# clippy across the shipped aggregate and manifest configurations
 # (pyo3's cfg flags differ between them, and each feature-gated surface is
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
@@ -166,12 +166,12 @@ dev:
 # the payload's renderer-free shape and add `pdf-render-tests` for the
 # render-anchored pdf_impl oracles, while the documents-only pass checks the
 # engines without the base library; a dev-dependency edge would make the MSRV
-# test lane unresolvable), plus the lean graph's
-# crate and clock invariants, clippy over the fuzz crate's targets (the two
-# pdf_oxide-excluded harnesses are deliberately absent from every run list,
-# so this keeps them building and lint-clean against tors-core),
-# and ruff over the Python side (tests/, tools/, python/; config in
-# pyproject.toml, the dev-group ruff runs it).
+# test lane unresolvable), standalone `fold` clippy, per-surface feature
+# compile and dependency-tree boundaries, the lean graph's crate and clock
+# invariants, clippy over the fuzz crate's targets (the two pdf_oxide-excluded
+# harnesses are deliberately absent from every run list, so this keeps them
+# building and lint-clean against tors-core), and ruff over the Python side
+# (tests/, tools/, python/; config in pyproject.toml, the dev-group ruff runs it).
 lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
@@ -184,47 +184,14 @@ lint: check-version
 	cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings
-	# The lean WASM-safe graph (Cargo.toml's `redaction,utf16`): the pure-Rust
-	# redaction + UTF-16 cores must compile and lint with none of the crates
-	# that make a build host- or Python-bound. `-e normal` scopes the proof to
-	# the shipped library graph (dev-only edges excluded), and the grep keeps
-	# the lean modules off the wall clock (wasm has no ambient source for it) —
-	# the file list is exactly what the lean graph compiles, so it moves with
-	# lib.rs's gating.
-	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
-	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
-	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "'
-	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
-	# needs its own call: the crate is deliberately not a workspace member
-	# (tors-wasm/Cargo.toml's header), so the root graph above cannot see the
-	# dependency edges the shipped WASM module is built from, and `cargo deny`
-	# has no crate deny-list to name-check them either. That graph ships the
-	# folding feature, so `unicode-normalization` is expected there — held at
-	# UCD 17.0.0 (`=0.1.25`, the version the other three locks resolve) — while
-	# every host-, Python-, regex-, and document-bound crate stays forbidden.
-	#
-	# `ryu-js` is on both lists for the same reason `cfb`/`crc32fast`/`data-url`/
-	# `imagesize` are: it is a `full`-only dependency (the RFC 8785 number
-	# formatter) while the others are `documents`-only (the .msg container/CRC
-	# crates, the HTML data-URL parser, and the header-only image prober), so
-	# finding any of them in either lean graph means a feature edge widened
-	# behind the gating that keeps this surface WASM-safe and small.
-	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
-	@set -e; \
-	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/scrub_impl/serialized_headers.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
-	for f in "$$@"; do \
-		if [ ! -f "$$f" ] || [ ! -r "$$f" ]; then \
-			echo "lean module missing or unreadable: $$f" >&2; \
-			exit 1; \
-		fi; \
-	done; \
-	rc=0; \
-	grep -En '(Instant|SystemTime)' "$$@" || rc=$$?; \
-	case "$$rc" in \
-		0) echo "the lean redaction,utf16 modules must not use the wall clock" >&2; exit 1 ;; \
-		1) ;; \
-		*) echo "wall-clock grep failed with status $$rc" >&2; exit "$$rc" ;; \
-	esac
+	# The lean WASM-safe graph (`redaction,utf16`) and the per-surface feature
+	# graphs: their crate inventories and the lean modules' wall-clock invariant
+	# live in the one shared script ci.yml's lint job also runs, so the local
+	# and CI gates cannot drift. The script covers the lean graph's forbidden
+	# crates and wall-clock grep, tors-wasm's own normal graph with its held
+	# UCD 17.0.0 unicode-normalization pin, and every per-surface feature's
+	# standalone compile and dependency cluster.
+	bash tools/check_cargo_graphs.sh
 	# The licensing gate, shared verbatim with make deny (the
 	# CARGO_DENY_CHECKS block below): ci.yml's lint job runs these same four
 	# passes, so a lockfile that fails them fails the PR here too.

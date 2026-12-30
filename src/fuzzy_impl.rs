@@ -40,8 +40,8 @@
 //! `TimeoutError`; the fields exist for the message, which names both
 //! numbers. The budget arithmetic itself (`budget_from_ms`'s saturating
 //! ms→`Duration` conversion and the elapsed-vs-budget comparison) is not
-//! reimplemented here: it is `diff_impl::elapsed_exceeds` (which itself
-//! calls `diff_impl::budget_from_ms`), the same shared helper
+//! reimplemented here: it is `deadline_impl::elapsed_exceeds` (which itself
+//! calls `deadline_impl::budget_from_ms`), the same shared helper
 //! `grounded_impl`'s `is_grounded_fuzzy` reuses, kept dry across every
 //! `deadline_ms`-bearing primitive in the crate. Only the
 //! `DeadlineExceeded` type is local: its own field set and its own
@@ -51,7 +51,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::diff_impl::elapsed_exceeds;
+use crate::deadline_impl::elapsed_exceeds;
 
 /// The deadline outcome, mirroring `diff_impl`'s shape: the call exceeded
 /// its caller-supplied budget, so the (partial) result is discarded.
@@ -74,7 +74,7 @@ impl DeadlineExceeded {
 }
 
 /// The shared expiry tail every `deadline_ms`-bearing primitive here uses:
-/// `diff_impl::elapsed_exceeds` against the wall clock and the caller's
+/// `deadline_impl::elapsed_exceeds` against the wall clock and the caller's
 /// budget, packed into this module's own [`DeadlineExceeded`]. `None` means
 /// no budget was set (unbounded) or it hasn't been exceeded yet.
 fn exceeded_after(started: Instant, deadline_ms: Option<f64>) -> Option<DeadlineExceeded> {
@@ -123,7 +123,7 @@ impl Budget {
     }
 
     /// The mid-loop expiry check: `Err` carries both message numbers, via
-    /// the shared `diff_impl::elapsed_exceeds` arithmetic. Never fires for
+    /// the shared `deadline_impl::elapsed_exceeds` arithmetic. Never fires for
     /// an unbounded budget.
     pub(crate) fn expired(&self) -> Result<(), DeadlineExceeded> {
         #[cfg(test)]
