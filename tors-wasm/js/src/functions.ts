@@ -32,7 +32,16 @@ import {
 } from "./json.js";
 import { exceedsScalarCap, loneSurrogateScalarIndices } from "./surrogates.js";
 import type { LimitExceededAction, PiiReport, SecretReport } from "./types.js";
+import {
+  CONTROL_REPLACEMENT_NAMES,
+  type ControlMode,
+  type ControlReplacement,
+  type LogRulePreset,
+  type SecretRulePreset,
+  type StripMode,
+} from "./vocabulary.js";
 import { translated, wasmModule } from "./wasm.js";
+export type { ControlMode, StripMode } from "./vocabulary.js";
 
 /** Load the compiled module on the first WASM-backed call and return its version. */
 export function version(): string {
@@ -40,10 +49,10 @@ export function version(): string {
 }
 
 /** The log rules `scrubLogText` runs: the default preset, all rules, or a selection. */
-export type LogRules = "default" | "all" | readonly LogRuleName[];
+export type LogRules = LogRulePreset | readonly LogRuleName[];
 
 /** The secret rules `scrubSecrets` runs: the default preset, all rules, or a selection. */
-export type SecretRules = "default" | "all" | readonly SecretRuleName[];
+export type SecretRules = SecretRulePreset | readonly SecretRuleName[];
 
 /**
  * The input limit a scrub call applies.
@@ -181,12 +190,6 @@ function reportWithLimit<T>(
   }
   return run(text, max ?? null);
 }
-
-/** A table mode `stripInvisible` deletes under. */
-export type StripMode = "default_ignorable" | "minimal" | "renderless";
-
-/** A mode `stripControls` scrubs under. */
-export type ControlMode = "c0" | "nonprintable";
 
 /**
  * Scrub the credential material an exception text carries.
@@ -394,14 +397,14 @@ export function stripControls(
   text: string,
   mode?: ControlMode,
   stripAnsi?: boolean,
-  replacement?: " " | "",
+  replacement?: ControlReplacement,
 ): string {
   assertString(text, "text");
   assertValidOptionalUtf16(mode, "mode");
   if (stripAnsi !== undefined) {
     assertBoolean(stripAnsi, "stripAnsi");
   }
-  if (replacement !== undefined && replacement !== " " && replacement !== "") {
+  if (replacement !== undefined && !CONTROL_REPLACEMENT_NAMES.includes(replacement)) {
     const shown =
       typeof replacement === "string" ? JSON.stringify(replacement) : kindOf(replacement);
     throw rejection("invalid_argument", `replacement must be " " or "", not ${shown}`);

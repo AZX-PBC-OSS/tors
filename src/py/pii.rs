@@ -5,39 +5,13 @@ use pyo3::{Py, PyAny};
 
 use crate::pii_impl::{self, KeyFamily, PiiRules, StructuredRule};
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
+    borrow_str_surrogate_safe, bounded_str_vec, detached_try_transform_surrogate_safe,
 };
 use crate::py::_limit::{
     check_scrub_limit_pre_borrow, extract_max_input_chars_index, parse_limit_policy,
     refuse_report_limit_pre_borrow, resolve_max_input_chars, value_error,
 };
 use crate::py::char_span_dicts;
-
-/// The `rules=`/`families=` extraction: the two list parameters are
-/// walked BY HAND through the py layer's shared bounded walk
-/// ([`bounded_str_list`], this module's fold-in of the local twin the
-/// dedup obligation in `src/py/_borrow.rs` names) precisely because the
-/// `Option<Vec<String>>` spelling they replaced let pyo3 size the Vec
-/// from the argument's `__len__` before iterating it — a `Sequence`
-/// whose `__len__` lies (2**62) blew up `Vec::with_capacity` as a
-/// `PanicException` (capacity overflow), which `except Exception` cannot
-/// catch: the one uncatchable crash class on the pyo3 boundary (the
-/// `pages=` range bomb's class, the same fix shape: never trust a
-/// reported size, walk under the shared cap) — the walk aborts with a
-/// catchable `ValueError` at the cap instead.
-///
-/// The shared walk with this file's `String` element type folded in: the
-/// four `rules=`/`families=` call sites extract through this one-liner so
-/// the closure-style shared walk (`src/py/_borrow.rs`) stays the only
-/// walk, and the refusal bytes stay the scrub boundary's.
-fn bounded_str_vec(function: &str, param: &str, items: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    bounded_str_list(function, param, items, |handle| {
-        out.push(handle.extract::<&str>()?.to_owned());
-        Ok(())
-    })?;
-    Ok(out)
-}
 
 /// The `rules=` parameter's closed set, the same
 /// closed-set-of-strings convention as `errors=`/`boundary=` (anything
@@ -52,35 +26,19 @@ pub(crate) fn parse_pii_rules(rules: Option<Vec<String>>) -> PyResult<PiiRules> 
     let Some(names) = rules else {
         return Ok(PiiRules::BOTH);
     };
-    let mut parsed = PiiRules {
-        email: false,
-        phone: false,
-        keys: false,
-        key_families: pii_impl::KEY_FAMILY_MASK_ALL,
-        structured: pii_impl::StructuredRules::NONE,
-    };
+    let mut parsed = PiiRules::NONE;
     for name in &names {
-        match name.as_str() {
-            "contact_email" => parsed.email = true,
-            "contact_phone" => parsed.phone = true,
-            "api_keys" => parsed.keys = true,
-            "iban" => parsed.structured = parsed.structured.with(pii_impl::StructuredRule::Iban),
-            "credit_card" => {
-                parsed.structured = parsed.structured.with(pii_impl::StructuredRule::CreditCard);
-            }
-            "us_ssn" => parsed.structured = parsed.structured.with(pii_impl::StructuredRule::UsSsn),
-            "ipv4" => parsed.structured = parsed.structured.with(pii_impl::StructuredRule::Ipv4),
-            _ => {
-                let accepted = pii_impl::PII_RULES_ALL_NAMES
-                    .iter()
-                    .map(|n| format!("'{n}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(PyValueError::new_err(format!(
-                    "rules must be one of ({accepted}), not {name:?}"
-                )));
-            }
-        }
+        let Some(rule) = pii_impl::rules_from_name(name) else {
+            let accepted = pii_impl::PII_RULES_ALL_NAMES
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PyValueError::new_err(format!(
+                "rules must be one of ({accepted}), not {name:?}"
+            )));
+        };
+        parsed = parsed.merge(rule);
     }
     Ok(parsed)
 }
@@ -108,19 +66,17 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u32>
     }
     let mut mask = 0u32;
     for name in &names {
-        match KeyFamily::ALL.iter().find(|f| f.name() == name.as_str()) {
-            Some(f) => mask |= f.bit(),
-            None => {
-                let accepted = pii_impl::KEY_FAMILY_NAMES
-                    .iter()
-                    .map(|n| format!("'{n}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(PyValueError::new_err(format!(
-                    "families must be one of ({accepted}), not {name:?}"
-                )));
-            }
-        }
+        let Some(bit) = KeyFamily::mask_from_name(name) else {
+            let accepted = pii_impl::KEY_FAMILY_NAMES
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PyValueError::new_err(format!(
+                "families must be one of ({accepted}), not {name:?}"
+            )));
+        };
+        mask |= bit;
     }
     Ok(mask)
 }
@@ -211,8 +167,8 @@ pub fn scrub_pii(
     overflow_replacement: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     let max_input_chars = extract_max_input_chars_index(py, max_input_chars)?;
-    // The list params extract through the bounded manual walk
-    // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
+    // The list params extract through the shared bounded walk
+    // ([`bounded_str_vec`]): pyo3's `Option<Vec<String>>` sizing from a
     // lying `__len__` was the uncatchable capacity-overflow class.
     let rules = match rules {
         None => None,

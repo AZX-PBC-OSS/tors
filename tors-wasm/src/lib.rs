@@ -107,6 +107,16 @@ pub fn log_rules_all_json() -> Result<String, String> {
     js(core::log_rules_all_json())
 }
 
+/// Forward to `core::parity_tables_json`.
+///
+/// Internal parity hook, not part of the package's typed surface: the JavaScript
+/// suite reaches it through the compiled module directly and compares every
+/// published preset, salt tag, and closed vocabulary against it.
+#[wasm_bindgen]
+pub fn parity_tables_json() -> Result<String, String> {
+    js(core::parity_tables_json())
+}
+
 /// Forward to [`core::scrub_log_text_with_limit`], extracting `max_input_chars`
 /// as a raw JS number for the core to validate after the rule selection.
 #[wasm_bindgen]

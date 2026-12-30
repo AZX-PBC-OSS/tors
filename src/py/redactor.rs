@@ -36,7 +36,10 @@
 //! a lying `__len__` sequence all fail closed with `ValueError`/`TypeError`
 //! before a single byte of text is scanned — a typo in a redaction config
 //! is a missing redaction, so silence is the one answer this boundary never
-//! gives.
+//! gives. This Python mapping and the portable JSON document compiled by
+//! `tors-wasm` are thin frontends over the shared `RuleSpec` schema: both
+//! enforce the same [`MAX_BINDING_INTEGER`] parser ceiling and leave the
+//! engine's narrower per-field semantic caps to compile time.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -51,15 +54,17 @@ use crate::py::_borrow::{
     extract_optional_usize, extract_usize, quoted_names,
 };
 use crate::py::_limit::{
-    extract_max_input_chars, over_input_cap, parse_key_limit_policy, parse_limit_policy,
-    refuse_input_limit, refuse_report_limit_pre_borrow, value_error, with_refused_kind,
+    check_binding_ceiling, extract_max_input_chars, over_input_cap, parse_key_limit_policy,
+    parse_limit_policy, refuse_input_limit, refuse_report_limit_pre_borrow, value_error,
+    with_refused_kind,
 };
 use crate::py::build_list_chunked;
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyCaseFold, KeyMatch,
-    KeyMatcherOptions, KeyMode, LimitedKeyMatcher, MAX_ROUNDS, MAX_RULES, MAX_SEGMENTS, QuoteMode,
-    RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    KeyMatcherOptions, KeyMode, LimitedKeyMatcher, MAX_BINDING_INTEGER, MAX_ROUNDS, MAX_RULES,
+    MAX_SEGMENTS, QuoteMode, REPLACE_MODE_NAMES, RULE_KIND_NAMES, RedactTarget, Replace, RuleSpec,
+    RuleSpecKind, SEGMENT_KIND_NAMES, Seg, Validator,
 };
 
 fn extract_i64(value: &Bound<'_, PyAny>, key: &str, what: Option<&str>) -> PyResult<i64> {
@@ -358,7 +363,8 @@ fn parse_seg(obj: &Bound<'_, PyAny>, remaining: &mut usize) -> PyResult<Seg> {
         }
         other => {
             return Err(PyValueError::new_err(format!(
-                "segment kind must be one of ('literal', 'run', 'delimited', 'repeat'), not {other:?}"
+                "segment kind must be one of ({}), not {other:?}",
+                quoted_names(SEGMENT_KIND_NAMES)
             )));
         }
     };
@@ -372,8 +378,19 @@ fn required_int(fields: &mut Fields<'_>, key: &str, what: &str) -> PyResult<i64>
 }
 
 fn to_usize(value: i64, key: &str) -> PyResult<usize> {
-    usize::try_from(value)
-        .map_err(|_| PyValueError::new_err(format!("{key} must be a non-negative int")))
+    if value < 0 {
+        return Err(PyValueError::new_err(format!(
+            "{key} must be a non-negative int"
+        )));
+    }
+    let value = usize::try_from(value)
+        .map_err(|_| PyValueError::new_err(format!("{key} is out of range")))?;
+    if value > MAX_BINDING_INTEGER {
+        return Err(PyValueError::new_err(format!(
+            "{key} must be an integer in 0..={MAX_BINDING_INTEGER}, got {value}"
+        )));
+    }
+    Ok(value)
 }
 
 fn to_optional_usize(value: Option<i64>, key: &str) -> PyResult<Option<usize>> {
@@ -411,7 +428,8 @@ fn parse_replace(obj: &Bound<'_, PyAny>) -> PyResult<Replace> {
         }
         other => {
             return Err(PyValueError::new_err(format!(
-                "replace mode must be one of ('literal', 'template', 'token', 'drop', 'mask_capture'), not {other:?}"
+                "replace mode must be one of ({}), not {other:?}",
+                quoted_names(REPLACE_MODE_NAMES)
             )));
         }
     };
@@ -642,7 +660,8 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
         },
         other => {
             return Err(PyValueError::new_err(format!(
-                "kind must be one of ('builtin', 'prefix', 'segment', 'context', 'kv', 'literals', 'url'), not {other:?}"
+                "kind must be one of ({}), not {other:?}",
+                quoted_names(RULE_KIND_NAMES)
             )));
         }
     };
@@ -677,6 +696,19 @@ fn parse_rules(rules: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<
 
 // --- the exports -----------------------------------------------------------
 
+/// `max_chars` for the folded scan methods: a non-negative integer within the
+/// shared binding-parser ceiling (`0..=u32::MAX`).
+fn extract_fold_max_chars(
+    py: Python<'_>,
+    max_chars: Option<Bound<'_, PyAny>>,
+) -> PyResult<Option<usize>> {
+    let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
+        .map_err(|err| with_refused_kind(py, err))?;
+    max_chars
+        .map(|value| check_binding_ceiling(py, value, "max_chars"))
+        .transpose()
+}
+
 /// `max_rounds`: how many value-changing rounds one scan may run.
 ///
 /// The parameter is declared with `from_py_with` so the signature keeps the
@@ -691,6 +723,7 @@ fn extract_max_rounds(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     let py = value.py();
     let rounds = extract_usize(value, "max_rounds", UsizeFloor::NonNegative)
         .map_err(|err| with_refused_kind(py, err))?;
+    let rounds = check_binding_ceiling(py, rounds, "max_rounds")?;
     if !(1..=MAX_ROUNDS).contains(&rounds) {
         return Err(with_refused_kind(
             py,
@@ -748,6 +781,9 @@ impl CompiledRedactor {
     ) -> PyResult<Self> {
         let max_spans = extract_optional_usize(max_spans, "max_spans", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
+        let max_spans = max_spans
+            .map(|value| check_binding_ceiling(py, value, "max_spans"))
+            .transpose()?;
         let max_input_chars = extract_max_input_chars(py, max_input_chars)?;
         let limit_policy = parse_limit_policy(py, on_limit_exceeded, overflow_replacement)?;
         let default_replace = match default_replace {
@@ -900,8 +936,7 @@ impl CompiledRedactor {
     ) -> PyResult<Py<PyAny>> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
-        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
-            .map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_fold_max_chars(py, max_chars)?;
         if let Some(out) = self.scrub_overflow(py, &text)? {
             return Ok(out);
         }
@@ -931,8 +966,7 @@ impl CompiledRedactor {
     ) -> PyResult<bool> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
-        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
-            .map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_fold_max_chars(py, max_chars)?;
         if let Some(answer) = self.contains_overflow(py, &text)? {
             return Ok(answer);
         }
@@ -967,8 +1001,7 @@ impl CompiledRedactor {
     ) -> PyResult<Vec<&str>> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
-        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
-            .map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_fold_max_chars(py, max_chars)?;
         self.refuse_overflow(py, &text)?;
         let view = borrow_str_surrogate_safe(&text)?;
         py.detach(|| {
@@ -1025,8 +1058,7 @@ impl CompiledRedactor {
     ) -> PyResult<Py<PyList>> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
-        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
-            .map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_fold_max_chars(py, max_chars)?;
         self.refuse_overflow(py, &text)?;
         let view = borrow_str_surrogate_safe(&text)?;
         let spans = py

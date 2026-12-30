@@ -26,7 +26,10 @@ use serde_json::Value;
 use tors::controls_impl::{self, ControlMode, ControlReplacement, ControlScrubOptions};
 use tors::fold_impl::{self, FoldError, FoldMode, FoldOptions, FoldOptionsError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
-use tors::redactor_impl::{KeyMatcherLimitPolicy, LimitPolicy, RedactorError, RedactorErrorKind};
+use tors::redactor_impl::{
+    self, KeyMatcherLimitPolicy, LIMIT_POLICY_NAMES, LimitPolicy, MAX_BINDING_INTEGER,
+    RedactorError, RedactorErrorKind,
+};
 use tors::scrub_impl::{self, RuleSet};
 use tors::secret_impl::{self, SecretKind, SecretRules};
 
@@ -137,31 +140,15 @@ fn parse_pii_rules(rules_json: Option<&str>) -> Result<PiiRules, CoreError> {
     let Some(raw) = rules_json else {
         return Ok(PiiRules::BOTH);
     };
-    let mut rules = PiiRules {
-        email: false,
-        phone: false,
-        keys: false,
-        key_families: pii_impl::KEY_FAMILY_MASK_ALL,
-        structured: pii_impl::StructuredRules::NONE,
-    };
+    let mut rules = PiiRules::NONE;
     for name in parse_json::<Vec<String>>("rules_json", raw)? {
-        match name.as_str() {
-            "contact_email" => rules.email = true,
-            "contact_phone" => rules.phone = true,
-            "api_keys" => rules.keys = true,
-            other => {
-                let rule = StructuredRule::ALL
-                    .iter()
-                    .find(|rule| rule.name() == other)
-                    .ok_or_else(|| {
-                        CoreError::invalid_rule(format!(
-                            "rules_json: unknown PII rule {other:?}; expected one of ({})",
-                            accepted(&pii_impl::PII_RULES_ALL_NAMES)
-                        ))
-                    })?;
-                rules.structured = rules.structured.with(*rule);
-            }
-        }
+        let rule = pii_impl::rules_from_name(&name).ok_or_else(|| {
+            CoreError::invalid_rule(format!(
+                "rules_json: unknown PII rule {name:?}; expected one of ({})",
+                accepted(&pii_impl::PII_RULES_ALL_NAMES)
+            ))
+        })?;
+        rules = rules.merge(rule);
     }
     Ok(rules)
 }
@@ -180,17 +167,13 @@ fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
     }
     let mut mask = 0u32;
     for name in &names {
-        // Bit i is `KeyFamily::ALL[i]`, matching `KEY_FAMILY_NAMES`.
-        let family = pii_impl::KEY_FAMILY_NAMES
-            .iter()
-            .position(|known| known == name)
-            .ok_or_else(|| {
-                CoreError::invalid_rule(format!(
-                    "families_json: unknown key family {name:?}; expected one of ({})",
-                    accepted(&pii_impl::KEY_FAMILY_NAMES)
-                ))
-            })?;
-        mask |= 1u32 << family;
+        let bit = KeyFamily::mask_from_name(name).ok_or_else(|| {
+            CoreError::invalid_rule(format!(
+                "families_json: unknown key family {name:?}; expected one of ({})",
+                accepted(&pii_impl::KEY_FAMILY_NAMES)
+            ))
+        })?;
+        mask |= bit;
     }
     Ok(mask)
 }
@@ -316,10 +299,13 @@ fn validate_limit(raw: Option<f64>, name: &str) -> Result<Option<usize>, CoreErr
     let Some(value) = raw else {
         return Ok(None);
     };
-    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > f64::from(u32::MAX) {
+    if !value.is_finite()
+        || value < 0.0
+        || value.fract() != 0.0
+        || value > MAX_BINDING_INTEGER as f64
+    {
         return Err(CoreError::invalid_argument(format!(
-            "{name} must be a non-negative integer no greater than {}, got {value}",
-            u32::MAX
+            "{name} must be a non-negative integer no greater than {MAX_BINDING_INTEGER}, got {value}"
         )));
     }
     Ok(Some(value as usize))
@@ -352,10 +338,17 @@ pub(crate) fn parse_limit_policy(
         "redact" => Ok(LimitPolicy::Redact(
             overflow_replacement.unwrap_or("***").to_owned(),
         )),
-        other => Err(CoreError::new(
-            code,
-            format!("on_limit_exceeded must be one of (\"throw\", \"redact\"), not {other:?}"),
-        )),
+        other => {
+            let names = LIMIT_POLICY_NAMES
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(CoreError::new(
+                code,
+                format!("on_limit_exceeded must be one of ({names}), not {other:?}"),
+            ))
+        }
     }
 }
 
@@ -846,4 +839,91 @@ pub(crate) fn auth_header_schemes_json() -> Result<String, CoreError> {
 /// TypeScript mirror cannot drift from the crate's registry without a failure.
 pub(crate) fn log_rules_all_json() -> Result<String, CoreError> {
     json_of(&scrub_impl::LOG_RULES_ALL_NAMES)
+}
+
+/// The authoritative preset arrays, default salts, and closed vocabularies
+/// every JavaScript constant and TypeScript literal union mirrors.
+#[derive(Serialize)]
+struct ParityTables {
+    log_rules_default: Vec<&'static str>,
+    log_rules_all: Vec<&'static str>,
+    auth_header_schemes: Vec<&'static str>,
+    secret_rules_default: Vec<&'static str>,
+    secret_rules_all: Vec<&'static str>,
+    pii_rules_default: Vec<&'static str>,
+    pii_rules_structured: Vec<&'static str>,
+    pii_rules_all: Vec<&'static str>,
+    redactor_default_salt: &'static str,
+    secrets_default_salt: &'static str,
+    pii_default_salt: &'static str,
+    charset_names: Vec<&'static str>,
+    boundary_names: Vec<&'static str>,
+    validator_names: Vec<&'static str>,
+    key_match_names: Vec<&'static str>,
+    anchor_names: Vec<&'static str>,
+    quote_mode_names: Vec<&'static str>,
+    redact_target_names: Vec<&'static str>,
+    key_case_fold_names: Vec<&'static str>,
+    builtin_presets: BTreeMap<&'static str, Vec<&'static str>>,
+    limit_policy_names: Vec<&'static str>,
+    key_matcher_limit_policy_names: Vec<&'static str>,
+    strip_mode_names: Vec<&'static str>,
+    control_mode_names: Vec<&'static str>,
+    control_replacement_names: Vec<&'static str>,
+    fold_mode_names: Vec<&'static str>,
+    fold_with_offsets_mode_names: Vec<&'static str>,
+    segment_kind_names: Vec<&'static str>,
+    rule_kind_names: Vec<&'static str>,
+    replace_mode_names: Vec<&'static str>,
+}
+
+/// Every preset, salt tag, and closed vocabulary the JavaScript package
+/// publishes, as one JSON document of the crate's authoritative tables.
+///
+/// Internal parity hook rather than package surface: the JavaScript suite
+/// compares every published constant and closed-vocabulary table against this
+/// document, so the TypeScript mirrors cannot drift from Rust.
+pub(crate) fn parity_tables_json() -> Result<String, CoreError> {
+    let mut builtin_presets: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
+    for spec in redactor_impl::BuiltinRule::PRESET_SPECS {
+        if let Some((namespace, name)) = spec.split_once(':') {
+            let names = builtin_presets.entry(namespace).or_default();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let tables = ParityTables {
+        log_rules_default: scrub_impl::LOG_RULES_DEFAULT_NAMES.to_vec(),
+        log_rules_all: scrub_impl::LOG_RULES_ALL_NAMES.to_vec(),
+        auth_header_schemes: scrub_impl::AUTH_HEADER_SCHEMES.to_vec(),
+        secret_rules_default: secret_impl::SECRET_RULES_DEFAULT_NAMES.to_vec(),
+        secret_rules_all: secret_impl::SECRET_RULE_NAMES.to_vec(),
+        pii_rules_default: pii_impl::PII_RULES_DEFAULT_NAMES.to_vec(),
+        pii_rules_structured: pii_impl::PII_RULES_STRUCTURED_NAMES.to_vec(),
+        pii_rules_all: pii_impl::PII_RULES_ALL_NAMES.to_vec(),
+        redactor_default_salt: redactor_impl::REDACTOR_DEFAULT_SALT,
+        secrets_default_salt: secret_impl::SECRETS_DEFAULT_SALT,
+        pii_default_salt: pii_impl::DEFAULT_SALT,
+        charset_names: redactor_impl::Charset::NAMES.to_vec(),
+        boundary_names: redactor_impl::Boundary::NAMES.to_vec(),
+        validator_names: redactor_impl::Validator::NAMES.to_vec(),
+        key_match_names: redactor_impl::KeyMatch::NAMES.to_vec(),
+        anchor_names: redactor_impl::Anchor::NAMES.to_vec(),
+        quote_mode_names: redactor_impl::QuoteMode::NAMES.to_vec(),
+        redact_target_names: redactor_impl::RedactTarget::NAMES.to_vec(),
+        key_case_fold_names: redactor_impl::KeyCaseFold::NAMES.to_vec(),
+        builtin_presets,
+        limit_policy_names: redactor_impl::LIMIT_POLICY_NAMES.to_vec(),
+        key_matcher_limit_policy_names: redactor_impl::KeyMatcherLimitPolicy::NAMES.to_vec(),
+        strip_mode_names: fold_impl::STRIP_MODE_NAMES.to_vec(),
+        control_mode_names: controls_impl::CONTROL_MODE_NAMES.to_vec(),
+        control_replacement_names: controls_impl::CONTROL_REPLACEMENT_NAMES.to_vec(),
+        fold_mode_names: fold_impl::MODE_NAMES.to_vec(),
+        fold_with_offsets_mode_names: fold_impl::FOLD_MODE_NAMES.to_vec(),
+        segment_kind_names: redactor_impl::SEGMENT_KIND_NAMES.to_vec(),
+        rule_kind_names: redactor_impl::RULE_KIND_NAMES.to_vec(),
+        replace_mode_names: redactor_impl::REPLACE_MODE_NAMES.to_vec(),
+    };
+    json_of(&tables)
 }

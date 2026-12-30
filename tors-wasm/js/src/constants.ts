@@ -7,10 +7,10 @@
  * from here.
  *
  * Each rule list mirrors the Rust preset the module applies: the test suite exercises
- * every listed rule family and compares scrubbing through each constant against
- * scrubbing through the module's own preset (add a sample for any new Rust rule
- * family when extending these lists). Both `LOG_RULES_ALL` and `AUTH_HEADER_SCHEMES`
- * have runtime parity checks against the compiled module. `x-release-please-version`
+ * every listed rule family, compares scrubbing through each constant against
+ * scrubbing through the module's own preset, and compares every preset list and salt
+ * tag here against the compiled module's authoritative tables (add a sample for any
+ * new Rust rule family when extending these lists). `x-release-please-version`
  * is the marker the release tooling bumps in lockstep with `package.json` and the crate.
  */
 

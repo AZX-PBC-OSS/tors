@@ -6,6 +6,8 @@
  * span names, for ASCII, BMP multibyte and astral text alike.
  */
 
+export type { KeyMatcherLimitExceededAction, LimitExceededAction } from "./vocabulary.js";
+
 /** One redaction: what fired, and the UTF-16 span it replaced in the input. */
 export interface RedactorSpan {
   /** The rule or kind that fired, such as `aws_access_key` or `api_keys:aws`. */
@@ -30,16 +32,6 @@ export interface SpanObject {
 
 /** A span `unfoldSpans` reads: a report span, an object span, or a coordinate pair. */
 export type SpanInput = RedactorSpan | SpanObject | SpanCoordinates;
-
-/** What a scan past a limit does: refuse, or answer fail-closed. */
-export type LimitExceededAction = "throw" | "redact";
-
-/**
- * What a compiled key matcher answers for a key past its input cap: refuse, or fail
- * closed. `"match"` fails closed for `isSensitive` only; `matchingKey` still refuses,
- * because a matched key name cannot be fabricated from a key nobody scanned.
- */
-export type KeyMatcherLimitExceededAction = "throw" | "match";
 
 /** `scrubSecretsReport`'s answer: the scrubbed text, what fired, and where. */
 export interface SecretReport {

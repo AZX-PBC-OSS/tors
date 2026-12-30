@@ -21,38 +21,9 @@ import {
 } from "./errors.js";
 import { loneSurrogateScalarIndices } from "./surrogates.js";
 import type { FoldedText, SpanInput } from "./types.js";
+import type { FoldWithOffsetsMode } from "./vocabulary.js";
 import { translated, wasmModule } from "./wasm.js";
-
-/**
- * A mode `foldWithOffsets` folds under.
- *
- * `nfkc_invisible`, `nfkc_default_ignorable`, and `nfkc_renderless` normalize each scalar
- * to NFKC: `nfkc_invisible` drops the `minimal` set, `nfkc_default_ignorable` drops the
- * Unicode `Default_Ignorable_Code_Point` ranges while preserving ASCII whitespace and
- * controls, and `nfkc_renderless` drops everything that renders nothing plus literal
- * `U+FFFD` and folds the Turkish dotted/dotless I to `i`. The four table modes only delete
- * scalars.
- */
-export type FoldMode =
-  | "nfkc_invisible"
-  | "nfkc_default_ignorable"
-  | "nfkc_renderless"
-  | "ascii_printable"
-  | "default_ignorable"
-  | "minimal"
-  | "renderless";
-
-/**
- * The modes {@link foldWithOffsets} accepts: {@link FoldMode} plus `compact_alnum`.
- *
- * `compact_alnum` is a separate non-normalizing search mode that keeps only Unicode
- * letters and decimal digits, dropping punctuation, whitespace, marks, and other numbers.
- * It performs no NFKC normalization (fullwidth `ＡＢＣ` stays fullwidth and `Nl` Roman
- * numerals like `Ⅰ` are dropped rather than normalized). Because deleting punctuation has
- * no meaning for the redactor's folded lanes, it is not part of {@link FoldMode}. Every
- * `FoldMode` value is a valid `FoldWithOffsetsMode`.
- */
-export type FoldWithOffsetsMode = FoldMode | "compact_alnum";
+export type { FoldMode, FoldWithOffsetsMode } from "./vocabulary.js";
 
 /**
  * The options form of {@link foldWithOffsets}.

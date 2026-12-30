@@ -255,8 +255,17 @@ pub use crate::key_matcher_impl::{
     CompiledKeyMatcher, KeyCaseFold, KeyMatcherLimitPolicy, KeyMatcherOptions, KeyMode,
     LimitedKeyMatcher, MAX_KEY_MATCHER_BYTES, MAX_KEY_MATCHER_KEYS,
 };
-pub use crate::limit_impl::LimitPolicy;
+pub use crate::limit_impl::{LIMIT_POLICY_NAMES, LimitPolicy, MAX_BINDING_INTEGER};
 pub use crate::redactor_error::{MAX_SPEC_BYTES, RedactorError, RedactorErrorKind};
+
+/// The `rule` schema's `kind` discriminants, in documentation order.
+pub const RULE_KIND_NAMES: &[&str] = &[
+    "builtin", "prefix", "segment", "context", "kv", "literals", "url",
+];
+/// The `segment` schema's `kind` discriminants, in documentation order.
+pub const SEGMENT_KIND_NAMES: &[&str] = &["literal", "run", "delimited", "repeat"];
+/// The `replace` descriptor's `mode` discriminants, in documentation order.
+pub const REPLACE_MODE_NAMES: &[&str] = &["literal", "template", "token", "drop", "mask_capture"];
 
 /// The `Replace.token` domain-separation salt `salt=None` resolves to: a
 /// distinct tag from every other tors surface's digest, so a compiled

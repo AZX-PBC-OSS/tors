@@ -1931,6 +1931,141 @@ test("the limit options are validated fail-closed at compile time", () => {
   );
 });
 
+test("portable spec integers share the u32::MAX parser ceiling across fields", () => {
+  const ceiling = 2 ** 32 - 1;
+  const over = ceiling + 1;
+  const prefix = (value) => ({
+    kind: "prefix",
+    name: "x",
+    prefixes: ["sk-"],
+    min_tail: 1,
+    max_tail: value,
+  });
+  const runMin = (value) => ({
+    kind: "segment",
+    name: "x",
+    segments: [{ kind: "run", charset: "digits", min: value }],
+  });
+  const delimitedMaxPartLen = (value) => ({
+    kind: "segment",
+    name: "x",
+    segments: [
+      {
+        kind: "delimited",
+        delim: "/",
+        charset: "digits",
+        min_part_len: 1,
+        max_part_len: value,
+      },
+    ],
+  });
+
+  for (const rule of [prefix(ceiling), runMin(ceiling), delimitedMaxPartLen(ceiling)]) {
+    withHandle(CompiledRedactor.fromJson(JSON.stringify({ rules: [rule] })), (redactor) => {
+      assert.equal(redactor.scrub("unchanged"), "unchanged");
+    });
+  }
+  for (const [field, rule] of [
+    ["max_tail", prefix(over)],
+    ["min", runMin(over)],
+    ["max_part_len", delimitedMaxPartLen(over)],
+  ]) {
+    const error = refused("invalid_spec", () =>
+      CompiledRedactor.fromJson(JSON.stringify({ rules: [rule] })),
+    );
+    assert.ok(
+      error.message.includes(`${field} must be an integer in 0..=${ceiling}`),
+      error.message,
+    );
+  }
+
+  withHandle(
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [], max_spans: ceiling, max_input_chars: ceiling }),
+    ),
+    (redactor) => {
+      assert.equal(redactor.scrub("ok"), "ok");
+    },
+  );
+  for (const spec of [
+    { rules: [], max_spans: over },
+    { rules: [], max_input_chars: over },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromJson(JSON.stringify(spec)));
+  }
+
+  const narrow = [
+    [
+      "max_sep_bytes",
+      (value) => ({
+        kind: "context",
+        name: "x",
+        phrases: ["id"],
+        value_segments: [{ kind: "run", charset: "digits", min: 1 }],
+        max_sep_bytes: value,
+      }),
+      "max_sep_bytes must be in 1..=32",
+    ],
+    [
+      "max",
+      (value) => ({
+        kind: "segment",
+        name: "x",
+        segments: [
+          {
+            kind: "repeat",
+            item: { kind: "literal", value: "a" },
+            min: 1,
+            max: value,
+          },
+        ],
+      }),
+      "repeat max must be in 1..=16",
+    ],
+    [
+      "min",
+      (value) => ({
+        kind: "segment",
+        name: "x",
+        segments: [
+          {
+            kind: "repeat",
+            item: { kind: "literal", value: "a" },
+            min: value,
+            max: 1,
+          },
+        ],
+      }),
+      "repeat min must be <= max",
+    ],
+  ];
+  for (const [field, build, semantic] of narrow) {
+    const semanticError = refused("invalid_spec", () =>
+      CompiledRedactor.fromJson(JSON.stringify({ rules: [build(ceiling)] })),
+    );
+    assert.ok(semanticError.message.includes(semantic), semanticError.message);
+    const parserError = refused("invalid_spec", () =>
+      CompiledRedactor.fromJson(JSON.stringify({ rules: [build(over)] })),
+    );
+    assert.ok(
+      parserError.message.includes(`${field} must be an integer in 0..=${ceiling}`),
+      parserError.message,
+    );
+  }
+
+  const rounds = refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], max_rounds: ceiling })),
+  );
+  assert.ok(rounds.message.includes("max_rounds must be in 1..=32"), rounds.message);
+  const roundsOver = refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], max_rounds: over })),
+  );
+  assert.ok(
+    roundsOver.message.includes(`max_rounds must be an integer in 0..=${ceiling}`),
+    roundsOver.message,
+  );
+});
+
 test("findSpansFolded reports exact UTF-16 spans in both overlap modes", () => {
   const rules = [
     {

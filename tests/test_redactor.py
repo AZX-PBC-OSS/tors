@@ -6111,6 +6111,151 @@ def test_max_rounds_is_validated_at_compile_time() -> None:
             tors.CompiledRedactor([], max_rounds=refused_value)  # type: ignore[arg-type]
 
 
+def test_spec_integer_parser_ceiling_is_u32_max_with_narrow_semantic_caps() -> None:
+    ceiling = 2**32 - 1
+    over = ceiling + 1
+
+    def prefix(**fields: object) -> dict[str, object]:
+        return {
+            "kind": "prefix",
+            "name": "x",
+            "prefixes": ["sk-"],
+            "min_tail": 1,
+            **fields,
+        }
+
+    def segment(segment_field: dict[str, object]) -> dict[str, object]:
+        return {"kind": "segment", "name": "x", "segments": [segment_field]}
+
+    parser_bounded = [
+        ("min_tail", lambda value: prefix(min_tail=value)),
+        ("max_tail", lambda value: prefix(max_tail=value)),
+        (
+            "min",
+            lambda value: segment(
+                {"kind": "run", "charset": "digits", "min": value}
+            ),
+        ),
+        (
+            "max",
+            lambda value: segment(
+                {"kind": "run", "charset": "digits", "min": 1, "max": value}
+            ),
+        ),
+        (
+            "min_parts",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_parts": value,
+                }
+            ),
+        ),
+        (
+            "max_parts",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_parts": 1,
+                    "max_parts": value,
+                }
+            ),
+        ),
+        (
+            "min_part_len",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_part_len": value,
+                }
+            ),
+        ),
+        (
+            "max_part_len",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_part_len": 1,
+                    "max_part_len": value,
+                }
+            ),
+        ),
+    ]
+    for field, build in parser_bounded:
+        tors.CompiledRedactor([build(ceiling)])
+        with pytest.raises(ValueError, match=field) as refused:
+            tors.CompiledRedactor([build(over)])
+        assert getattr(refused.value, "kind", None) == "refused"
+        assert f"{field} must be an integer in 0..={ceiling}" in str(refused.value)
+
+    for field, build, semantic in [
+        (
+            "max_sep_bytes",
+            lambda value: {
+                "kind": "context",
+                "name": "x",
+                "phrases": ["id"],
+                "value_segments": [{"kind": "run", "charset": "digits", "min": 1}],
+                "max_sep_bytes": value,
+            },
+            "max_sep_bytes must be in 1..=32",
+        ),
+        (
+            "max",
+            lambda value: segment(
+                {
+                    "kind": "repeat",
+                    "item": {"kind": "literal", "value": "a"},
+                    "min": 1,
+                    "max": value,
+                }
+            ),
+            "repeat max must be in 1..=16",
+        ),
+        (
+            "min",
+            lambda value: segment(
+                {
+                    "kind": "repeat",
+                    "item": {"kind": "literal", "value": "a"},
+                    "min": value,
+                    "max": 1,
+                }
+            ),
+            "repeat min must be <= max",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=semantic) as semantic_refusal:
+            tors.CompiledRedactor([build(ceiling)])
+        assert getattr(semantic_refusal.value, "kind", None) == "refused"
+        with pytest.raises(ValueError, match=field) as parser_refusal:
+            tors.CompiledRedactor([build(over)])
+        assert getattr(parser_refusal.value, "kind", None) == "refused"
+        assert f"{field} must be an integer in 0..={ceiling}" in str(parser_refusal.value)
+
+    with pytest.raises(ValueError, match="max_rounds must be in 1..=32") as semantic_rounds:
+        tors.CompiledRedactor([], max_rounds=ceiling)
+    assert getattr(semantic_rounds.value, "kind", None) == "refused"
+    with pytest.raises(ValueError, match="max_rounds must be an integer in 0..=") as rounds:
+        tors.CompiledRedactor([], max_rounds=over)
+    assert getattr(rounds.value, "kind", None) == "refused"
+
+    for field in ("max_spans", "max_input_chars"):
+        tors.CompiledRedactor([], **{field: ceiling})
+        expected = f"{field} must be an integer in 0..={ceiling}"
+        with pytest.raises(ValueError, match=expected) as refused:
+            tors.CompiledRedactor([], **{field: over})
+        assert getattr(refused.value, "kind", None) == "refused"
+
+
 def test_one_round_is_the_single_pass_every_earlier_release_shipped() -> None:
     doubled = [_rewrite("double", 0, "a", "aa")]
     assert tors.CompiledRedactor(doubled).scrub("a") == "aa"
@@ -10295,6 +10440,13 @@ def test_redactor_budgets_and_error_kinds() -> None:
     with pytest.raises(ValueError, match="max_chars") as exc_huge_chars:
         redactor.scrub_folded("sk-aaaa", max_chars=2**100)
     assert getattr(exc_huge_chars.value, "kind", None) == "refused"
+
+    rule_free = tors.CompiledRedactor([])
+    assert rule_free.scrub_folded("sk-aaaa", max_chars=2**32 - 1) == "sk-aaaa"
+    with pytest.raises(ValueError) as exc_ceiling_chars:
+        rule_free.scrub_folded("sk-aaaa", max_chars=2**32)
+    assert "max_chars must be an integer in 0..=4294967295" in str(exc_ceiling_chars.value)
+    assert getattr(exc_ceiling_chars.value, "kind", None) == "refused"
 
     with pytest.raises(ValueError, match="max_chars") as exc_char_limit:
         redactor.scrub_folded("sk-aaaa", max_chars=2)
