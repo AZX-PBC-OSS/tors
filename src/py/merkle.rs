@@ -27,13 +27,13 @@ pub fn merkle_root(py: Python<'_>, chunks: Bound<'_, PyList>) -> PyResult<String
 
 /// `tors.merkle_diff(chunks_a: list[bytes], chunks_b: list[bytes]) ->
 /// list[int]`: indices where `chunks_a[i] != chunks_b[i]`, comparing chunk
-/// digests rather than raw contents (each chunk is hashed once regardless of
-/// size; the comparison itself is a fixed 32-byte cost per index). Every
-/// index at or beyond the shorter list's length is reported. Two empty lists
+/// bytes directly (a byte-equal chunk pair is settled by a single memcmp
+/// and never hashed; the diff runs with no hashing at all). Every index
+/// at or beyond the shorter list's length is reported. Two empty lists
 /// diff to `[]`. Argument contract matches `merkle_root`'s.
 ///
-/// GIL model: both list walks happen under the GIL; the whole hash-and-scan
-/// runs under one `py.detach`.
+/// GIL model: both list walks happen under the GIL; the whole byte
+/// comparison runs under one `py.detach`.
 #[pyfunction]
 pub fn merkle_diff(
     py: Python<'_>,

@@ -128,8 +128,9 @@ class TestScoring:
             assert any(term in body for term in terms), snippet
 
     def test_final_sigma_matches_per_character_fold(self) -> None:
-        # Greek Final_Sigma discriminates the fold POLICY. ``grounding_impl::fold``
-        # lowers each character independently, so the query "ΑΣ" folds to "ασ"
+        # Greek Final_Sigma discriminates the fold POLICY. The shared matching
+        # fold (``matching_fold_impl::matching_fold``) lowers each character
+        # independently, so the query "ΑΣ" folds to "ασ"
         # and matches the text. The contextual ``str::to_lowercase`` rule a
         # regression would reintroduce folds it to "ας" instead and returns no
         # snippet at all.

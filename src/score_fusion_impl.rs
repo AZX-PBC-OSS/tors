@@ -98,6 +98,8 @@
 //! `0.0`-score pair included, ordered last, ties by first appearance
 //! -- the same underflow-emission policy weighted `rank_fuse` pins.
 
+use crate::fusion_table::FusionTable;
+
 /// The three method spellings, for the binding's `ValueError` (and the
 /// fuzz target's steering).
 pub const SCORE_FUSION_METHODS: [&str; 3] = ["combmnz", "borda", "linear"];
@@ -142,11 +144,11 @@ pub fn parse_fusion_method(name: &str) -> Result<FusionMethod, String> {
 /// before handing the slice over. `k` truncates the output to the top
 /// `k` pairs (`None`: every distinct id).
 ///
-/// The table is sized by the data's own max index (every slot a vote
-/// can land in), and the first_seen filter below drops any slot no
+/// The dense table is sized from the data's own max index (every slot
+/// a vote can land in), and the shared fusion tail drops any slot no
 /// list ever visited (a sparse numbering's gaps), so no separate
-/// distinct-id count is consumed -- the binding's dense numbering
-/// makes one redundant.
+/// distinct-id count is consumed: the binding's dense numbering makes
+/// one redundant.
 ///
 /// Returns one `(index, score)` pair per distinct id any list carried,
 /// sorted by fused score descending, ties broken by earliest first
@@ -163,15 +165,12 @@ pub fn score_fuse(
     weights: Option<&[f64]>,
     k: Option<usize>,
 ) -> Vec<(u32, f64)> {
-    let max_index = lists
-        .iter()
-        .flat_map(|list| list.iter().map(|(i, _)| *i))
-        .max()
-        .map_or(0, |m| m as usize + 1);
-    let mut scores = vec![0.0f64; max_index];
-    let mut counts = vec![0u32; max_index];
-    let mut first_seen = vec![u32::MAX; max_index];
-    let mut seen_count = 0u32;
+    let mut table = FusionTable::sized_for(
+        lists
+            .iter()
+            .flat_map(|list| list.iter().map(|(doc, _)| *doc)),
+    );
+    let mut counts = vec![0u32; table.width()];
     for (list_idx, list) in lists.iter().enumerate() {
         if list.is_empty() {
             continue; // the "this retriever returned nothing" shape
@@ -190,14 +189,9 @@ pub fn score_fuse(
                 // single division is the one rounding step.
                 let n = list.len() as f64;
                 for (position, (doc, _)) in list.iter().enumerate() {
-                    let doc = *doc as usize;
                     let vote = (n - position as f64 - 1.0) / n;
-                    scores[doc] += weight * vote;
-                    counts[doc] += 1;
-                    if first_seen[doc] == u32::MAX {
-                        first_seen[doc] = seen_count;
-                        seen_count += 1;
-                    }
+                    table.vote(*doc, weight * vote);
+                    counts[*doc as usize] += 1;
                 }
             }
             FusionMethod::CombMnz | FusionMethod::Linear => {
@@ -210,7 +204,6 @@ pub fn score_fuse(
                 }
                 let range = max - min;
                 for (doc, score) in list.iter() {
-                    let doc = *doc as usize;
                     let norm = if range == 0.0 {
                         // The zero-range convention: every score equal
                         // (a single-entry list included) is the
@@ -226,12 +219,8 @@ pub fn score_fuse(
                         // the finite arithmetic reports.
                         if num.is_infinite() { 1.0 } else { num / range }
                     };
-                    scores[doc] += weight * norm;
-                    counts[doc] += 1;
-                    if first_seen[doc] == u32::MAX {
-                        first_seen[doc] = seen_count;
-                        seen_count += 1;
-                    }
+                    table.vote(*doc, weight * norm);
+                    counts[*doc as usize] += 1;
                 }
             }
         }
@@ -240,30 +229,11 @@ pub fn score_fuse(
         // The MNZ multiplier: each list's vote of confidence in the
         // doc, applied to the fused CombSUM (per-list counts, one
         // multiply per doc).
-        for (doc, score) in scores.iter_mut().enumerate() {
-            *score *= counts[doc] as f64;
+        for (score, count) in table.scores_mut().iter_mut().zip(&counts) {
+            *score *= *count as f64;
         }
     }
-    let mut ranked: Vec<(u32, f64)> = scores
-        .into_iter()
-        .enumerate()
-        // Emission is the VOTE-EXISTENCE signal (first_seen assigned in
-        // the scoring walk), never score positivity: a 0.0 fused score
-        // (Borda's last place, an underflowed denormal weight) still
-        // emits, ordered last. The filter's remaining job is the one it
-        // always has: a slot the data's max index sized but no list
-        // ever carried (a sparse numbering's gap; unreachable from the
-        // binding, which assigns indices on first sight) is not a
-        // document to emit.
-        .filter(|(i, _)| first_seen[*i] != u32::MAX)
-        .map(|(i, score)| (i as u32, score))
-        .collect();
-    ranked.sort_by(|(a_idx, a_score), (b_idx, b_score)| {
-        b_score
-            .partial_cmp(a_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(first_seen[*a_idx as usize].cmp(&first_seen[*b_idx as usize]))
-    });
+    let mut ranked = table.into_ranked();
     if let Some(k) = k {
         ranked.truncate(k);
     }
@@ -659,15 +629,19 @@ mod tests {
     }
 
     #[test]
-    fn a_loose_n_docs_still_emits_only_carried_indices() {
-        // The filter's surviving job: slots a sparse numbering sized
-        // (here index 5 in a 6-wide table) but no list ever carried
-        // stay unemitted. The binding's dense numbering cannot produce
-        // the gap; the fuzz target's remap can't either -- the shape
-        // is pinned anyway, rank_fuse's own contract.
-        let lists = [vec![(0u32, 1.0), (1u32, 0.5), (2u32, 0.0)]];
-        let fused = score_fuse(&lists, FusionMethod::Linear, None, None);
-        assert_eq!(ids(&fused), vec![0, 1, 2]);
+    fn sparse_index_gaps_stay_unemitted() {
+        // A sparse numbering carries indices 0, 2, and 5: the unvoted
+        // slots its largest index sizes (1, 3, 4) stay unemitted, the
+        // same contract rank_fuse keeps.
+        let lists = [vec![(0u32, 1.0), (2u32, 0.5), (5u32, 0.0)]];
+        for method in [
+            FusionMethod::CombMnz,
+            FusionMethod::Borda,
+            FusionMethod::Linear,
+        ] {
+            let fused = score_fuse(&lists, method, None, None);
+            assert_eq!(ids(&fused), vec![0, 2, 5], "{method:?}");
+        }
     }
 
     #[test]

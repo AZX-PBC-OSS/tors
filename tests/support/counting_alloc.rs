@@ -1,7 +1,7 @@
-//! Thread-local allocation accounting for redaction scaling evidence: a
-//! test-only `GlobalAlloc` wrapper counts only allocations made on the calling
-//! thread while tracking is enabled, so libtest harness and peer-thread
-//! allocations never pollute a measurement.
+//! Thread-local allocation accounting for the `*_alloc_scaling.rs` evidence
+//! tests: a test-only `GlobalAlloc` wrapper counts only allocations made on
+//! the calling thread while tracking is enabled, so libtest harness and
+//! peer-thread allocations never pollute a measurement.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -17,7 +17,7 @@ struct CountingAllocator;
 
 #[expect(
     unsafe_code,
-    reason = "test-only GlobalAlloc wrapper counts allocations for redaction scaling evidence"
+    reason = "test-only GlobalAlloc wrapper counts allocations for allocation scaling evidence"
 )]
 unsafe impl GlobalAlloc for CountingAllocator {
     #[expect(unsafe_code, reason = "GlobalAlloc::alloc contract is unsafe")]

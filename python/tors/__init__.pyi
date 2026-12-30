@@ -3481,8 +3481,9 @@ def dedup_near_dup(
 # (per-item errors keep precedence) and admits one row past the remaining
 # budget to the aggregate guard, so the transient extraction peak is
 # bounded by 67,108,864 + 2 rows.
-# Cost: one pass, O(n * num_perm) band hashing plus pair emission ONLY
-# inside shared buckets (O(output)); memory O(n + pairs).
+# Cost: O(n * num_perm) band hashing plus O(bands * n log n)
+# comparisons to order flat postings, then pair emission ONLY inside shared
+# buckets; memory O(n + pairs).
 #
 # GIL: the signature walk (one int extraction per element) and the bounds
 # validation under the GIL, the whole banding pass under one detach, then

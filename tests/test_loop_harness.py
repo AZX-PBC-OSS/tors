@@ -338,10 +338,11 @@ def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypa
 def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
     monkeypatch,
 ) -> None:
-    """``assert_grows_within`` measures each side with ``min_thread_cpu_ms``
-    for its warmup plus requested samples and judges the ratio with the shared
-    message, while ``assert_growth_within`` judges an already-measured pair:
-    a linear 4x pair passes a 6x gate, and a 10x pair fails with its label."""
+    """``assert_grows_within`` measures the pair with
+    ``min_thread_cpu_pair_ms`` (warmup, calibration, then equal-span samples)
+    and judges the ratio with the shared message, while
+    ``assert_growth_within`` judges an already-measured pair: a linear 4x pair
+    passes a 6x gate, and a 10x pair fails with its label."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
     calls = {"small": 0, "large": 0}
@@ -362,7 +363,8 @@ def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
         claim="the shape regressed",
         samples=2,
     )
-    assert calls == {"small": 3, "large": 3}
+    # Warmup plus calibration draw per side, then 2 samples x 4 repeats of small.
+    assert calls == {"small": 11, "large": 5}
 
     def superlinear_large() -> None:
         clock.cpu += 0.010

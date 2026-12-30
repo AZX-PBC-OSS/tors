@@ -1180,6 +1180,34 @@ class TestDedupOracleDifferential:
             "groups": [[0, 1]],
         }, method
 
+    def test_matching_fold_diverges_from_tokenizer_on_final_sigma_and_nfd(self) -> None:
+        # Near-dup compares through the shared matching fold (per-character
+        # lowercase then NFC), while tf_idf and minhash_signature tokenize
+        # with contextual whole-token lowercase and no NFC. Final_Sigma and
+        # decomposed accents collapse in near-dup but stay distinct tokens
+        # in the tokenizer.
+        cases = [
+            ("ΑΣ", "Ασ", "ας", "ασ"),
+            ("café", "cafe\u0301", "café", "cafe\u0301"),
+        ]
+        for token_a, token_b, expected_a, expected_b in cases:
+            # Three-token texts keep the width-3 shingle set non-empty, so a
+            # fold regression changes the comparison instead of both sets
+            # being empty.
+            near_a, near_b = f"{token_a} x y", f"{token_b} x y"
+            assert tors.shingle_jaccard(near_a, near_b) == 1.0
+            assert tors.shingle_jaccard(near_a, near_b, width=1) == 1.0
+            assert tors.dedup_near_dup(
+                [near_a, near_b], threshold=1.0, method="shingle"
+            ) == {"kept": [0], "dropped": [1], "groups": [[0, 1]]}
+            assert [term for term, _ in tors.tf_idf([token_a])[0]] == [expected_a]
+            assert [term for term, _ in tors.tf_idf([token_b])[0]] == [expected_b]
+            assert tors.minhash_signature(
+                token_a, num_perm=1, shingle_size=1, seed=0
+            ) != tors.minhash_signature(
+                token_b, num_perm=1, shingle_size=1, seed=0
+            )
+
     @pytest.mark.parametrize("method", _METHODS)
     def test_adversarial_corpora_match_the_naive_reference_exactly(self, method: str) -> None:
         corpora = [

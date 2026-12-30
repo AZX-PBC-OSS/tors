@@ -1,6 +1,7 @@
 //! Criterion benches for the content-addressing/dedup cluster:
-//! `merkle_impl::merkle_root`/`merkle_diff` (RFC 6962-style domain-separated
-//! SHA-256 Merkle tree over `list[bytes]` chunks) and `simhash_impl::simhash64`
+//! `merkle_impl::merkle_root` (RFC 6962-style domain-separated SHA-256
+//! Merkle tree over `list[bytes]` chunks), `merkle_impl::merkle_diff`
+//! (direct positional byte comparison), and `simhash_impl::simhash64`
 //! (the 64-bit locality-sensitive fingerprint — near-duplicate detection,
 //! the fuzzy sibling to `finalize`'s exact-hash dedupe gate).
 //!
@@ -8,8 +9,8 @@
 //! the realistic input is `chunk_cdc`'s own output (see `benches/chunking.rs`),
 //! so the corpus here is the prose corpus split into FIXED-size byte chunks
 //! (not re-running `chunk_cdc` itself inside this bench — that would
-//! conflate the two costs; chunking throughput is `chunking.rs`'s job, tree
-//! throughput given ALREADY-CHUNKED input is this file's).
+//! conflate the two costs; chunking throughput is `chunking.rs`'s job, and
+//! root/diff throughput given ALREADY-CHUNKED input is this file's).
 //!
 //! `simhash64` runs directly over the prose corpus (it's a whole-text
 //! primitive, not chunk-shaped).

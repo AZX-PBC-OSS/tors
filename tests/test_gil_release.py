@@ -5574,11 +5574,11 @@ def test_dedup_near_dup_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     )
 
 
-def _lsh_signatures(n_sigs: int = 4_000, num_perm: int = 128) -> list[list[int]]:
+def _lsh_signatures(n_sigs: int = 8_000, num_perm: int = 128) -> list[list[int]]:
     """Signature-DISTINCT random u64 signatures (one shared rng, fixed
-    seed): no bucket sharing, so the banding pass runs its full hashing
-    sweep and emits (almost) no pairs, the shape the release claim is
-    about. Built once per cell; ~4.3k x 128 Python ints is ~2s of
+    seed): no bucket sharing, so the banding passes run its full hashing
+    sweeps and emit (almost) no pairs, the shape the release claim is
+    about. Built once per cell; ~8.3k x 128 Python ints is ~4s of
     setup, paid once."""
     import random
 
@@ -5586,7 +5586,7 @@ def _lsh_signatures(n_sigs: int = 4_000, num_perm: int = 128) -> list[list[int]]
     return [[rng.getrandbits(64) for _ in range(num_perm)] for _ in range(n_sigs)]
 
 
-@pytest.mark.parametrize("size", [(4_000, 128)], ids=["4k-sigs"])
+@pytest.mark.parametrize("size", [(8_000, 128)], ids=["8k-sigs"])
 def test_lsh_candidates_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size: tuple[int, int],
 ) -> None:
@@ -5594,27 +5594,31 @@ def test_lsh_candidates_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     extraction per element, the standard arg-walk class over
     n * num_perm Python ints -- a structurally large GIL-held residue,
     the content_hash class, hence the per-cell ratio budget) runs under
-    the GIL, then the WHOLE banding pass (hash every band, bucket it,
-    emit pairs) under one ``py.detach`` -- the pass is pure native,
-    detach end to end -- and the residue is the O(pairs) tuple-list
+    the GIL, then the WHOLE banding pass (hash every band, sort the flat
+    postings, emit pairs) under one ``py.detach`` -- the pass is pure
+    native, detach end to end -- and the residue is the O(pairs) tuple-list
     marshalling.
 
-    Measured on the dev box (ambient load ~2, 3 samples per cell, 4k
-    signatures x 128 rows, bands=32/rows=4, all-distinct signatures so
-    the hashing sweep runs at full length): worst gaps 32-53ms of
-    68-86ms walls (ratios 0.47-0.61), the walk the dominant share, the
-    detached pass the rest. The advisory verdict's magnitude bound (the
-    lost-detach case): the band-stretch excuse covers only GIL-signature
-    strikes under 4 x 53ms = 212ms of gap AND under max(0.75, 1.15 x 0.61)
-    = 0.75 of ratio (``_LSH_BAND_GAP_TOP_S``); a strike at/above either
-    raises even in this advisory cell unless the shared CPU-starvation
-    control exception applies."""
+    #595's flat-posting rewrite sped the detached banding pass, so the old
+    4k-signature/32-band/4-row shape became extraction-dominated (~0.88-0.90
+    ratio, past the 0.75 budget and nearly indistinguishable from a lost
+    detach). This 8k-signature/128-band/1-row shape keeps the full
+    O(n * num_perm) hashing sweep and adds flat-posting sort work, restoring
+    a measurable detached share: measured gap ~18ms of ~40ms wall (ratios
+    0.44-0.46 across 8 samples), below the 0.61 band top and 0.75 ratio
+    budget, while a lost detach holds the whole ~40ms (~1.0) and fails
+    loudly. The advisory verdict's magnitude bound (the lost-detach case):
+    the band-stretch excuse covers only GIL-signature strikes under
+    4 x 53ms = 212ms of gap AND under max(0.75, 1.15 x 0.61) = 0.75 of
+    ratio (``_LSH_BAND_GAP_TOP_S``); a strike at/above either raises even in
+    this advisory cell unless the shared CPU-starvation control exception
+    applies."""
     n_sigs, num_perm = size
     signatures = _lsh_signatures(n_sigs, num_perm)
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(
-                tors.lsh_candidates, signatures, bands=32, rows=num_perm // 32
+                tors.lsh_candidates, signatures, bands=128, rows=num_perm // 128
             ),
             ratio_budget=_LSH_RATIO_BUDGET,
             band_top_s=_LSH_BAND_GAP_TOP_S,

@@ -18,9 +18,9 @@ against exact ``fractions.Fraction`` arithmetic at sample points;
 monotonicity in ``s``; pair determinism under input permutation (the
 same pair SET, relabeled).
 
-The scaling pins (linear in n·b) live in ``tests/test_scaling_pins.py``,
-the GIL-release cell in ``tests/test_gil_release.py``, the peak-memory
-guard here.
+The signature-count and band-count scaling pins live in
+``tests/test_scaling_pins.py``, the GIL-release cell in
+``tests/test_gil_release.py``, the peak-memory guard here.
 """
 
 from __future__ import annotations
@@ -452,10 +452,11 @@ class TestLshThreshold:
 
 class TestMemoryGuard:
     """The peak-memory class the API doc promises: the banding pass
-    retains one band's bucket table (O(n), freed per band) plus the pair
-    set (O(output)) — never an n² structure. The disposable-child /proc
-    VmHWM discipline (tests/test_near_dup.py's harness shape): the guard
-    runs in a child so a regression balloons the child, never pytest."""
+    retains one band's flat posting scratch (O(n), reused across bands)
+    plus the pair set (O(output)), never an n² structure. The
+    disposable-child /proc VmHWM discipline (tests/test_near_dup.py's
+    harness shape): the guard runs in a child so a regression balloons
+    the child, never pytest."""
 
     def test_band_peak_is_tied_to_input_and_output_not_the_pair_space(self) -> None:
         child = subprocess.run(
@@ -661,8 +662,8 @@ class TestAdversarialPins:
         # are XXH64 seed 0 in native code, so the pair list cannot drift
         # with Python's hash randomization. Three child interpreters at
         # different PYTHONHASHSEED values must emit identical pair lists
-        # (the std HashMap iteration order never escapes the core: only
-        # the sorted accumulator crosses out).
+        # (the sorted posting pass leaves no iteration order to escape:
+        # only the sorted accumulator crosses out).
         import os
 
         script = (

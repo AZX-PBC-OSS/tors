@@ -10619,22 +10619,21 @@ def merkle_diff(chunks_a: list[bytes], chunks_b: list[bytes]) -> list[int]: ...
 ```
 
 Indices where `chunks_a[i] != chunks_b[i]`, one GIL-released native pass.
-Comparison is over chunk digests, the same `0x00`-prefixed leaf hash
-`merkle_root` uses at a fixed 32-byte cost per index, rather than raw chunk
-contents. Every index at or beyond the shorter list's length is reported:
-there is no counterpart chunk to compare against there, so a length
-mismatch is, in full, "differs at every trailing index," not a partial
-answer. Two empty lists diff to `[]`.
+Comparison is over raw chunk bytes, so a byte-equal chunk pair is settled
+by a single memcmp and never hashed: the whole diff runs with no hashing
+at all, no per-index digest cost. Every index at or beyond the shorter
+list's length is reported: there is no counterpart chunk to compare
+against there, so a length mismatch is, in full, "differs at every
+trailing index," not a partial answer. Two empty lists diff to `[]`.
 
-This does **not** walk a tree. With both chunk lists held
-locally as random-access arrays, hashing each chunk once already answers
-"does chunk `i` differ" in O(1) per index afterward: a flat scan over the
-digest arrays does exactly the work a tree walk would, without needing one.
-A Merkle tree's "skip identical subtrees without transferring them" payoff
-matters when the comparison itself is expensive to perform per index (e.g.
-over a network); not here, where the O(n) hashing pass already is the
-entire cost. `merkle_root` still builds a real tree: that's its actual
-job; `merkle_diff` just doesn't need one to answer this particular
+This does **not** walk a tree, and it does not hash. With both chunk
+lists held locally as random-access arrays, a direct byte comparison
+answers "does chunk `i` differ" exactly, at the cost of the bytes
+themselves instead of two SHA-256 passes per index. A Merkle tree's
+"skip identical subtrees without transferring them" payoff matters when
+the comparison itself is expensive to perform per index (e.g. over a
+network); not here. `merkle_root` still builds a real tree: that's its
+actual job; `merkle_diff` just doesn't need one to answer this particular
 question. Argument contract matches `merkle_root`'s: a non-`list` argument
 or a non-`bytes` list entry raises `TypeError`.
 
@@ -11597,16 +11596,17 @@ step: `lsh_probability` evaluates the S-curve for a candidate shape,
 `bands=32, rows=4` (the example above) a pair at similarity 0.6 is
 recalled with probability ~0.988 while 0.1 sits at ~0.003.
 
-**Cost and memory (output-sensitive by construction).** One pass:
-`O(n · num_perm)` band hashing (each band's key `O(rows)`, so linear in
-the signature data itself) plus pair emission ONLY inside shared
-buckets, which is `O(output)` by definition — nothing compares
-signatures that share no bucket, so there is no `n²` anywhere except
-through the output. Resident memory is one band's bucket table (freed
-per band) plus the sorted pair accumulator's merge scratch, `O(n + pairs)`. The linear class is pinned
-by growth-ratio cells in `tests/test_scaling_pins.py`, the memory class
-by a VmHWM guard in `tests/test_lsh.py`, and the pass is benchmarked in
-`benches/lsh.rs`.
+**Cost and memory (output-sensitive by construction).** Band hashing is
+`O(n · num_perm)`, and ordering the flat postings adds
+`O(bands · n log n)` comparisons. Pair emission is ONLY inside shared
+buckets: nothing pairwise compares signatures that share no bucket, so
+quadratic work is confined to the pairs those buckets contribute.
+Per-band pair sorting and merge-dedup work over the emitted pairs and
+ascending accumulator. Resident memory is one band's flat posting scratch
+(reused across bands) plus the sorted pair accumulator's merge scratch,
+`O(n + pairs)`. The scaling class is pinned by growth-ratio cells in
+`tests/test_scaling_pins.py`, the memory class by a VmHWM guard in
+`tests/test_lsh.py`, and the pass is benchmarked in `benches/lsh.rs`.
 
 **Bounds.** `bands` and `rows` must each be at least 1, their product
 must fit `u32` (at most `2**32 - 1`, else `ValueError` naming the

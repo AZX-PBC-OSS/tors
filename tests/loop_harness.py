@@ -67,7 +67,7 @@ instead of restating the pattern:
   of other OS processes and wall-clock sleep.
 - ``assert_growth_within`` and ``assert_grows_within``: the shared growth
   gate: an already-measured calling-thread CPU pair, or the same pair
-  measured with ``min_thread_cpu_ms``, must keep the large side under
+  measured with ``min_thread_cpu_pair_ms``, must keep the large side under
   ``allowed`` times the small side.
 - ``assert_bounded``: the load-robust replacement for the single-shot
   absolute-wall assert (``start = ...; op(); assert elapsed < X``): run
@@ -770,17 +770,20 @@ def assert_grows_within(
     samples: int = 2,
 ) -> None:
     """The growth cells' gate: measure ``small`` and ``large`` in the calling
-    thread's CPU time with ``min_thread_cpu_ms`` over ``samples`` draws and
-    require the large side under ``allowed`` times the small side.
+    thread's CPU time with ``min_thread_cpu_pair_ms`` over ``samples`` samples
+    and require the large side under ``allowed`` times the small side.
 
-    Repair and parsing are single-threaded CPU work, so CPU time is the same
-    class the wall measures minus the co-tenants: the two sizes were measured
-    in wall time before, and the 100k lookahead shape's ~17ms side once read
-    10.1x the ~9ms side against its 3.5x gate with no code change. The CPU
-    readings are the shapes' own work (1.1-2.1x for a linear class; ~4x for
-    the escaped-delimiter and merge ladders' 4x spans) at any load."""
-    small_ms = min_thread_cpu_ms(small, samples=samples)
-    large_ms = min_thread_cpu_ms(large, samples=samples)
+    Equal-span pairing protects the ratio against CPU-frequency shifts and
+    warm-up between the two sides at sub-millisecond floors, the same
+    rationale as the wall pair: the shorter side is repeated per sample to
+    match the longer side's CPU span so shared effects inflate both sides
+    together. Repair and parsing are single-threaded CPU work, so CPU time is
+    the same class the wall measures minus the co-tenants: the two sizes were
+    measured in wall time before, and the 100k lookahead shape's ~17ms side
+    once read 10.1x the ~9ms side against its 3.5x gate with no code change.
+    The CPU readings are the shapes' own work (1.1-2.1x for a linear class;
+    ~4x for the escaped-delimiter and merge ladders' 4x spans) at any load."""
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=samples)
     assert_growth_within(
         small_ms, large_ms, allowed=allowed, label=label, claim=claim
     )

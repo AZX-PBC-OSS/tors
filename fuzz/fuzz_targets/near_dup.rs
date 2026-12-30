@@ -141,6 +141,14 @@ fn naive_dedup(texts: &[String], threshold: f64, method: DedupMethod) -> (Vec<us
     (kept, dropped)
 }
 
+/// The matching-form fold composed from public surfaces: each scalar
+/// lowercased independently with `char::to_lowercase`, then NFC through
+/// `tors::forms_impl::nfc`.
+fn matching_fold(text: &str) -> String {
+    let lowered: String = text.chars().flat_map(char::to_lowercase).collect();
+    tors::forms_impl::nfc(&lowered).into_owned()
+}
+
 /// The pair scoring spelled out on the public primitives — the same
 /// thresholds the dedup core uses, re-derived here so a drift in the
 /// core's pair semantics cannot hide behind a shared helper. Every
@@ -152,15 +160,15 @@ fn is_duplicate(a: &str, b: &str, threshold: f64, method: DedupMethod) -> bool {
         DedupMethod::SimHash => {
             let max_bits = ((1.0 - threshold) * 64.0).floor() as u32;
             near_dup_impl::fingerprint_hamming(
-                u128::from(simhash64(&near_dup_impl::fold_text(a))),
-                u128::from(simhash64(&near_dup_impl::fold_text(b))),
+                u128::from(simhash64(&matching_fold(a))),
+                u128::from(simhash64(&matching_fold(b))),
             ) <= max_bits
         }
         DedupMethod::Shingle => near_dup_impl::shingle_jaccard(a, b, 3) >= threshold,
         DedupMethod::MinHash => {
             let (sig_a, sig_b) = (
-                tors::minhash_impl::signature(&near_dup_impl::fold_text(a), 128, 3, 0),
-                tors::minhash_impl::signature(&near_dup_impl::fold_text(b), 128, 3, 0),
+                tors::minhash_impl::signature(&matching_fold(a), 128, 3, 0),
+                tors::minhash_impl::signature(&matching_fold(b), 128, 3, 0),
             );
             // The core's exact agreement form: matches >= ceil(threshold * k)
             // (the naive matches/k >= threshold is the same predicate
