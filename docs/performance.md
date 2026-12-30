@@ -2,8 +2,8 @@
 
 Every measurement below names its workload, and derived memory envelopes name
 their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
-`tests/grounding_alloc_scaling.rs`, `tests/redaction_alloc_scaling.rs`,
-`tests/scrub_folded_scaling.rs`,
+`tests/grounding_alloc_scaling.rs`, `tests/gfm_strip_alloc_scaling.rs`,
+`tests/redaction_alloc_scaling.rs`, `tests/scrub_folded_scaling.rs`,
 `tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
 `tests/test_performance.py`, `tests/test_scaling_pins.py`,
 `tests/test_scrub_folded_scaling.py`, and the bench scripts in `tools/`
@@ -46,6 +46,19 @@ Already-normalized 12 MiB text returns the original object after a SIMD
 sentinel scan, skipping the full pipeline: 2.4-7.7 ms where a full pass costs
 100+ ms (16-43x: normalize 123.0 ms → 2.89 ms, finalize 126.3 ms → 7.72 ms,
 min-of-5 build vs build).
+
+## GFM inline stripping
+
+`gfm_strip_impl`'s inline stages borrow the line through `Cow` when a stage
+has nothing to change, and a markup-free line (no backtick, backslash, link
+or image opener, emphasis marker, or autolink bracket) skips the char
+collection and escape table in `strip_emphasis_and_links_at_depth` as well as
+the backtick pass in `lift_code_spans`. `tests/gfm_strip_alloc_scaling.rs`
+pins this with thread-local allocation accounting on ASCII and multibyte
+entity-free prose across 32 to 128 lines on both unescape lanes: the
+allocation call count is unchanged and the only added bytes are the final
+output copy, one copy for the pinned document rather than one per line and
+per stage.
 
 ## Redaction folding
 
