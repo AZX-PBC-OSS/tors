@@ -409,11 +409,11 @@ pub fn unwrap_code_fence(text: &str) -> Option<&str> {
 /// whitespace character (`\v`, `\f`, a non-breaking space, ...) was never
 /// recognized as blank and its (zero-length, since `[ \t]` doesn't match
 /// it) leading run collapsed the common margin to nothing. 3.14 tests
-/// blankness with `str.strip()`, which is Unicode-whitespace-aware, and
-/// computes the margin from a plain string common-prefix rather than a
-/// `[ \t]*`-anchored regex, so the leading run it credits toward the
-/// margin is any Unicode whitespace, not just space/tab. Following this
-/// crate's `b64_decode`-style convention for cross-version stdlib parity
+/// blankness with Python's Unicode-aware whitespace predicate and computes
+/// the margin from a plain string common-prefix rather than a
+/// `[ \t]*`-anchored regex, but still credits only space/tab toward that
+/// margin. Other whitespace at a line's start remains ordinary content.
+/// Following this crate's `b64_decode`-style convention for cross-version stdlib parity
 /// (see `src/b64_impl.rs`'s module doc), tors ships the fixed, 3.14
 /// behavior unconditionally on every Python version it supports (3.12+);
 /// callers on an older interpreter will see `tors.dedent` diverge from

@@ -174,13 +174,13 @@ impl<'a> TrimTracker<'a> {
 /// (see that module's docs for the Thai SARA AM / combining-mark
 /// motivation): a word/sentence segment end that would split a cluster is
 /// never accepted, and the hard-cut fallback snaps to the nearest cluster
-/// boundary through [`GraphemeIndex::hard_cut`] rather than a raw codepoint
+/// boundary through `GraphemeIndex::hard_cut` rather than a raw codepoint
 /// offset. The whole-text grapheme boundary set is the compact
-/// [`GraphemeIndex`] bitmap (one bit per codepoint, ASCII all-ones with the
+/// `GraphemeIndex` bitmap (one bit per codepoint, ASCII all-ones with the
 /// CRLF LF bits cleared by its own fast path), so this avoids the former two
 /// per-cluster `Vec<usize>` grids: cluster-safe segment ends are filtered
 /// through the bitmap in one pass, the hard cut is O(word scan) without a
-/// grid, and the trailing-whitespace trim is a streaming [`TrimTracker`]
+/// grid, and the trailing-whitespace trim is a streaming `TrimTracker`
 /// scan each cut advances once, amortized O(1) per chunk. The one place this
 /// can still exceed `max_chars`: a single grapheme cluster wider than the
 /// whole remaining budget (e.g. an oversized ZWJ emoji chain), where a

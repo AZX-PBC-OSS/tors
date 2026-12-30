@@ -116,6 +116,25 @@ class TestOracleDifferential:
             text, sources, query, threshold
         )
 
+    def test_multi_source_over_cap_matches_the_naive_composition(self) -> None:
+        # The report's coverage reuses per-source prepared norms capped in
+        # source order instead of re-tokenizing the joined sources; the
+        # two spellings must stay exactly equal past the 16384-token cap.
+        # source0 parks the running token count near the cap, source1
+        # carries the grounding signal where the joined tokenization
+        # crosses it and then floods past it.
+        text = "The pump failed. Replaced. The bushing torque spec was 42 Nm."
+        filler = "filler " * 8_000
+        signal = "the bushing torque spec was 42 Nm"
+        sources = [filler, f"{signal} {filler} {filler}"]
+        for kwargs in ({}, {"query": "torque"}):
+            assert tors.grounding_report(text, sources, **kwargs) == reference_report(
+                text, sources, **kwargs
+            )
+        # Non-vacuous: the signal scores from inside the cap, so this is
+        # not the all-zero shape a pre-cap fixture would degenerate to.
+        assert tors.grounding_report(text, sources)["aggregate"]["coverage"] > 0.0
+
     def test_it_agrees_with_ground_sentences_per_sentence_scores(self) -> None:
         # The per-sentence spans/offsets are ground_sentences' own (the
         # shared segmentation), and a sentence whose tokens the source
