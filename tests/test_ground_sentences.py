@@ -42,7 +42,14 @@ from hypothesis import strategies as st
 from test_gil_release import _assert_loop_stays_responsive, _gap_and_wall_during
 
 import tors
-from loop_harness import _gap_was_starved, assert_bounded, first_clean, min_thread_cpu_ms
+from loop_harness import (
+    _gap_was_starved,
+    assert_bounded,
+    assert_growth_within,
+    first_clean,
+    min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
+)
 from tors import ground_sentences, sentence_bounds
 
 # Arbitrary Unicode for the offset round-trip property: the property must
@@ -812,27 +819,21 @@ class TestPerformanceCliffs:
         def shape(tokens: int):
             tors.ground_sentences(("Word. " * (tokens // 2))[:-1], "word")
 
-        _now = monotonic
-
-        def min_wall(fn, samples=5):
-            fn()
-            runs = []
-            for _ in range(samples):
-                t0 = _now()
-                fn()
-                runs.append(_now() - t0)
-            return min(runs, default=1e9)
-
-        # 16k -> 64k tokens (4x, was 4k -> 16k): the small side's old
-        # ~1.2ms floor is sub-scheduler-slice and kept its clean window
-        # under co-tenant load while the large side's draws all hit
-        # bursts (the ratio read ~10.9x against the 10.8x gate -- the
-        # test_chunk_text_overlap_scaling.py sub-slice skew, whose fix
-        # is the sizes themselves: both sides now time multi-slice
-        # floors that inflate together).
-        small = min_wall(lambda: shape(16_000))
-        large = min_wall(lambda: shape(64_000))
-        assert large < small * (3.0 ** 2) * 1.2, (small, large)  # 4x input, 3x/doubling
+        # Fixture shapes stay 16k -> 64k tokens (4x input). Calling-thread
+        # CPU via min_thread_cpu_pair_ms excludes co-tenant descheduling:
+        # the linear class measures ~3.6-3.9x over the 4x span, while the
+        # 10.8x gate (3x per doubling with 1.2x headroom) sits between
+        # linear ~4x and quadratic ~16x.
+        small, large = min_thread_cpu_pair_ms(
+            lambda: shape(16_000), lambda: shape(64_000), samples=3
+        )
+        assert_growth_within(
+            small,
+            large,
+            allowed=(3.0 ** 2) * 1.2,
+            label="the ground_sentences sentence-scoring growth pin",
+            claim="sentence scoring should stay linear over the 4x span, not quadratic",
+        )
 
 
 # ---------------------------------------------------------------------------
