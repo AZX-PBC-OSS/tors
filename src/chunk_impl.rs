@@ -69,13 +69,13 @@ use fastcdc::v2020::{
 /// windows advance one cluster at a time over a long whitespace run, with
 /// no per-cluster whitespace prefix array.
 ///
-/// Backing off whole clusters lands exactly where `str::trim_end` stops: a
-/// whitespace codepoint either starts its own cluster or is the LF of a CRLF
-/// pair (whose CR is whitespace too), and a mixed cluster such as NBSP +
-/// combining accent is not all-whitespace and stays whole. On the ASCII fast
-/// path every non-whitespace byte is its own cluster end and CRLF is
-/// all-whitespace, so scanning bytes with the crate's shared ASCII
-/// whitespace predicate gives the same answer without grapheme decoding.
+/// Backing off whole clusters keeps the trim cluster-safe. A mixed cluster
+/// such as NBSP + a combining accent is not all-whitespace and stays whole;
+/// unlike scalar `str::trim_end`, this also keeps a mixed cluster ending in
+/// whitespace intact rather than splitting it. On the ASCII fast path every
+/// non-whitespace byte is its own cluster end and CRLF is all-whitespace, so
+/// scanning bytes with the crate's shared ASCII whitespace predicate gives
+/// the same answer without grapheme decoding.
 struct TrimTracker<'a> {
     text: &'a str,
     graphemes: &'a GraphemeIndex,

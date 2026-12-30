@@ -471,7 +471,8 @@ for the first time: ``chunk_text``, ``chunk_by_words`` (+
 ``_iter``), ``chunk_by_sentences``, ``chunk_by_paragraphs`` (+
 ``_iter``), ``chunk_by_lines`` (+ ``_iter``), and ``chunk_hierarchical``
 with both the default hierarchy and the line-first ``["\n", None]``
-splice, all at 12 MiB of the new ``chatlog`` corpus; the lazy levels and
+splice, at 32 MiB for ``chunk_text`` and 12 MiB for the other members of
+the new ``chatlog`` corpus; the lazy levels and
 the certificate scanners moved several members' walls (the
 paragraph/line scans ~3x faster, the default hierarchy ~2x), so the
   bands below are the current tree's: 3 samples per member (the
@@ -487,8 +488,9 @@ end-of-call marshalling alignment):
   ``reference`` corpus.
 - Per-member parameters sized for piece-count-heavy outputs where the
   O(chunks) marshalling is real but well under the plain-``Vec`` list class's
-  3.67M-span scale: 37k-370k pieces (chunk_text 64,278 at
-  ``max_chars=200``; chunk_by_words 129,528 at 20 words/chunk;
+  3.67M-span scale: 37k-370k pieces at 12 MiB (chunk_text 64,278 at
+  ``max_chars=200`` before its green fixture moved to 32 MiB;
+  chunk_by_words 129,528 at 20 words/chunk;
   chunk_by_sentences 44,410 at 5; chunk_by_paragraphs 37,008 at 1;
   chunk_by_lines 37,008 at 5; chunk_hierarchical 111,024 default at
   ``max_chars=200`` / 370,080 line-first at ``max_chars=40``). The
@@ -506,7 +508,7 @@ end-of-call marshalling alignment):
   ``_iter`` drains, single-pass newline scans behind the sliding ASCII
   certificate) wall at ~3.4-5.5ms (under the ping floor), where any
   ratio is the documented sub-ping artifact (measured 2.0-3.2), and the
-  heavy members' ~164-410ms walls are dominated by their detached
+  heavy members' ~164-683ms walls are dominated by their detached
   cores, so a detach regression holds the whole wall and blows the
   100ms ceiling in every sample. The pin is the magnitude-gated verdict
   (``_excuse_band_or_raise`` with the per-member bands, the chunking
@@ -517,7 +519,8 @@ end-of-call marshalling alignment):
   the red-side cell below proves the measurement mechanically for five
   heavy members run inline on the loop (ratio ~1.00, over the ceiling
   in every sample). Measured worst gaps:
-  chunk_text 10.2-13.1ms of 395-451ms (0.02-0.03); chunk_by_words
+  chunk_text's 32 MiB fixture stays below the 100ms ceiling while its
+  inline twin holds for 534-683ms; chunk_by_words
   10.4-19.4ms of 170-175ms (0.06-0.11); chunk_by_words_iter
   10.6-11.9ms of 164-168ms (0.06-0.07); chunk_by_sentences 10.3-10.7ms
   of 187-190ms (0.05-0.06); chunk_by_paragraphs 10.1-11.0ms of
@@ -866,8 +869,8 @@ def _chunk_family_calls(corpus: str) -> dict[str, Callable[[], object]]:
 
 # The family's marshalling-heaviest members (the ones whose end-of-call
 # O(pieces) 2-tuple construction is a real residue over the 10ms ping floor
-# (the residue gradient's upper steps: chunk_text at 64,278 pieces,
-# chunk_by_words at 129,528, both chunk_hierarchical legs at 111,024 /
+# (the residue gradient's upper steps: chunk_text at its 32 MiB fixture,
+# chunk_by_words at 129,528 pieces, both chunk_hierarchical legs at 111,024 /
 # 370,080) take a 6-sample window in the family cell below: whether a
 # sample's worst gap captures that residue depends on tick alignment
 # against the end-of-call marshalling window, so a 3-sample window can
@@ -886,7 +889,7 @@ _FAMILY_MARSHALLING_HEAVY = frozenset(
 # the marshalling-heaviest at 41.8ms for 370,080 pieces). The gate's bound
 # is 4x the member's band top (52.4ms for ``chunk_text`` up to 167ms for
 # the line-first leg), and every member's held wall sits at/above it:
-# chunk_text 395-451ms held, chunk_by_words 170-175ms vs 77.6ms,
+# chunk_text 534-683ms held at 32 MiB, chunk_by_words 170-175ms vs 77.6ms,
 # chunk_by_sentences 187-190ms vs 42.8ms, the default hierarchy 194-204ms
 # vs 61.2ms, line-first 400-409ms vs 167.2ms -- a lost detach raises
 # through the gate at every member, which is the family's detach pin (the
@@ -1710,7 +1713,7 @@ async def _call_inline_on_the_loop(fn: Callable[[], object]) -> object:
         ("reference-finalize", 32 * _MIB, _RATIO_BUDGET),
         ("stdlib-b64-encode", 96 * _MIB, _B64_RATIO_BUDGET),
         ("stdlib-content-hash", 12 * _MIB, _CONTENT_HASH_RATIO_BUDGET),
-        ("inline-chunk_text", 12 * _MIB, None),
+        ("inline-chunk_text", 32 * _MIB, None),
         ("inline-chunk_by_words", 32 * _MIB, None),
         ("inline-chunk_by_sentences", 32 * _MIB, None),
         ("inline-chunk_hierarchical_default", 32 * _MIB, None),
@@ -1721,7 +1724,7 @@ async def _call_inline_on_the_loop(fn: Callable[[], object]) -> object:
         "ref-finalize-32MiB",
         "inline-stdlib-b64-96MiB",
         "inline-stdlib-content-hash-12MiB",
-        "inline-chunk_text-12MiB",
+        "inline-chunk_text-32MiB",
         "inline-chunk_by_words-32MiB",
         "inline-chunk_by_sentences-32MiB",
         "inline-chunk_hierarchical-default-32MiB",
@@ -1783,15 +1786,19 @@ def test_the_gil_held_red_sides_fail_their_budgets_in_every_sample(
     - The chunking family's heavy members (``inline-*`` rows), run inline
       on the event loop via ``_call_inline_on_the_loop``: the green
       family cell's own calls at its own params
-      (``_chunk_family_calls``, chatlog 12 MiB), just placed on the loop
-      instead of in a worker thread: the worst gap is the wall (ratio
-      ~1.00 every sample), so the 100ms ceiling (the family cell's
-      only budget) is missed in every sample, which is the mechanical
-      proof that the ceiling-only design actually discriminates a lost
-      detach. The rows carry ``ratio_budget=None`` to mirror the green
-      cell's ceiling-only budgets exactly. Measured (3 samples per
-      row): ``chunk_text`` 396.6-406.6ms of 396.6-406.5ms walls (~4.0x
-      the ceiling); ``chunk_by_words`` 170.0-173.4ms of 170.0-173.3ms
+      (``_chunk_family_calls``, chatlog), just placed on the loop instead
+      of in a worker thread, with the corpus sized per row so the held
+      wall clears the green cell's 100ms ceiling (12 MiB for the
+      line-first row, 32 MiB for the others; after the text fast paths
+      the 12 MiB ``chunk_text`` hold can finish under the ceiling, once
+      measured at 70ms). The worst gap is the wall (ratio ~1.00 every
+      sample), so the 100ms ceiling (the family cell's only budget) is
+      missed in every sample, which is the mechanical proof that the
+      ceiling-only design actually discriminates a lost detach. The
+      rows carry ``ratio_budget=None`` to mirror the green cell's
+      ceiling-only budgets exactly. Measured (3 samples per row):
+      ``chunk_text`` at 32 MiB 534.5-682.9ms of 534.3-665.1ms walls
+      (~5.3-6.8x the ceiling); ``chunk_by_words`` 170.0-173.4ms of 170.0-173.3ms
       (~1.7x; re-measured on the assembled post-streaming extension at
       168-180ms, still ~1.7x over, so the 32 MiB fixture stands);
       ``chunk_by_sentences`` 183.6-187.2ms of 183.6-187.1ms
@@ -4514,21 +4521,21 @@ def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
 
 
 @pytest.mark.parametrize(
-    "member",
+    ("member", "size_bytes"),
     [
-        "chunk_text",
-        "chunk_by_words",
-        "chunk_by_words_iter",
-        "chunk_by_sentences",
-        "chunk_by_paragraphs",
-        "chunk_by_paragraphs_iter",
-        "chunk_by_lines",
-        "chunk_by_lines_iter",
-        "chunk_hierarchical_default",
-        "chunk_hierarchical_line_first",
+        ("chunk_text", 32 * _MIB),
+        ("chunk_by_words", 12 * _MIB),
+        ("chunk_by_words_iter", 12 * _MIB),
+        ("chunk_by_sentences", 12 * _MIB),
+        ("chunk_by_paragraphs", 12 * _MIB),
+        ("chunk_by_paragraphs_iter", 12 * _MIB),
+        ("chunk_by_lines", 12 * _MIB),
+        ("chunk_by_lines_iter", 12 * _MIB),
+        ("chunk_hierarchical_default", 12 * _MIB),
+        ("chunk_hierarchical_line_first", 12 * _MIB),
     ],
     ids=[
-        "chunk_text-12MiB-ceiling-only",
+        "chunk_text-32MiB-ceiling-only",
         "chunk_by_words-12MiB-ceiling-only",
         "chunk_by_words_iter-12MiB-ceiling-only",
         "chunk_by_sentences-12MiB-ceiling-only",
@@ -4541,7 +4548,7 @@ def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     ],
 )
 def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
-    member: str,
+    member: str, size_bytes: int
 ) -> None:
     """The chunking family's GIL claim, pinned directly for the first time:
     every ``chunk_*`` function's docs say "GIL model: identical to
@@ -4552,7 +4559,8 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     its own direct loop-responsiveness cell. One parametrized
     cell over the family's members (the ``test_utf8_is_valid`` cell's
     corpus-kind parametrize grain, applied to API members), every member
-    over the same line-heavy chatlog corpus at 12 MiB: the
+    over the same line-heavy chatlog corpus (32 MiB for ``chunk_text`` so its
+    post-fast-path held wall still clears the ceiling, 12 MiB for the others): the
     chat-thread/log shape the ``chunk_by_lines_iter``/``chunk_by_words_iter``
     docstrings justify the streaming spellings with and the ``["\n", None]``
     hierarchy splice exists for: ~185k content lines, ~37k blank-line-
@@ -4560,9 +4568,10 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
 
     Per-member parameters (``_chunk_family_calls``), sized for
     piece-count-heavy outputs where the O(chunks) marshalling is real
-    but well under the plain-``Vec`` list class's 3.67M-span scale (measured
-    piece counts at 12 MiB): ``chunk_text``/``chunk_hierarchical`` default at
-    ``max_chars=200`` (64,278 / 111,024 pieces); ``chunk_by_words`` (and
+    but well under the plain-``Vec`` list class's 3.67M-span scale:
+    ``chunk_text``/``chunk_hierarchical`` default at ``max_chars=200``
+    (64,278 / 111,024 pieces at 12 MiB; ``chunk_text``'s green fixture is
+    32 MiB for the held-wall margin described below); ``chunk_by_words`` (and
     the ``_iter`` full drain) at 20 words per chunk (129,528 pieces,
     1/28th of the 3.67M word segments 12 MiB of prose yields: the
     sentence_bounds band class, not
@@ -4609,8 +4618,8 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       blocked-ms band (its pre-PR green worst gaps, listed per member
       below) arms the gate: a GIL-signature strike at/above 4x the
       member's band top raises even in these ceiling-only cells, and
-      every member's held wall sits past that bound (chunk_text 395-451ms
-      held vs a 52ms bound; chunk_by_words 170-175ms vs 78ms;
+      every member's held wall sits past that bound (chunk_text 534-683ms
+      held at 32 MiB vs a 52ms bound; chunk_by_words 170-175ms vs 78ms;
       chunk_by_sentences 187-190ms vs 43ms; the default hierarchy
       194-204ms vs 61ms; line-first at ``max_chars=40`` 400-409ms vs
       167ms), while the by-design bands themselves stay far under it.
@@ -4626,17 +4635,24 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       347-416ms held ~3.5-4.2x) sit close enough that a box ~2x faster
       could pull a held wall under 100ms -- the magnitude gate still
       convicts there (the held walls sit 2.2-4x past the members' band
-      bounds); ``chunk_text`` (~395-451ms) and the line-first leg at
-      ``max_chars=40`` (~400-409ms, ~4.1x the ceiling when held) stay
-      discriminating on every box this suite has measured.
+      bounds); the line-first leg at ``max_chars=40`` (~400-409ms, ~4.1x
+      the ceiling when held) stays discriminating on every box this
+      suite has measured. The text fast paths shrank ``chunk_text``'s
+      quiet 12 MiB wall to ~70ms, below the ceiling and therefore clean
+      before the magnitude gate could run. Its green twin consequently
+      uses the same 32 MiB fixture as the red-side row (534-683ms held),
+      restoring the ceiling's discriminating power instead of proving it
+      only at a size the green cell does not exercise.
 
     Measured (3 samples per member; the marshalling-heaviest members
     take 6: a 3-sample window can miss the end-of-call marshalling
     alignment; worst gap of wall, ratio in parentheses):
 
-    - ``chunk_text``: 10.2-13.1ms of 395-451ms walls (0.02-0.03): the
-      ping floor plus up to ~2.5ms of 2-tuple marshalling for 64,278
-      pieces; ceiling margin ~7.6x.
+    - ``chunk_text``: the 32 MiB green fixture keeps the detached call's
+      marshalling residue under the 100ms ceiling while its inline twin
+      holds for 534-683ms. The former 12 MiB fixture could finish an inline
+      hold in ~70ms after the text fast paths, making the ceiling-only green
+      cell accept the exact lost-detach shape it was meant to reject.
     - ``chunk_by_words``: 10.4-19.4ms of 170-175ms walls (0.06-0.11):
       the floor plus ~0-9ms of GIL-held 2-tuple construction for
       129,528 pieces (~0.005-0.07µs per piece, the word family's
@@ -4683,7 +4699,7 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     floor at 64-130k pieces, ~20-31ms at 370k; every member far under
     the ceiling, none near the several-hundred-ms holds a plain-``Vec`` return
     reaches at the word family's 3.67M-span scale."""
-    corpus = _CORPORA["chatlog"](12 * _MIB)
+    corpus = _CORPORA["chatlog"](size_bytes)
     calls = _chunk_family_calls(corpus)
     asyncio.run(
         _assert_loop_stays_responsive(

@@ -8319,8 +8319,9 @@ discretionary escape hatch `diff_opcodes`'s `deadline_ms` already has, checked a
 diff, coarse and refinement alike: `TimeoutError`
 on expiry naming the elapsed cost and the deadline, a positive-finite-or-`None`
 precondition validated before any work runs. Even a single very large window's own
-Myers search is itself deadline-bounded (`similar`'s `capture_diff_slices_deadline`),
-so one pathological window cannot blow through the budget uninterrupted between checks.
+Myers search is itself deadline-bounded (the op-vector-free counting spine over
+`similar`'s `diff_slices_deadline`), so one pathological window cannot blow through
+the budget uninterrupted between checks.
 
 An empty `claim` is vacuously grounded in anything on both paths. `threshold` must be
 in `[0.0, 1.0]`.
@@ -8732,11 +8733,11 @@ builder, releasing the GIL roughly every 7 ms on large reports.
 **Async**: `await tors.aio.grounding_report(...)` runs this under
 `asyncio.to_thread` (see [Async use](async.md)). The report's cost is
 linear in (sentences x sources) highlight passes (each bounded by the
-family's query cap and the 400-char budget, the source re-tokenized per
-pair), milliseconds at page scale and hundreds of milliseconds at
-document scale, so the hop is noise on document-scale inputs; a
-one-sentence text is a microsecond pass, prefer the sync spelling
-there.
+family's query cap and the 400-char budget; each source is prepared and
+tokenized once per report and reused across pairs), milliseconds at page
+scale and hundreds of milliseconds at document scale, so the hop is noise
+on document-scale inputs; a one-sentence text is a microsecond pass,
+prefer the sync spelling there.
 
 ## `tors.similarity_ratio` / `tors.get_close_matches`
 

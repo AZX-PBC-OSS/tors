@@ -633,7 +633,7 @@ class TestGilRelease:
             # still fails loudly, and the 100ms ceiling holds ~6x over it.
             (24_000, 0.60),
             # ~4 MiB (~50-60ms wall after the grounding fast paths): the
-            # native pass shrank ~3x while the O(24k) dict marshalling
+            # native pass shrank ~3x while the O(96k) dict marshalling
             # residue stayed put, so the residue is now structurally ~half
             # the call (measured GIL-signature ratios 0.38-0.53; the loaded
             # windows that read higher carry the runner's starvation
@@ -643,7 +643,16 @@ class TestGilRelease:
             # _CONTENT_HASH_RATIO_BUDGET in tests/test_gil_release.py); a
             # lost detach still fails loudly on the ratio axis.
             (96_000, 0.70),
-            (212_000, 0.30),  # ~9.5 MiB (~280-350ms wall; 12-13% measured)
+            # ~9.5 MiB (~100-130ms wall after the grounding fast paths): the
+            # same residue economics as the 96k cell -- the native pass
+            # shrank ~3x while the O(212k) dict marshalling stayed ~30-45ms,
+            # so the residue is structurally ~25-42% of the call (measured
+            # GIL-signature ratios 0.25-0.42, gap CPU at the process's own
+            # share). 0.60 sits ~1.4x above the worst measured ratio and
+            # ~40% below the ~1.0 a detach regression shows; it stays under
+            # _ADVISORY_RATIO_BUDGET so the control arbitration keeps its
+            # teeth.
+            (212_000, 0.60),
         ],
         ids=["24000", "96000", "212000"],
     )
