@@ -53,8 +53,8 @@
 //! document's list is alphabetical (`String`'s own `Ord`), a deterministic
 //! tie-break independent of any hash-map iteration order.
 //!
-//! What this is not: no stemming, no lemmatization, no stop-word removal,
-//! no n-grams. It is a lightweight keyword-weighting/document-similarity
+//! What this is not: no stop-word removal, no n-grams, and no stemming
+//! or lemmatization unless a caller opts in via `stemmer`/`lemma_dict`. It is a lightweight keyword-weighting/document-similarity
 //! primitive over real (lowercased) word tokens, not a full NLP pipeline
 //! stage.
 
@@ -88,9 +88,10 @@ fn term_counts(
 /// empty-string document -> `[]` at its position (still present, so the
 /// output always has `corpus.len()` entries).
 ///
-/// `strip_accents`/`stemmer` are `tokenize_impl::normalized_word_tokens`'s
-/// opt-in normalization knobs, both off by default (`false`/`None`
-/// reproduce the original lowercase-only tokenization exactly).
+/// `strip_accents`/`stemmer`/`lemma_dict` are
+/// `tokenize_impl::normalized_word_tokens`'s opt-in normalization knobs,
+/// all off by default (`false`/`None` reproduce the original
+/// lowercase-only tokenization exactly).
 pub fn tf_idf(
     corpus: &[&str],
     strip_accents: bool,
@@ -106,19 +107,31 @@ pub fn tf_idf(
         .map(|doc| term_counts(doc, strip_accents, stemmer, lemma_dict))
         .collect();
 
-    let mut document_frequency: HashMap<String, usize> = HashMap::new();
+    // Intern each distinct corpus term once as a dense term id, then count
+    // document frequency in those id slots: the DF pass never clones a
+    // String per (doc, term) the way a `HashMap<String, _>` keyed by
+    // `term.clone()` would: one hash lookup of the existing key, and one
+    // owned copy only for a term's first appearance.
+    let mut term_ids: HashMap<String, u32> = HashMap::new();
+    let mut document_frequency: Vec<u32> = Vec::new();
     for doc_counts in &per_doc {
         for term in doc_counts.keys() {
-            *document_frequency.entry(term.clone()).or_insert(0) += 1;
+            let id = match term_ids.get(term.as_str()) {
+                Some(&id) => id,
+                None => {
+                    let id = document_frequency.len() as u32;
+                    term_ids.insert(term.clone(), id);
+                    document_frequency.push(0);
+                    id
+                }
+            };
+            document_frequency[id as usize] += 1;
         }
     }
 
-    let idf: HashMap<String, f64> = document_frequency
-        .into_iter()
-        .map(|(term, df)| {
-            let idf = ((1.0 + n as f64) / (1.0 + df as f64)).ln() + 1.0;
-            (term, idf)
-        })
+    let idf: Vec<f64> = document_frequency
+        .iter()
+        .map(|&df| ((1.0 + n as f64) / (1.0 + df as f64)).ln() + 1.0)
         .collect();
 
     per_doc
@@ -127,7 +140,7 @@ pub fn tf_idf(
             let mut scored: Vec<(String, f64)> = doc_counts
                 .into_iter()
                 .map(|(term, tf)| {
-                    let score = tf as f64 * idf[&term];
+                    let score = tf as f64 * idf[term_ids[&term] as usize];
                     (term, score)
                 })
                 .collect();
@@ -140,6 +153,162 @@ pub fn tf_idf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_stemmers::Algorithm;
+
+    /// The pre-interning reference shape: DF and IDF keyed by
+    /// `String`-cloned terms. Kept verbatim as the bit-exactness oracle
+    /// the dense term-id tables must reproduce.
+    fn naive_tf_idf(
+        corpus: &[&str],
+        strip_accents: bool,
+        stemmer: Option<&Stemmer>,
+        lemma_dict: Option<&HashMap<String, String>>,
+    ) -> Vec<Vec<(String, f64)>> {
+        if corpus.is_empty() {
+            return Vec::new();
+        }
+        let n = corpus.len();
+        let per_doc: Vec<HashMap<String, usize>> = corpus
+            .iter()
+            .map(|doc| term_counts(doc, strip_accents, stemmer, lemma_dict))
+            .collect();
+
+        let mut document_frequency: HashMap<String, usize> = HashMap::new();
+        for doc_counts in &per_doc {
+            for term in doc_counts.keys() {
+                *document_frequency.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let idf: HashMap<String, f64> = document_frequency
+            .into_iter()
+            .map(|(term, df)| {
+                let idf = ((1.0 + n as f64) / (1.0 + df as f64)).ln() + 1.0;
+                (term, idf)
+            })
+            .collect();
+
+        per_doc
+            .into_iter()
+            .map(|doc_counts| {
+                let mut scored: Vec<(String, f64)> = doc_counts
+                    .into_iter()
+                    .map(|(term, tf)| {
+                        let score = tf as f64 * idf[&term];
+                        (term, score)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| a.0.cmp(&b.0));
+                scored
+            })
+            .collect()
+    }
+
+    fn assert_matches_naive(
+        corpus: &[&str],
+        strip_accents: bool,
+        stemmer: Option<&Stemmer>,
+        lemma_dict: Option<&HashMap<String, String>>,
+    ) {
+        assert_eq!(
+            tf_idf(corpus, strip_accents, stemmer, lemma_dict),
+            naive_tf_idf(corpus, strip_accents, stemmer, lemma_dict)
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_on_shared_vocabulary_corpus_with_repeats() {
+        assert_matches_naive(
+            &[
+                "the cat sat on the mat",
+                "the dog sat on the log",
+                "the cat and the dog and the bird sat",
+            ],
+            false,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_with_repeated_terms_within_documents() {
+        assert_matches_naive(
+            &["a a a b b c", "a b c c c c", "c", "a a", "b b b b b b b b"],
+            false,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_with_empty_documents() {
+        assert_matches_naive(&["", "cat cat", "", "   ", "dog", ""], false, None, None);
+        assert_matches_naive(&["", ""], false, None, None);
+    }
+
+    #[test]
+    fn matches_naive_reference_on_unicode_terms() {
+        assert_matches_naive(
+            &["café naïve café", "naïve 日本語 café", "日本語 Ωρέας"],
+            false,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_with_strip_accents() {
+        assert_matches_naive(
+            &["café Café CAFÉ", "cafe naïve", "NAIVE café"],
+            true,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_with_stemmer() {
+        let stemmer = Stemmer::create(Algorithm::English);
+        assert_matches_naive(
+            &["running runs ran", "runner running", "ran runs"],
+            false,
+            Some(&stemmer),
+            None,
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_with_lemma_dict() {
+        let lemma_dict = HashMap::from([
+            ("catty".to_string(), "cat".to_string()),
+            ("feline".to_string(), "cat".to_string()),
+        ]);
+        assert_matches_naive(
+            &["catty feline cat", "catty catty", "feline dog"],
+            false,
+            None,
+            Some(&lemma_dict),
+        );
+    }
+
+    #[test]
+    fn matches_naive_reference_with_all_normalization_knobs_combined() {
+        let stemmer = Stemmer::create(Algorithm::English);
+        let lemma_dict = HashMap::from([
+            ("run".to_string(), "sprint".to_string()),
+            ("cafe".to_string(), "coffee".to_string()),
+        ]);
+        assert_matches_naive(
+            &[
+                "running cafés",
+                "café RUNNER",
+                "sprint coffee running cafés café",
+            ],
+            true,
+            Some(&stemmer),
+            Some(&lemma_dict),
+        );
+    }
 
     #[test]
     fn empty_corpus_is_empty() {
