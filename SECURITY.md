@@ -218,8 +218,8 @@ When reporting, include:
   filesystem path without sanitization. `MsgStructure.body_html` is likewise
   untrusted raw email HTML: sanitize it before rendering in a browser or
   webview.
-   One crash class was found here and is mitigated in-repo while its
-   upstream fix ships: pdf_oxide 0.3.78's `parse_object`/`parse_array`
+   One crash class was found here and is mitigated in-repo; its upstream
+   fix is published in 0.3.82: pdf_oxide 0.3.78's `parse_object`/`parse_array`
    recursion has no depth cap (its `max_nesting` config is dead code; a
    trailer nesting `[` arrays 10,659 deep SIGSEGV'd every PDF entry point,
    exit -11, uncatchable from Python). `pdf_impl::open()` refuses
@@ -234,11 +234,10 @@ When reporting, include:
    compressed shape the raw scan cannot see, measured still SIGSEGV-ing
    pre-fix), and the pass itself on a 256 MiB-stack thread with panic
    containment, so every probed shape surfaces as the catchable
-   malformed-document `ValueError`, pinned red-first in
-   `tests/test_documents_pdf_crashes.py`. Upstream: issue
-   yfedoseev/pdf_oxide#1474, fix commit 68da2cf8 on the release/v0.3.79
-   branch, unpublished on crates.io at this writing; the in-repo layers
-   stay as defense-in-depth once it publishes. One residual remains
+   malformed-document `ValueError`. Upstream issue
+   `yfedoseev/pdf_oxide#1474` is fixed in published 0.3.82. The in-repo
+   layers stay as defense-in-depth after the dependency moves off 0.3.78.
+   One residual remains
    inherent to linear pre-scans: a document crafted with malformed stream
    boundaries (such as `>>` glued to `endstream`) can hide nested
    structure from the pre-scan walks, where the 256 MiB stack headroom
@@ -318,9 +317,8 @@ When reporting, include:
    markdown, and its per-page text against `pdf_impl::page_text`, when
    run) but deliberately kept out of every run list (the
    Makefile's `FUZZ_TARGETS`, ci.yml's smoke loop, fuzz.yml's weekly
-   matrix): a target aimed at a known-uncapped parser is a time bomb until
-   0.3.79 ships, and the measured bombs are covered by the pin suite
-   instead.
+   matrix): a target aimed at the known-uncapped 0.3.78 parser is a time
+   bomb, and the measured bombs are covered by the pin suite instead.
 - **Supply chain**: the release pipeline (`publish.yml`) publishes every
   artifact through Trusted Publishing (OIDC), each publish job with its own
   identity: both wheels (`tors` and `tors-documents`) to PyPI, `@azx-pbc/tors`

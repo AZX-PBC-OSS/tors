@@ -1,1021 +1,148 @@
 //! Named-rule log and exception-text scrubbing, the pure-Rust core of
-//! `tors.scrub_log_text`: a hand-rolled scanner over a documented
-//! named-rule grammar, for scrubbing `str(exc)`/`repr(exc)`/rendered
-//! tracebacks before any of it reaches a log line, a span, or an
-//! exported attribute.
+//! `tors.scrub_log_text`: a hand-rolled scanner over a documented named-rule
+//! grammar for scrubbing `str(exc)`, `repr(exc)`, and rendered tracebacks
+//! before any of them reaches a log line, a span, or an exported attribute.
 //!
-//! Twenty rules, one name each. Nineteen are pinned to the documented
-//! grammar (the reference implementation this module implements lives in
-//! `tests/reference.py` and is differentially enforced by
-//! `tests/test_scrub_log_text_parity.py`); `pem_key_truncated` is the opt-in
-//! lane of the unified secret pass, which delegates to
-//! `secret_impl`'s cited vendor grammars and splices each span to `***`.
-//! `RuleSet::DEFAULT` (what `rules=None` / `LOG_RULES_DEFAULT` means) is
-//! the eleven high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
-//! nine opt-in lanes, `pem_key_truncated`, `uri_userinfo_full`,
-//! `bare_bearer`, `bare_bearer_strict`, `uri_query_creds_bare`,
-//! `auth_headers_extended`, `auth_headers_strict`, `api_key_headers`, and
-//! `uri_userinfo_passwordless`:
+//! # Rule set
 //!
-//! * `uri_userinfo`: `scheme://user:password@host` →
-//!   `scheme://user:***@host`. Scheme and username preserved verbatim,
-//!   empty username handled (the `*`-quantified username class), password
-//!   ending at the last `@` within the authority component (before a hard
-//!   terminator or EOF), and the `\b` word boundary before the
-//!   scheme honored exactly (see `WORD_DEMOTE_RANGES` for the Unicode seam
-//!   that makes a naive `is_alphanumeric` check under-redact). Two delimiter
-//!   tiers end an authority: the unconditional hard terminators
-//!   (`is_authority_hard_terminator`: Python whitespace, `/`, `?`, `#`, and
-//!   the unencoded framing characters `"`, `<`, `>`, `{`, `}`, `[`, `]`) and
-//!   the log delimiters (`is_authority_log_delimiter`: `&`, `;`, `,`, `'`,
-//!   `(`, `)`), which end it only before the first `:`. The username stops at
-//!   either tier; the password keeps every RFC 3986 sub-delimiter and an
-//!   unencoded `@`, so `url=https://example.test&email=ada@example.test`
-//!   leaves the address for the contact-email pass while
-//!   `postgres://user:p&ss;w=d@host` masks its whole password. The framing
-//!   characters are RFC 3986-illegal in userinfo, so that fail-safe boundary
-//!   has two visible outcomes when one appears unencoded in a password. When
-//!   no `@` precedes the framing character (for example
-//!   `postgres://user:p[a]ss@host`, or a JSON-escaped quote in
-//!   `{"dsn":"postgres://svc:Xk9\"m2@db.internal/prod"}` where JSON escaping
-//!   does not percent-encode `"` for the URI scanner), the authority ends at
-//!   that character before any `@` and stays unmasked. When an unencoded `@`
-//!   precedes the framing character (`postgres://svc:Xk9@m2[Qz@db.internal/prod`),
-//!   the authority still ends at the framing character, so only the prefix
-//!   before that earlier `@` masks (`postgres://svc:***@m2[Qz@db.internal/prod`)
-//!   and the remainder stays exposed. Percent-encoding the framing character
-//!   (`p%5Ba%5Dss`, `%22`, and so on) restores full masking in both cases, as
-//!   for a pre-colon delimiter. Further lexical boundaries are
-//!   disclosed rather than guessed: an unencoded log delimiter
-//!   in a username or bare authority token (`https://token&x@host`) reads as
-//!   a field boundary, so a real credential carrying one before the `:` must
-//!   percent-encode it (`%26`, `%3B`, and so on). After the first `:`, a
-//!   canonical port (`1..=65535`, no leading `0`) followed immediately by
-//!   `&`, `;`, or `,` and a `key=` field is read as a glued log field rather
-//!   than a password, so `url=https://example.test:8080&email=ada@example.test`
-//!   keeps the field's `@` for the contact-email pass, and the passwordless
-//!   lane masks `token` in `https://token@host:8080&email=ada@example.test`
-//!   instead of leaking it. Two residual ambiguities stay lexical: a password
-//!   that is exactly a canonical port followed by `&`/`;`/`,` and a `key=`
-//!   (`https://user:8080&email=ada@example.test`) reads as a bare origin, and
-//!   an email-shaped username before a port
-//!   (`https://user@contoso.com:8080&email=ada@example.test`) cannot be told
-//!   from a passwordless token, so `uri_userinfo` leaves it alone while the
-//!   wider lanes mask the username. Percent-encode the delimiter (`%26`,
-//!   `%3B`, `%2C`) in a real password. A double-quoted JSON, bracket, or angle
-//!   field carries a hard terminator before the field and stops cleanly; a
-//!   single-quoted Python repr of a ported URL does not, because `'` is a log
-//!   delimiter only before the first `:`, so it fails toward masking the
-//!   credential whole rather than risking a partial password. If an
-//!   authority-inline repr-escaped PostgreSQL `DETAIL:` marker (`(?:\\r)?\\n[ \t|+]*DETAIL:`,
-//!   shared with `pg_detail_lines`) starts before the authority ends, its
-//!   earliest start acts as an unconditional fail-closed boundary: the span
-//!   from `:` up to the marker masks to `***`, leaving the escaped `DETAIL:`
-//!   segment intact for `pg_detail_lines` to drop. Both hard terminators and
-//!   pre-colon log delimiters (`&`, `;`, `,`, `'`, `(`, `)`) stop the
-//!   authority scan before a later escaped `DETAIL:` marker is reached (so
-//!   `pg://u&x:hunter2\nDETAIL:y@h` leaves the authority unmasked while
-//!   `pg_detail_lines` still drops `\nDETAIL:y@h`), whereas post-colon log
-//!   delimiters do not preempt that boundary (`pg://u:hunter2&x\nDETAIL:y@h`
-//!   masks to `pg://u:***\nDETAIL:y@h` under `uri_userinfo` and `pg://u:***`
-//!   under the default chain).
-//! * `uri_userinfo_full` (opt-in): the widest mode of the SAME pass —
-//!   `scheme://user:password@host` and the passwordless
-//!   `scheme://token@host` both become `scheme://***@host`. The whole
-//!   userinfo segment is credential material once a passwordless authority
-//!   is possible: a bare token in the authority is a credential, and a
-//!   username alone is personal data, so a caller that opts in masks it
-//!   whole rather than stopping at the password. Fused with `uri_userinfo`
-//!   into ONE pass, widest mode winning, so a selection naming both can
-//!   never mask twice or disagree. The authority scan and the escaped
-//!   `DETAIL:` boundary are `uri_userinfo`'s (shared helpers, one gutter
-//!   grammar), and in this mode `detail_start` is never an independent match
-//!   anchor: the marker truncates fail-closed only after a real userinfo
-//!   candidate, so `https://u:p@ss\nDETAIL:`,
-//!   `postgres://user:secret\nDETAIL:` and `https://token@h\nDETAIL:` mask
-//!   through the marker while `https://example.com\nDETAIL:` (a host),
-//!   `https://@host\nDETAIL:` (empty userinfo) and
-//!   `https://:\nDETAIL:` (empty username and password) stay untouched.
-//!   Without an escaped `DETAIL:` marker, text with no `@` in its authority
-//!   (`https://example.com:8080/api`), colon-only userinfo
-//!   (`https://:@host`), `mailto:a@b`, and an `@` in a path, query, or
-//!   fragment stay untouched too, so `host:port` is never mistaken for
-//!   userinfo.
-//! * `uri_userinfo_passwordless` (opt-in): the authority-token lane
-//!   `uri_userinfo` leaves open: a passwordless `scheme://token@host`
-//!   becomes `scheme://***@host`. One authority scan per `://` anchor
-//!   (shared with the full mask through `scan_authority`) fires iff the
-//!   userinfo-ending `@` sits past the authority start AND no `:` precedes it
-//!   in the authority, which is what keeps every `user:password@host` shape with
-//!   the password rule (`scheme://u:p@ss@host`,
-//!   `scheme://user@contoso.com:pass@host`, and `https://:@host` all carry
-//!   a colon before their userinfo-ending `@`), and `https://@host` has no
-//!   userinfo byte at all. A canonical port glued to a `key=` field records the
-//!   last `@` before that first colon as the userinfo end, so a ported token
-//!   masks without swallowing the field. The mask runs to an escaped `DETAIL:`
-//!   marker when one truncates the authority (fail-closed), otherwise to the
-//!   `@` itself, so the `@` and host stay verbatim. Fused with `uri_userinfo`
-//!   into one chain stage when both are selected (independent scans, overlap union,
-//!   one splice), widest mode still winning over both when
-//!   `uri_userinfo_full` joins.
-//! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
-//!   row values, so the whole line is dropped. Two segmenters under one
-//!   name — real-newline lines (`^[ \t|+]*DETAIL:.*$`
-//!   under MULTILINE: line content deleted, the newline kept, so a blank
-//!   line is left behind, a CRLF line's `\r` is consumed with the content,
-//!   and the `[ \t|+]*` gutter class absorbs the `| `/`+ `
-//!   indentation `traceback.format_exception` renders for every line of an
-//!   `ExceptionGroup`/`except*` sub-exception, one layer per nesting
-//!   level), and the `repr()`-flattened runs a traceback's final line
-//!   carries (`(?:\\r)?\\n[ \t|+]*DETAIL:...` with the literal two-character
-//!   `\n`/`\r\n` separators and optional ExceptionGroup gutter, consumed up
-//!   to the first position where the chain's lookahead succeeds: another
-//!   escaped separator, or the repr tail — a quote followed by the run of
-//!   `)`/`]` closers `repr()` ends with (`')` plain, `')])` once the
-//!   exception sits in an ExceptionGroup's list, one more `])` per nesting
-//!   level) with only whitespace to the end of the line, which is what
-//!   preserves a repr's trailing `')"`.
+//! Twenty rules, one name each. `RuleSet::DEFAULT` (`LOG_RULES_DEFAULT`,
+//! `rules=None`) enables the eleven high-precision rules; `RuleSet::ALL`
+//! (`LOG_RULES_ALL`) adds the nine opt-in lanes.
 //!
-//!   > [!WARNING]
-//!   > Security policy: the lookahead's final bare `$` leg is FAIL-CLOSED. An
-//!   > escaped DETAIL run whose tail matches NEITHER safe delimiter — an
-//!   > unterminated repr (no closing quote), or one embedded mid-line with
-//!   > more text after the quote — is scrubbed THROUGH END OF LINE rather
-//!   > than left alone. 0.7.0 pinned the old chain's two non-matches
-//!   > ("an unterminated run is left alone; one terminated by a real
-//!   > newline with no quote before it is left alone") as specified
-//!   > behavior; both are subsumed by the fail-closed leg and both now
-//!   > scrub to end of line. The consumer chain made the delimiter-miss
-//!   > policy explicit: a lookahead miss must delete MORE text, never
-//!   > less of the secret — the 0.7.0 shape let a repr that
-//!   > `traceback`/`repr` never actually renders (or hand-built text)
-//!   > ship its DETAIL payload verbatim, which is the under-redaction
-//!   > direction a scrubber may not take. Both old non-matches were
-//!   > unreachable from real `repr()` output; nothing that 0.7.0 scrubbed
-//!   > differently survives in the new chain's output.
-//! * `auth_headers`: `Authorization` credentials — raw
-//!   (`Authorization: Bearer x`), JSON/repr quoted, or escaped — with the
-//!   schemes `Bearer`/`Token`/`Basic`, plus a standalone
-//!   `Bearer`/`Token`/`Basic` credential. Header name and scheme are
-//!   preserved and only the value becomes `***`; the scheme-to-value
-//!   separator is horizontal whitespace only, so a mask never crosses a
-//!   line. Behind the header name the scheme alone identifies a credential;
-//!   standalone it must also carry at least 16 bytes of value with an ASCII
-//!   digit, so ordinary prose survives. The header-name frame also admits
-//!   `Proxy-Authorization` and `Authorization` behind `=`, and the flattened
-//!   dump's underscore spelling `proxy_authorization` behind either
-//!   delimiter, each behind the shared header-name left boundary, so a name
-//!   that is the tail of a longer one is never a frame. A bare `=`-delimited
-//!   value is one field of a flattened `key=value` dump and stops at `&`;
-//!   quoted values keep an interior `&`, and the `:` frame runs to the end of
-//!   the line. Values opening with an eligible unknown HTTP scheme also mask
-//!   only their proved credential while preserving the scheme
-//!   (`Authorization: SSWS tok123` -> `Authorization: SSWS ***`,
-//!   `Authorization: custom_scheme tok123` -> `Authorization: custom_scheme
-//!   ***`) when the candidate is not also claimed by the opaque arm;
-//!   known-table schemes keep their scheme in every non-strict lane, while an
-//!   ambiguous opaque-shaped candidate outside the table (including a
-//!   punctuation-bearing token the opaque arm claims, such as
-//!   `opaque_tok_with_digit_123456` or `TOKEN_ABC_12345678`) with a proved
-//!   credential fails closed across the whole value with one atomic span and
-//!   preserves clean trailing diagnostics and exact markers or correlation
-//!   tokens. Scheme eligibility requires an ASCII-alpha-leading RFC 9110
-//!   `tchar` token excluding `'` and `&`, and prose that fails the structural or
-//!   single-leading-token proof is spared. Runs BEFORE
-//!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame. Every
-//!   non-strict auth and bare-scheme scanner preserves active owner anchors and
-//!   valid PEM private-key headers by clamping a bare value at the first
-//!   anchor-introducing separator, so a composed pass never overwrites the
-//!   anchor and strands its trailing credential. Partial owners (`oauth_tokens`
-//!   and quoted/escaped-quoted `cookie_headers`) are delegated only when the
-//!   owner is active and covers the complete suffix through a safe record,
-//!   logfmt, outer-closer, or clean iterative chain boundary; strict and
-//!   API-key lanes fail closed over inactive, owner-declined, partial, or
-//!   ambiguous anchors, and reserved anchors rejected by their owner shadow
-//!   generic logfmt field preservation. An already-redacted `***`
-//!   glued to an anchor stays a one-round fixed point. For `Bearer`, `Token`,
-//!   and `Basic`, basic `auth_headers` keeps its single-token value grammar and does not parse
-//!   their `#auth-param` lists; its eligible unknown-scheme arm uses the shared
-//!   proof and quoted or separator-chained grammar. Quoted values and malformed
-//!   closer/quote-led tails fail closed:
-//!   `Authorization: Bearer token="raw-secret"` masks to
-//!   `Authorization: Bearer ***`, `Authorization: Bearer ),secret`,
-//!   `Authorization: Bearer ) "secret"`, and
-//!   `Authorization: Bearer }"secret` mask to `Authorization: Bearer ***`, and
-//!   the scheme-less `Authorization: ""secret` masks to
-//!   `Authorization: ***`. Ordinary single-token trailing prose
-//!   (`Authorization: Bearer super-secret-jwt db connection dropped` ->
-//!   `Authorization: Bearer *** db connection dropped`) and genuine empty
-//!   frames (`Authorization: Bearer "" db prose`) stay intact; compose
-//!   `auth_headers_strict` or `auth_headers_extended` for full parameter-list
-//!   credential framing.
-//!   Across the auth-header, API-key, cookie, and OAuth lanes, quote-aware
-//!   frames scan maximal backslash runs by escape depth: a plain unescaped
-//!   outer quote closes an enclosing JSON or Python-repr string so repr-escaped
-//!   inner quotes (`\\"`) stay content or defer to a later outer quote, and a
-//!   real JSON string ending in a literal escaped backslash closes at the true
-//!   outer quote with sibling fields intact. Nested escaped frames use the
-//!   `1 mod 4` / `3 mod 4` and `2 mod 8` / `6 mod 8` closer and inner-quote
-//!   tables, literal `\uXXXX` escapes are never decoded into delimiters,
-//!   double-escaped OAuth parameter values mask whole including their nested
-//!   quotes, and escaped-wrapper OAuth subframes preserve their `3 mod 8`
-//!   delimiter quotes and outer `1 mod 4` closer. Trailing escaped
-//!   backslashes before safe logfmt keep that field, and ambiguous unframed
-//!   shell text after `\\"` fails closed through the end of the line.
-//! * `bare_bearer` (opt-in): a token-shaped bare `Bearer` credential span
-//!   masks to `Bearer ***`, covering the short and digit-free credentials
-//!   `auth_headers`' conservative bare-scheme guard deliberately spares
-//!   (`Bearer status-secret`, `Bearer ab1234`). Standalone `auth_headers`
-//!   keeps its existing non-PEM masking contract, and this wider shape is a
-//!   separate named rule: when both `auth_headers` and `bare_bearer` are
-//!   selected both grammars scan the input and overlapping value spans are
-//!   unioned before splicing (keeping `auth_headers`' wider span on shared
-//!   matches while ensuring a framed header value never hides a following
-//!   bare-Bearer credential). `bare_bearer` and `bare_bearer_strict` remain
-//!   independent lanes and both apply when selected together. A mid-token
-//!   valid PEM private-key header clamps the token before its separator and
-//!   the truncated prefix is revalidated through the shape guard, so
-//!   `Bearer <token>/-----BEGIN PRIVATE KEY-----` masks only `<token>`. The
-//!   exact matching contract: the protocol
-//!   rules' `[A-Za-z0-9_]` left boundary; an ASCII case-insensitive `Bearer`
-//!   scheme only (never `Token`/`Basic`); a horizontal-whitespace separator
-//!   only; and a value run of RFC 6750 §2.1 `b64token` bytes
-//!   (`[A-Za-z0-9._~+/-]+` plus its trailing `=*` padding) ending at end of
-//!   text, Python whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`,
-//!   `]`, `}`, `>`), one of the punctuation delimiters that terminate a
-//!   credential in prose (`!`, `?`, `#`, `&`, `|`), a literal escaped
-//!   whitespace spelling (`\n`, `\r`, `\t`), or a singly escaped `\"`/`\'`.
-//!   A direct `:` ends the run as well when it closes the phrase (end of
-//!   text, whitespace, or an escaped whitespace spelling follows it) and the
-//!   run is not itself a `key:` anchor: `Bearer host:8080`, `Bearer
-//!   https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
-//!   their colon as value content. A reserved colon-anchored name keeps its
-//!   name instead of being overwritten by this lane. For `Bearer
-//!   Authorization: …`, `Bearer Set-Cookie: …`, `Bearer x-api-key: …`, and
-//!   `Bearer access_token: …`, that preserves the anchor for the downstream
-//!   `cookie_headers`, `api_key_headers`, `oauth_tokens`, and KV rules under
-//!   the full preset. The historical `authorization` suffix rule can also
-//!   reserve a hyphenated name whose plain value has no owning lane. A padded
-//!   run (`Bearer YWJjMTIz==:`) is never a key, so its colon needs no anchor
-//!   check. The run is a VALUE, never an assignment anchor: four local guards
-//!   keep the lane monotonic over `LOG_RULES_DEFAULT`, so enabling it never
-//!   re-exposes what the default chain scrubs. A spaced or quoted `=`/`:`
-//!   after the run marks a key/header frame the token must not overwrite
-//!   (`Bearer key = value`, `{"Bearer access_token": "secret"}`,
-//!   `\"Bearer access_token\": \"secret\"`); only a delimiter separated from
-//!   the run by whitespace or a quote counts, so a direct one stays the
-//!   boundary rule's call. A reserved assignment anchor keeps its name for
-//!   the downstream rule that owns it, both standalone (`Bearer password=
-//!   mysecret`, `Bearer x-api-key=!secret`, `Bearer access_token= ***`) and
-//!   as a boundary-clean suffix (`Bearer db.access_token= ...`, `Bearer
-//!   svc/password= ...`). The `=` guard uses `OAUTH_KEY_NAMES` and
-//!   `PARAM_NAMES` under the word-byte boundary plus `AUTH_HEADER_NAMES` and
-//!   `API_KEY_HEADER_NAMES` under the header-name boundary. The `:` guard
-//!   uses `authorization` and `OAUTH_KEY_NAMES` under the word-byte boundary
-//!   plus `AUTH_HEADER_NAMES`, `COOKIE_HEADER_NAMES`, and
-//!   `API_KEY_HEADER_NAMES` under the header-name boundary. A closing quote
-//!   ends the value only at a
-//!   clean boundary; inside
-//!   a frame that matches the quote the scheme opened, a punctuation
-//!   delimiter and an escaped whitespace spelling end it too, and the
-//!   enclosing outer quote (`\"Bearer dG9rZW4=\"` masks;
-//!   `WWW-Authenticate: Bearer realm="admin"` keeps its parameters). An
-//!   unframed quoted value whose leading space is content is a KV pair
-//!   (`Bearer realm=" admin"`), while an unframed challenge parameter stays
-//!   whole (`Bearer realm="#1"`, `Bearer realm="!admin"`), and a spaced quote
-//!   after the `=` is a spaced assignment (`Bearer realm= "admin"`). The
-//!   disclosed lexical boundary: an unframed `Bearer dG9rZW4=" next` reads as
-//!   `key="value"` and stays, while `"Bearer dG9rZW4=" next`,
-//!   `curl -H 'Bearer dG9rZW4=' https://x`, and
-//!   `{"msg": "failed Bearer dG9rZW4="}` mask cleanly. The run
-//!   must carry an ASCII letter and clear
-//!   one of two shape guards: the STRONG shape (`len >= 6`, any scheme
-//!   case: an ASCII digit, non-hyphen token punctuation (`_ . + / = ~`), or
-//!   internal mixed case) or the HYPHENATED shape (`len >= 8`, scheme
-//!   starting with an uppercase `B`, a `-` flanked by ASCII alphanumerics on
-//!   both sides). A rejected candidate is non-consuming (the scan resumes
-//!   one byte later), so it can never swallow a later credential. The
-//!   guards' disclosed tradeoffs: a sentence-initial `Bearer
-//!   non-transferable` masks, while lowercase prose (`bearer status-secret`,
-//!   `bearer of bad news`) and a plain single word (`Bearer secretword`) do
-//!   not — the opt-in surface buys coverage of the token shapes downstream
-//!   telemetry scrubbers see at the price of some prose specificity.
-//! * `auth_headers_extended` (opt-in): `Authorization`,
-//!   `Proxy-Authorization`, and the flattened dump's `proxy_authorization`
-//!   spelling only (never `WWW-Authenticate`,
-//!   `Proxy-Authenticate`, or `Authentication-Info`), ASCII
-//!   case-insensitively, under the known [`AUTH_HEADER_SCHEMES`] table (the
-//!   fourteen IANA HTTP Authentication Schemes (RFC 9110 §16.4.1) plus the
-//!   five non-IANA de facto schemes `Token`, `ApiKey`, `NTLM`,
-//!   `AWS4-HMAC-SHA256`, and `Hawk`)
-//!   and the structural value grammar of RFC 9110 §11.4 rather than a
-//!   per-scheme parser. A scheme in [`AUTH_HEADER_SCHEMES`] keeps its scheme
-//!   prefix in every non-strict lane. An eligible unknown scheme
-//!   (`SSWS`, `CustomScheme`, `custom_scheme`, an ASCII-alpha-led RFC 9110
-//!   `tchar` token excluding `'` and `&`) followed by horizontal whitespace masks its proved
-//!   credential when it clears the shared structural or single-leading-token
-//!   proof, keeping the scheme and clean trailing diagnostics
-//!   (`Authorization: SSWS tok123` -> `Authorization: SSWS ***`,
-//!   `Authorization: custom_scheme tok123` -> `Authorization: custom_scheme
-//!   ***`). When the candidate is outside [`AUTH_HEADER_SCHEMES`] and the
-//!   opaque arm also claims that exact leading token (at least sixteen bytes
-//!   carrying an opaque tell: dense or sparse mixed case, a hyphenated or UUID
-//!   shape, a digit, or opaque punctuation such as `_ . + ~`), a proved
-//!   credential fails closed across the whole value as one atomic span while
-//!   clean trailing diagnostics, wrapper quotes, and query field cuts survive;
-//!   exact `***` markers and `scrub_secrets` correlation tokens stay intact
-//!   while only the candidate word masks. A short plain lowercase single word
-//!   remains unmasked in non-strict lanes
-//!   unless quoted or structurally a list, while `auth_headers_strict` still
-//!   fails closed on the whole value. Header name and an unambiguous scheme are
-//!   preserved and only the credential becomes `***`. All four value frames are honoured: a plain
-//!   quote, an escaped quote (one streaming unescape level, so an inner
-//!   `\\\"` stays inside the value), the quote that wraps the whole header
-//!   (`curl -H 'Authorization: …'`), and a bare value. A known scheme plus
-//!   horizontal whitespace is followed by either a comma/`&`-chained
-//!   `#auth-param` list (`Digest username=…, realm=…`; each parameter value is
-//!   a token or a literal/escaped quoted string; `Basic abc==` is one
-//!   token68 value, never a parameter list) or a single token (`:` is a
-//!   token byte, so `ApiKey acct:secret123` masks whole); a scheme-less
-//!   value masks only when it is one complete `token68` run at a clean
-//!   boundary (and the whole value inside a quoted frame), at least sixteen
-//!   bytes carrying an ASCII letter and a
-//!   credential tell. The quoted whole-value rule spares multi-word prose,
-//!   and the tells spare two-word PascalCase enum names
-//!   (`PermissionDenied`, `InvalidSignature`). Non-strict unknown-scheme spans
-//!   are credential-only and atomic for unambiguous schemes, and whole-value
-//!   and atomic for ambiguous candidates, so allowlist subjects follow the
-//!   same split. Active owner anchors are
-//!   preserved in the single-token and opaque bare arms, and a valid
-//!   mid-value PEM private-key header clamps the candidate unconditionally.
-//!   When `auth_headers_strict` is selected it completely subsumes this lane;
-//!   otherwise the lane shares the auth-header slot with `auth_headers` and
-//!   the independent `bare_bearer`/`bare_bearer_strict` lanes (overlap union,
-//!   one splice), and an already-masked `***` value is left alone so the pass
-//!   is a one-round value fixed point. A bare
-//!   `=`-delimited value stops at `&`, except inside a quoted auth-param, so
-//!   the next flattened field survives.
-//! * `auth_headers_strict` (opt-in): the same names, framings, and
-//!   delimiter scan, with the scheme table as the only exemption. It completely
-//!   subsumes `auth_headers_extended`, and when `auth_headers` is also selected
-//!   it pairs with an O(N) legacy complement outside strict-owned header frames
-//!   that still masks hyphen-prefixed `*Authorization:`, Unicode-folded header
-//!   names, and standalone `Bearer`/`Token`/`Basic` credentials. A value
-//!   whose first word is in [`AUTH_HEADER_SCHEMES`] keeps its scheme prefix,
-//!   reuses `auth_headers_extended`'s quoted-frame and `#auth-param` spans,
-//!   and resolves a bare non-parameter credential at the RFC 9110
-//!   single-credential boundary: the credential is one token or one quoted
-//!   string, so trailing log prose survives
-//!   (`Authorization: Bearer super-secret-jwt db connection dropped` ->
-//!   `Authorization: Bearer *** db connection dropped`,
-//!   `Authorization: Digest response=deadbeef db connection dropped` ->
-//!   `Authorization: Digest *** db connection dropped`), while nested known
-//!   schemes (`Authorization: Bearer Token <value>` ->
-//!   `Authorization: Bearer ***`), an unclosed or quote-desynchronized value
-//!   (`Authorization: Bearer "unclosed secret` -> `Authorization: Bearer ***`),
-//!   closer-led values (`Authorization: Bearer )secret` ->
-//!   `Authorization: Bearer ***`), and glued non-boundary tails (compact `,`/`;`
-//!   without a record tail or recognized anchor, glued closers, quotes, or
-//!   backslashes such as `Authorization: Bearer tok,mac=secret`,
-//!   `Authorization: Bearer tok;mac=secret`, and
-//!   `Authorization: Bearer tok)secret`) fail closed. An exact `***` and a
-//!   correlation token are the already-redacted form and stay verbatim
-//!   (`Authorization: Bearer ***`,
-//!   `Authorization: Bearer <head>~<12 hex>`), which makes the lane a
-//!   one-round value fixed point.
+//! Default rules:
 //!
-//!   URI-query parameters are bounded across all three header names when one
-//!   is immediately preceded by `?` or `&` with an `=` delimiter. For
-//!   recognized schemes and scheme-collapsed correlation tokens the bare value
-//!   stops at ASCII or Python Unicode whitespace, a literal `\t`, `&`, and a
-//!   record `,`/`;` boundary while compact `,`/`;` stay value content
-//!   (`?authorization=Bearer tok123\trejected` keeps its `\trejected` tail).
-//!   Unknown schemes and opaque or punctuation-led values fail closed through
-//!   a closed quote, a structural closer, `&`, a logfmt field, or end of
-//!   record, so `GET https://x/v1?authorization=tok_secret rejected` becomes
-//!   `GET https://x/v1?authorization=***`. A flattened `=` field not preceded
-//!   by `?` or `&` keeps RFC 9110 comma-OWS behavior.
+//! * `uri_userinfo`: masks the password in `scheme://user:password@host` to
+//!   `***`, preserving scheme and username. The authority ends at hard
+//!   terminators (Python whitespace, `/`, `?`, `#`, and the unencoded
+//!   framing characters `"`, `<`, `>`, `{`, `}`, `[`, `]`) and, before the
+//!   first `:`, at log delimiters (`&`, `;`, `,`, `'`, `(`, `)`). An inline
+//!   repr-escaped PostgreSQL `DETAIL:` marker acts as a fail-closed boundary.
+//! * `pg_detail_lines`: drops PostgreSQL `DETAIL:` lines, both real-newline
+//!   lines (`^[ \t|+]*DETAIL:.*$`, newline kept) and repr-flattened runs with
+//!   literal `\n`/`\r\n` separators, preserving a repr's trailing closers.
+//!   Escaped runs with unsafe or missing delimiters scrub through end of line.
+//! * `auth_headers`: masks credentials in `Authorization`,
+//!   `Proxy-Authorization`, and `proxy_authorization` headers and guarded
+//!   standalone `Bearer`/`Token`/`Basic` credentials. Header name, scheme, and
+//!   framing stay; only the credential becomes `***`. It honors quoted,
+//!   escaped, wrapper, and bare frames, query-field boundaries, PEM and
+//!   active-owner anchors, known schemes in [`AUTH_HEADER_SCHEMES`], eligible
+//!   unknown schemes, and exact `***` or `scrub_secrets` correlation tokens.
+//!   Ambiguous opaque values fail closed while clean trailing diagnostics
+//!   survive. `Bearer`, `Token`, and `Basic` keep the single-token grammar;
+//!   the extended and strict lanes add full RFC 9110 `#auth-param` framing.
+//! * `cookie_headers`: masks the whole value of `Cookie` and `Set-Cookie`
+//!   headers when the value begins with an RFC 6265 `<cookie-name>=` pair.
+//!   Quoted comma lists and attributes mask together; a quoted-key record
+//!   sibling stays; unparseable suffixes fail closed.
+//! * `oauth_tokens`: masks RFC 6749 `access_token`, `refresh_token`, and
+//!   `client_secret`, OpenID Connect `id_token`, RFC 7523
+//!   `client_assertion`, and their camelCase spellings behind `=` or `:`,
+//!   treating backslash-escaped sequences as credential content.
+//! * `jwt_tokens`: masks a bare JWS compact token (two `eyJ`-led base64url
+//!   segments plus a signature segment) at word boundaries.
+//! * `presigned_url_sigs`: masks `X-Amz-Signature`, `X-Amz-Security-Token`,
+//!   `X-Goog-Signature`, `signature`, and `sig` values behind `=`, preserving
+//!   an existing correlation token.
+//! * `secret_tokens`: applies the high-precision `secret_impl` vendor
+//!   grammars and complete PEM blocks, splicing each span to `***`.
+//! * `uri_query_creds`: masks `[?&]name=value` for the six shared credential
+//!   parameter names (`aws_secret_access_key`, `password`, `passphrase`,
+//!   `passwd`, `pwd`, `sslpassword`) case-insensitively.
+//! * `uri_query_creds_extended`: the same `[?&]` anchor over the closed
+//!   extended credential-key set (the shared six plus ops, cloud, webhook,
+//!   OAuth, and signing names such as `sig`, `api_key`, `sas_token`,
+//!   `token`, `secret`, and `auth`).
+//! * `libpq_conninfo_creds`: the keyword/value anchor of the query pass
+//!   (`name=value` not preceded by a word byte), covering libpq conninfo,
+//!   env, INI, and logfmt assignments. Values may be unquoted (stopping at
+//!   whitespace or `&`, never at `@`), single-quoted, or double-quoted,
+//!   honoring backslash escapes and SQL quote doubling. The query and
+//!   conninfo anchors share one leftmost-first pass, so a spliced mask never
+//!   becomes an anchor for another grammar in the same round.
 //!
-//!   Under `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame
-//!   whose whole credential is a scheme-collapsed `scrub_secrets` correlation
-//!   token whose head is in
-//!   [`AUTH_HEADER_SCHEMES`] (`Authorization: Bearer~<12 lowercase hex>`) is
-//!   preserved with clean trailing diagnostics (`Authorization:
-//!   Bearer~2cfeea2142b1 :: 401`), while quoted, escaped-quoted,
-//!   double-escaped-quoted, wrapper-quoted, and quoted-key frames stay
-//!   excluded. Trailing text is a lexical boundary, not a certification that
-//!   the remainder is benign: glued material
-//!   (`Bearer~2cfeea2142b1&hunter2secret` ->
-//!   `Bearer~2cfeea2142b1&***`), a nested known scheme, a following emitted
-//!   correlation token, a trailing `***` prefix, and an inactive reserved
-//!   anchor all fail closed.
+//! Opt-in rules:
 //!
-//!   Known-scheme single-token credentials across the auth-header lanes and
-//!   bare scheme-collapsed correlation tokens under `auth_headers_strict` /
-//!   `LOG_RULES_ALL` preserve a narrow whitespace-flanked `::` diagnostic tail
-//!   whose status is a three-digit HTTP status `100..=599` followed by an
-//!   existing clean boundary:
-//!   `Authorization: Bearer super_secret_token_987654321 :: 401` becomes
-//!   `Authorization: Bearer *** :: 401` under `auth_headers`,
-//!   `auth_headers_extended`, `auth_headers_strict`, and `LOG_RULES_ALL`.
-//!   Non-strict unknown-scheme credentials (single-token, quoted, and
-//!   comma-list) preserve the same clean diagnostic, while under
-//!   `auth_headers_strict` and `LOG_RULES_ALL` unknown-scheme values still mask
-//!   whole (`Authorization: CustomScheme "tok123" :: 401` becomes
-//!   `Authorization: ***`) and scheme-less `Authorization: opaque_tok :: 401`
-//!   becomes `Authorization: ***`. `auth_headers` and `auth_headers_extended`
-//!   leave `opaque_tok :: 401` unchanged, while `auth_headers_extended` masks a
-//!   credential-shaped scheme-less token (`opaque_tok_with_digit_123456 :: 401`
-//!   becomes `*** :: 401`). Chained `:: 401 :: 502` and `:: 401 Unauthorized` survive.
-//!   `auth_headers`, `auth_headers_strict`, and `LOG_RULES_ALL` fail closed on
-//!   every other colon form each lane recognizes (`:`, `:::`, `::401`,
-//!   out-of-range statuses, glued status text, and structural runs after the
-//!   status) with all colon and container-bracket protections intact.
-//!   `auth_headers_extended` keeps its existing single-token trailing-prose
-//!   behavior for those other forms.
+//! * `pem_key_truncated`: masks a PEM BEGIN header whose matching END never
+//!   arrives through end of text, failing closed. It runs inside the unified
+//!   secret pass.
+//! * `uri_userinfo_full`: masks the whole userinfo segment of
+//!   `scheme://userinfo@host` to `***`, covering passwordless authorities too.
+//! * `uri_userinfo_passwordless`: masks a passwordless
+//!   `scheme://token@host` userinfo to `***`.
+//! * `bare_bearer`: masks token-shaped bare `Bearer <token>` spans that the
+//!   default `auth_headers` bare-scheme guard deliberately spares, under a
+//!   strong shape guard or a hyphenated shape guard.
+//! * `bare_bearer_strict`: the same lane with a length-plus-alphanumeric
+//!   shape predicate, masking any plain word of six or more bytes after
+//!   `Bearer`.
+//! * `uri_query_creds_bare`: the extended query key set with byte 0 admitted
+//!   alongside `?` and `&`, so an unanchored leading `key=value` field masks.
+//! * `auth_headers_extended`: extends the structural RFC 9110 §11.4 value
+//!   grammar, including scheme-less opaque tokens; known schemes in
+//!   [`AUTH_HEADER_SCHEMES`] keep their prefix.
+//! * `auth_headers_strict`: the same header names, framings, and delimiter
+//!   scan, preserving prefixes for known schemes in [`AUTH_HEADER_SCHEMES`]
+//!   and preserving exact `***` or `scrub_secrets` correlation tokens;
+//!   unknown and ambiguous values fail closed. It subsumes
+//!   `auth_headers_extended` and pairs with `auth_headers`' legacy complement.
+//! * `api_key_headers`: masks the values of the six `*api-key` / `api_key`
+//!   header spellings behind `:` or `=`, including comma and quoted lists,
+//!   preserving complete active-owner anchors and clean field tails.
 //!
-//!   A bare value that opens with any other `tchar` scheme word (excluding
-//!   `'` and `&`) followed by horizontal whitespace is an unknown scheme, and the credential after that
-//!   word masks while a later logfmt field or recognized anchor survives:
-//!   `Authorization: CustomScheme token=secret`,
-//!   `Authorization: CustomScheme k1, k2`, and
-//!   `Authorization: CustomScheme k1, token=secret` become
-//!   `Authorization: ***`, while
-//!   `Authorization: CustomScheme token=secret status=200` becomes
-//!   `Authorization: *** status=200` and
-//!   `Authorization: CustomScheme k1, status=200 request_id=abc` becomes
-//!   `Authorization: *** request_id=abc`. Quoted and mixed strict header lists
-//!   mask atomically too (`Authorization: "KEY_ONE", "KEY_TWO"`,
-//!   `Authorization: k1, "k2"`, `Authorization: CustomScheme k1, "k2"`, and
-//!   `Authorization: CustomScheme k1, "a status=SECRET"` all become
-//!   `Authorization: ***`), while a quoted-key record boundary keeps its
-//!   following sibling (`Authorization: CustomScheme k1, "next": "safe"}`
-//!   becomes `Authorization: ***, "next": "safe"}`) and a preserved `***`
-//!   first element keeps traversing (`Authorization: ***, "k2"` becomes
-//!   `Authorization: ***, ***`). A single unquoted `name=value` in
-//!   that first slot is credential material too, so
-//!   `Authorization: opaque_tok status=500` becomes `Authorization: ***`, and a
-//!   credential that is not a parameter at all, such as
-//!   `Authorization: CustomScheme secret-value`, masks whole as well, while a
-//!   recognized active anchor in that slot stays with its own lane
-//!   (`Authorization: opaque_tok Cookie: sid=1` ->
-//!   `Authorization: *** Cookie: ***` when `cookie_headers` is active, and
-//!   `Authorization: ***` when it is not). The scheme scan excludes `'` and
-//!   `&` so an enclosing Python/repr quote or a flattened query field keeps
-//!   its boundary, and it never consumes an inline header or PEM anchor
-//!   (`Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----`), so the
-//!   anchor keeps its own lane. A comma-only value such as
-//!   `Authorization: ,,` carries no credential and stays unchanged.
+//! # Order and composition
 //!
-//!   A value that opens with no scheme word followed by horizontal
-//!   whitespace, such as `Authorization: opaque_tok`,
-//!   `Authorization=opaque_tok`, or `{"authorization": "short_tok"}`, masks
-//!   whole and runs to the earliest strict terminator: a real or literal
-//!   `\r`/`\n` or end of text, `&` at a query-field or safe non-query boundary,
-//!   an unquoted structural closer (`)]}>"'`, unless opening a quoted or
-//!   closer-led credential), a following nonempty `[ \t]+name[ \t]*=value`
-//!   field, an owner-valid anchor at value start or mid-value (including
-//!   after a quote, escape, or non-word/non-`-` separator), or a trailing
-//!   `,`/`;` before Python whitespace, `&`, or end of text. A valid PEM
-//!   private-key header (`-----BEGIN PRIVATE KEY-----` or
-//!   `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`) is preserved
-//!   unconditionally. Every other value-start and mid-value anchor is
-//!   preserved only when its owning lane is active and the anchor satisfies
-//!   that lane's complete-coverage grammar: `Cookie:` / `Set-Cookie:` with an
-//!   RFC 6265 `<cookie-name>=` pair for `cookie_headers`, an OAuth parameter
-//!   key with a non-empty value for `oauth_tokens`, an API-key header for
-//!   `api_key_headers`, or a nested auth header for `auth_headers_strict`.
-//!   Payloads that fail the owning lane's grammar (such as
-//!   `Authorization: Cookie: plainsecretvalue`,
-//!   `Authorization: -----BEGIN secret123`, and
-//!   `Authorization: access_token=, secret123`) fail closed to `***`. Strict
-//!   and API-key lanes gate nested `Authorization`/`Proxy-Authorization`/
-//!   `proxy_authorization` headers strictly on `auth_headers_strict` being
-//!   active, never on the legacy `auth_headers` lane, and never delegate
-//!   legacy hyphen-prefixed or Unicode-folded auth headers; they fail closed
-//!   across them. Running `auth_headers_strict` or `api_key_headers` without
-//!   its owning companion lane fails closed over foreign anchors, while
-//!   composing the owning lane preserves a complete anchor. When an owning lane
-//!   is active, whether from the
-//!   selected rule set or from another builtin compiled into the same
-//!   `CompiledRedactor`, the non-strict auth scanners preserve that owner's
-//!   valid anchors so the owning lane masks the following secret, and valid
-//!   mid-value PEM private-key headers are preserved unconditionally across the
-//!   auth and bare-Bearer lanes. Each lane scan hoists one stack-allocated
-//!   `AnchorScanMemo` holding (non-exhaustively) two interval slots (one per
-//!   query-field context) restricted to stateless unquoted OAuth spans, an
-//!   exact last-candidate cache keyed by anchor context, cold-path `BTreeMap`s
-//!   for multi-anchor chain verdicts, multi-step handoff chains, and nested
-//!   legacy empty-header chains, two verified bare fail-closed record-suffix
-//!   ranges, a line-scoped bare-cookie tail cache that
-//!   certifies neutral-state ranges and splices proven equivalent suffixes, a
-//!   shared two-slot verified prose-tail bank recording clean endpoints and
-//!   negative-rejection ranges, eight verified policy-free whitespace-tail
-//!   slots keyed by query-field and quote-closer context, four-way per-probe
-//!   record-tail and list-value suffix banks covering colon and equals fields
-//!   with certified loop-top splicing, exact landing-rejection replay, and
-//!   query-`&` prefix-delimiter state matching, and conninfo's line-scoped
-//!   sibling-sequence verdict memo (O(N log N)),
-//!   with zero heap allocation on ordinary single-anchor paths. Deferred `api_key` owner/fallback
-//!   suppression adds its sort/partition path, and conninfo's line container
-//!   views cover escape arities `0..=8` (at most 9 views per line, each built
-//!   once in `O(N)`, so total view work and retained memory stay `O(N)` per
-//!   line) with `O(log K)` active-container lookup, a stack-inline slot for a
-//!   single opener, and fail-closed behavior above arity 8. The punctuation,
-//!   container-bracket, and empty-quote grammar work is linear in the input
-//!   outside the certified-tail memo sorted-spill lookup factor, the cookie
-//!   wrapper line index sorted-spill lookup factor (`WrapperLineIndex` spills
-//!   `plain_spans` to a sorted `Vec` and `encoded` to a `BTreeMap`, with
-//!   logarithmic lookups past inline capacity), and the four-key strict-tail
-//!   bank fallback, and its line-scoped container index
-//!   is bounded by the furthest queried offset on the active line; cold
-//!   multi-anchor chains retain the O(N log N)
-//!   `BTreeMap` bound. In a colon-framed value `&` ends
-//!   the value only before a complete active
-//!   handoff, a non-anchor logfmt field, or an empty record tail; in an
-//!   `=`-delimited query field a clean `&` ends the field, with a tail
-//!   rejected by the active strict guard failing closed across the separator. A
-//!   pre-existing `***` immediately before a
-//!   preserved anchor keeps its exact width in one round.
+//! The canonical application order is the chain's own, not a caller choice:
+//! the userinfo pass (`uri_userinfo`, or widest-mode-wins
+//! `uri_userinfo_full`; `uri_userinfo_passwordless` fuses with it when both
+//! are selected), then `pg_detail_lines` (real-newline then escaped pass),
+//! then the protocol rules (`auth_headers` and family, `cookie_headers`,
+//! `api_key_headers` as its own pass, `oauth_tokens`, `jwt_tokens`,
+//! `presigned_url_sigs`), then the combined conninfo credential pass
+//! (`uri_query_creds`, `uri_query_creds_extended`, `uri_query_creds_bare`,
+//! `libpq_conninfo_creds`), then the unified secret pass (`secret_tokens` plus
+//! the opt-in `pem_key_truncated` lane) last. The order is a contract: for
+//! example, `uri_userinfo` precedes `pg_detail_lines` so a DETAIL deletion
+//! cannot consume the `@` a userinfo mask anchors on, and `auth_headers`
+//! precedes `jwt_tokens` so `Authorization: Bearer <jwt>` keeps its frame.
 //!
-//!   Frame punctuation is read syntactically. An initial colon-glued or
-//!   repeated `&` run is credential material (`Authorization:
-//!   &mac=TOPSECRET123`, `Authorization: &next=1`, `Authorization:
-//!   &&mac=TOPSECRET123`, `Authorization: &;mac=TOPSECRET123`, and
-//!   `Authorization: ; &mac=TOPSECRET123` all become `Authorization: ***`),
-//!   while a clean trailing logfmt field after one glued `&` survives
-//!   (`Authorization: &mac=TOPSECRET123&next=1` -> `Authorization:
-//!   ***&next=1`). An `=`-delimited query field (`authorization=&next=1`) and
-//!   a spaced `& <field>` (`Authorization: & status=200`, `Authorization:
-//!   ""& status=200`) stay unchanged. Container brackets are matched
-//!   structurally against the line: clean matched openers flatten to the same
-//!   value (`(Authorization: ) status=200`, `[Proxy-Authorization: ]
-//!   status=200`, and `[(Authorization: Bearer ), (x-api-key: )] status=200`
-//!   under `LOG_RULES_ALL`), while orphan or excess leading closers fail closed
-//!   (`Proxy-Authorization: ] mac=TOPSECRET123` -> `Proxy-Authorization: ***`,
-//!   `(Authorization: )) status=200` -> `(Authorization: ***`, and
-//!   `Error(failed Authorization: ) status=200` -> `Error(failed
-//!   Authorization: ***`). A comma re-arms only an opener of kind `(`, `[`, or
-//!   `{` that just closed an item; `;`, `<`, and dirty or unclosed openers do
-//!   not. Known-scheme leading commas route through the strict value walk
-//!   (`Authorization: Bearer , TOPSECRET123` -> `Authorization: Bearer ***`
-//!   across all schemes), and an empty initial semicolon no longer fabricates
-//!   a mask (`Authorization: ;;`, `x-api-key: ;;`, and `Authorization: ;,
-//!   status=200` stay unchanged). The immediate `;&<field>` guard keeps the
-//!   pinned `x-api-key: ;&next=1` -> `x-api-key: ***&next=1` behavior, while
-//!   `Authorization: ; &mac=TOPSECRET123` and `Authorization: ; ]
-//!   mac=TOPSECRET123` fail closed. An immediately empty wrapper quote whose
-//!   close glues credential content masks through the bare grammar (for
-//!   example `{"msg": "Authorization: ""Zq9SecretMarker"}` -> `{"msg":
-//!   "Authorization: ***"}`, and `{"msg": "x-api-key:
-//!   ""Zq9SecretMarker"}` -> `{"msg": "x-api-key: ***"}`); closer-led
-//!   empty-quote tails fail closed (`Authorization: ) "" status=200` ->
-//!   `Authorization: ***`) while `Authorization: Bearer "" db prose` and a
-//!   clean empty wrapper frame stay unchanged. The `;&<k>=<v>` shape
-//!   (`Authorization: ;&mac=TOPSECRET123` -> `Authorization:
-//!   ***&mac=TOPSECRET123`) and a resolved-prefix `&<k>=<v>` shape
-//!   (`Authorization: Bearer Token &mac=TOPSECRET123` -> `Authorization:
-//!   Bearer *** &mac=TOPSECRET123`) are explicit syntactic boundaries. Under
-//!   `LOG_RULES_DEFAULT` the default tuple includes `auth_headers`,
-//!   `cookie_headers`, `oauth_tokens`, and `secret_tokens`, so
-//!   `Authorization: Bearer Cookie: sid=secret123` becomes
-//!   `Authorization: Bearer Cookie: ***` and
-//!   `Authorization: Bearer access_token : secret123` becomes
-//!   `Authorization: Bearer access_token : ***`, while
-//!   `Authorization: Bearer x-api-key:secret123` and
-//!   `Authorization: Bearer x-api-key=secret123` remain
-//!   `Authorization: Bearer ***` because `api_key_headers` is opt-in. A
-//!   `CompiledRedactor` folds every compiled builtin's owned anchors at compile
-//!   time and threads that union into each builtin scan, so separately composed
-//!   same-stage or multi-stage builtins preserve each other's anchors while each
-//!   rule keeps its own name, label, stage, allowlist, priority, and
-//!   replacement; standalone compiled auth builtins keep the standalone
-//!   non-regression. A quoted
-//!   frame masks whole to its closer and fails closed to the line end when
-//!   unclosed (exempting only valid PEM private-key headers so multi-line key
-//!   bodies stay with `secret_tokens`/`pem_key_truncated`); an empty or
-//!   whitespace-only value is not a mask, and an exact `***` or a correlation
-//!   token is preserved. A leading redacted prefix at a clean boundary also
-//!   survives while the remaining value masks. There is no exemption for an
-//!   unknown `<word> ***`: `Authorization: my_secret_token ***` becomes
-//!   `Authorization: ***`. A `=`-padding-shaped `name` never ends a value, so
-//!   `Authorization: ) abc==`, `Authorization: &abc==`,
-//!   `Authorization: *** abc==`, and `Authorization: Bearer abcdef123456)abc==`
-//!   mask the padded token. Ordinary paths are linear; sorted-spill lookups
-//!   add a log factor. The disclosed tradeoff: an
-//!   unrecognized scheme word is credential material, so
-//!   `authorization: granted` becomes `authorization: ***`.
-//! * `bare_bearer_strict` (opt-in): the same left boundary, ASCII-CI
-//!   `Bearer` scheme, horizontal-whitespace separator, RFC 6750 `b64token`
-//!   run plus `=*` padding, right boundary, four monotonic guards,
-//!   `Bearer ***` non-match, and correlation-token preservation as
-//!   `bare_bearer`; only the shape predicate changes to
-//!   `len >= BARE_BEARER_MIN_STRONG_BYTES` AND one ASCII alphanumeric byte,
-//!   which masks `Bearer 1234567890`, `Bearer SECRETTOKENVALUE`, and
-//!   `Bearer abcdefghijklmnop` while sparing `Bearer ------` and
-//!   `Bearer ......`. A second `Bearer` is the inner token's scheme, so
-//!   `Bearer Bearer 1234567890` becomes `Bearer Bearer ***` (the rejected
-//!   outer candidate is non-consuming). `log:bare_bearer` alone keeps its
-//!   existing non-PEM behavior. Strictly O(N). The disclosed tradeoff: any
-//!   plain word of six or more bytes after `Bearer` or `bearer` is masked as
-//!   a credential, so English prose such as `Bearer credentials missing`
-//!   becomes `Bearer *** missing` and `bearer authentication required`
-//!   becomes `bearer *** required`.
-//! * `api_key_headers` (opt-in): the six header spellings `x-goog-api-key`,
-//!   `x_goog_api_key`, `x-api-key`, `x_api_key`, `api-key`, and `api_key`
-//!   (longest first, ASCII case-insensitive, bounded away from identifier
-//!   words and `-` so `my_api_key:` and `some-api-key:` are not
-//!   frames), behind `:` or `=` in all four value frames. Every value masks up
-//!   to its strict bare or quoted record boundary because these headers carry a
-//!   bare credential with no scheme. Bare and quoted values continue across
-//!   RFC 9110 comma-OWS list separators and compact quoted/mixed lists,
-//!   masking every element while preserving trailing non-anchor logfmt fields,
-//!   complete active-owner anchors, following query fields, outer closers, preserved
-//!   `***`/correlation-token prefixes, and closer-led lists such as
-//!   `x-api-key: k1, (k2), k3` (`x-api-key: "KEY_ONE", "KEY_TWO"` and
-//!   `x-api-key: k1, "k2"` become `x-api-key: ***`, while a wrapper-quoted
-//!   `curl -H 'x-api-key: "KEY_ONE"' https://x` becomes
-//!   `curl -H 'x-api-key: "***"' https://x`).
-//!   An exact `***` or correlation token stays, so the lane is a one-pass value
-//!   fixed point.
-//!
-//!   URL query parameters are bounded as URI-query fields across all six
-//!   names when one is immediately preceded by `?` or `&` with an `=`
-//!   delimiter: the bare value stops at ASCII or Python Unicode whitespace, a
-//!   literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
-//!   stay value content. `GET https://x/v1?api_key=tok_secret rejected`
-//!   becomes `GET https://x/v1?api_key=*** rejected`, and `?api_key=***
-//!   rejected` is an unchanged fixed point with borrowed identity and zero
-//!   spans when `api_key_headers` is active.
-//!
-//!   When `api_key_headers` is active, standalone, composed with
-//!   `uri_query_creds*`, or under `LOG_RULES_ALL`, it owns `[?&]api_key=` in
-//!   the conninfo pass and advances past the exact owned value extent, so
-//!   JSON and shell wrappers stay valid and compact JSON siblings still mask:
-//!   `{"url":"https://x?api_key=tok","next":"https://y?token=secret&ok=1"}`
-//!   becomes
-//!   `{"url":"https://x?api_key=***","next":"https://y?token=***&ok=1"}`,
-//!   and `{"url":"https://x?api_key=abc;password=secret", "status": 401}`
-//!   becomes `{"url":"https://x?api_key=***", "status": 401}`. Byte-0
-//!   `api_key=`, `apikey`, and other query names fall outside the
-//!   `[?&]api_key=` delegation rule and keep their existing lane behavior;
-//!   `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
-//!   standalone `uri_query_creds_bare` keep their existing owned behavior and
-//!   one compiled span on `?api_key=***` (the shared-six `uri_query_creds`
-//!   selection does not match `api_key`). The query walks and cursor advance
-//!   are linear with bounded stack state. Clean no-edit fixed points allocate
-//!   nothing on a rule-free `Cow::Borrowed` path: standalone
-//!   `auth_headers_strict`, `api_key_headers`, clean `[?&]api_key=***`, these
-//!   walks, active-owner cursor advances, and unbracketed conninfo scans;
-//!   companion strict+legacy scans keep strict frames
-//!   inline through eight frames and spill linearly above that, while plain
-//!   bracketed conninfo lines allocate linearly through the line-scoped
-//!   bracket index and multi-opener/nested lines additionally retain bounded
-//!   line container views for arities `0..=8` with `O(log K)` active-container
-//!   lookups.
-//!
-//!   Runs as its OWN pass
-//!   immediately after
-//!   `cookie_headers` and before `oauth_tokens` (never inside the auth-header
-//!   union) so `Cookie: sid=1; x-api-key=secret` masks its whole cookie value
-//!   and never rescans the masked text.
-//! * `cookie_headers`: HTTP `Cookie` and `Set-Cookie` headers — raw,
-//!   JSON/repr quoted, escaped, or wrapper-quoted (`curl -H 'Cookie: …'`,
-//!   `Error('Cookie: …')`). Header name, optional quotes, and `[ \t]*:[ \t]*`
-//!   are preserved verbatim while the entire cookie value (all pairs and
-//!   attributes, including `Expires=` dates with commas and colons) masks to
-//!   `***`. To avoid false positives on prose (`"cookie: chocolate chip"`)
-//!   and keep masked output a strict 1-round fixed point (`"Cookie: ***"`),
-//!   the value must begin with an RFC 6265 `<cookie-name>=` token
-//!   (`[A-Za-z0-9_.\-$~+]+=`). Commas after a quoted cookie value continue the
-//!   mask across comma-joined quoted cookie lists
-//!   (`Cookie: theme="dark", session=SECRETVALUE` and
-//!   `Cookie: a="foo', bar", b=SECRET` become `Cookie: ***`), a quoted-key
-//!   record boundary keeps its sibling
-//!   (`Cookie: theme="dark", "user": "ada"` becomes
-//!   `Cookie: ***, "user": "ada"`), real or literal newlines end the mask
-//!   cleanly, and a suffix that is neither a continuation nor a record
-//!   boundary is fail-closed (`Cookie: theme="dark", status=500` becomes
-//!   `Cookie: ***`). Runs immediately after `auth_headers`, so
-//!   cookie values mask whole before `api_key_headers`, `oauth_tokens`,
-//!   `jwt_tokens`, conninfo,
-//!   and `secret_tokens`.
-//! * `oauth_tokens`: RFC 6749's `access_token`/`refresh_token`, OpenID
-//!   Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`,
-//!   RFC 7523 §2.2's `client_assertion`, and the camelCase JSON spellings
-//!   of each, case-insensitively, behind a `=` (query or bare) or a `:`
-//!   (bare, JSON, repr, escaped) — key and delimiter preserved, value `***`.
-//!   Backslash escapes in the value (`\u005a`, `\/`, `\\`) are credential
-//!   content and mask with it. Normal quoted values consume quote-bearing
-//!   escapes too. Escaped-JSON values consume quote-bearing escapes followed
-//!   by credential content and stop before their closing escaped quote,
-//!   resolving a structural closer against any later quote escape; unquoted
-//!   values stop before quote-bearing escapes.
-//! * `jwt_tokens`: a bare JWS compact token (two `eyJ`-led base64url
-//!   segments plus a signature segment, at word boundaries) becomes `***`; the strict segment grammar
-//!   keeps a three-label hostname from matching.
-//! * `presigned_url_sigs`: `X-Amz-Signature`, `X-Amz-Security-Token`,
-//!   `X-Goog-Signature`, `signature` and `sig` values behind a `=` at an
-//!   anchor — name and `=` preserved, value `***`. A value that is already a
-//!   correlation token is probed before the narrower signature class, so
-//!   `?sig=AKIA~d46f248e6407` is preserved rather than cut to
-//!   `?sig=***~d46f248e6407`.
-//! * `secret_tokens`: the high-precision `secret_impl` grammars (every
-//!   prefixed/marker vendor rule plus complete PEM blocks; NO bare 40-hex
-//!   git SHAs), each span spliced to `***`. It runs LAST, after the conninfo
-//!   pass, and the opt-in `pem_key_truncated` lane joins it in the SAME
-//!   unified scan: a PEM BEGIN whose matching END never arrives redacts
-//!   through end of text (fail-closed — a cut-off log line cannot leave key
-//!   bytes behind).
-//! * `uri_query_creds`: the URI-query anchor of the conninfo credential
-//!   pass — `[?&]name=value` → `[?&]name=***` over the six shared
-//!   credential names, the grammar documented under
-//!   `libpq_conninfo_creds` below.
-//! * `uri_query_creds_extended`: the SAME `[?&]` anchor over the
-//!   EXTENDED credential-key set — the six shared names plus the
-//!   ops-standard query-parameter names the adoption verdict flagged
-//!   (`sig=`, `api_key=`, `sas_token=`) and the evidenced cloud, webhook,
-//!   OAuth, and signing credential names (`access_key`, `access_token`,
-//!   `account_key`, `api_key`, `apikey`, `auth`, `auth_token`,
-//!   `aws_session_token`, `bearer_token`,
-//!   `client_assertion`, `client_secret`, `key`, `oauth_token`,
-//!   `passkey`, `private_key`, `pw`, `refresh_token`, `sas_token`,
-//!   `secret`, `secret_access_key`, `secret_key`, `session_token`,
-//!   `shared_key`, `sig`, `signing_secret`, `token`, `webhook_secret`).
-//!   The names
-//!   are the published scanner lists,
-//!   transcribed and closed: ESLint `no-credentials-in-query-params`
-//!   (eslint-plugin-browser-security)'s default sensitive terms
-//!   (`password`, `token`, `secret`, `api_key`/`apiKey`, `auth`),
-//!   detect-secrets' AWS secret-keyword list (`key`, `pass`, `password`,
-//!   `pw`, `pwd`, `token`), and Azure's own SAS
-//!   query grammar (`?sv=...&sig=...`, `sig` the shared-signature
-//!   parameter, `sas_token` the wrapper spelling), the credential-in-
-//!   URL problem class CWE-598 names (query strings land in access
-//!   logs, proxy logs, browser history, and the `Referer` header).
-//!   Judicious cuts: no `session`/`sessionid`/`sid` (session
-//!   IDENTIFIERS are not credentials; a masked `sid=` corrupts a log
-//!   line for nothing). The set stays closed: names arrive as evidence
-//!   names them, never by pattern (`access_token=` is the canonical
-//!   CWE-598 leak shape; `refresh_token=`/`oauth_token=`/`auth_token=`
-//!   its OAuth and session siblings; `aws_secret_access_key=` and
-//!   `client_secret=` the cloud and OAuth-client spellings).
-//!
-//!   WHY A NEW NAME, not a parameter: the design charter ("New scrubs
-//!   arrive as new named rules with their own pinned contracts, never
-//!   as parameters") closes this choice — an `extra_keys=` parameter
-//!   was considered and declined exactly the way the
-//!   `CompiledLemmaDict`/`CompiledPatterns` pair was scoped to their
-//!   two measured costs. There is no measured re-materialization cost
-//!   to amortize (the name lists are static tables, the pass is
-//!   stateless per call), and a caller-supplied key list would make
-//!   the scrub's guarantee caller-configurable in exactly the way the
-//!   named-rule surface exists to refuse: a pinned contract you can
-//!   widen is not pinned. The extended set is a SUPERSET of the shared
-//!   six, so `["uri_query_creds_extended"]` answers everything
-//!   `["uri_query_creds"]` does; when BOTH (or either with
-//!   `libpq_conninfo_creds`) are selected the conninfo pass still runs
-//!   ONCE, each `=` position matched against the widest list its
-//!   anchor selects.
-//! * `uri_query_creds_bare` (opt-in): the SAME credential pass in its widest
-//!   query mode: the EXTENDED key set, with byte 0 admitted alongside `?`
-//!   and `&`, so the un-anchored leading parameter of a query-shaped log
-//!   field masks too (`key=…`, `token=…`, `auth=…`, `pw=…`, `secret=…` at
-//!   index 0, and the rest of the extended set with them). Nothing else
-//!   widens: an occurrence after whitespace or a newline is not anchored, no
-//!   percent-decoding or HTML `&amp;` handling happens, `;` is not a
-//!   parameter separator, and an empty value is not a mask. The three query
-//!   modes are ordered by width (`BareExtended` > `Extended` > `Shared`), so
-//!   the widest selected one wins the whole pass and enabling the lane can
-//!   never re-expose what a narrower one scrubs. Sources: the OTel semantic
-//!   conventions' stable `url.query` attribute (the whole query string is
-//!   captured verbatim) and RFC 3986 §3 (the query component), on top of the
-//!   CWE-598 class the extended set already names.
-//! * `libpq_conninfo_creds`: the keyword/value anchor of the SAME pass —
-//!   `name=value` where the name is not the tail of a longer word (the
-//!   live chain's `(?<![A-Za-z0-9_])` lookbehind), so libpq conninfo text
-//!   (`host=db password='hun ter2'` — no `://`, no `?`) and `=`-delimited
-//!   env/INI/logfmt assignments (`AWS_SECRET_ACCESS_KEY=...`) mask too, and
-//!   `cpwd=` is not mistaken for `pwd=`. (JSON/YAML colon forms such as
-//!   `"aws_secret_access_key": "..."` belong to `CompiledRedactor` /
-//!   `Rule.kv`.) The conninfo pass's names select
-//!   its anchor grammars and key sets of ONE pass, exactly the live
-//!   chain's single combined regex (anchor alternation
-//!   `[?&]|(?<![A-Za-z0-9_])`); the
-//!   default chain (all selected) is that combined leftmost-first pass,
-//!   never two sequential substitutions — a value's `***` splice must not
-//!   become a new anchor for the other anchor grammar inside the same round.
-//!   Selection is per anchor
-//!   grammar and key set, so `["uri_query_creds"]` alone masks only
-//!   `?`/`&`-anchored params over the shared six,
-//!   `["uri_query_creds_extended"]` the same anchor over the extended
-//!   set, and `["libpq_conninfo_creds"]` alone only keyword-anchored
-//!   ones.
-//!
-//!   The shared value grammar, both anchors: the six credential parameter
-//!   names (`aws_secret_access_key`, `password`, `passphrase`, `passwd`,
-//!   `pwd`, `sslpassword` — `sslpassword` is the client-TLS key's
-//!   passphrase, a credential in its own right) matched CASE-INSENSITIVELY
-//!   (libpq names are case-insensitive and operators' DSNs and env dumps
-//!   echo back whatever casing was written; the one classification seam:
-//!   CPython `re.IGNORECASE` also folds exotic Unicode variants of ASCII
-//!   letters — `ſ` U+017F folds to `s`, `K` U+212A to `k` — where the
-//!   scanner folds ASCII only; the same accepted-seam class as
-//!   `WORD_DEMOTE_RANGES`, hyp-lane policed).
-//!   `[ \t]*` may surround the `=` (PostgreSQL's conninfo grammar tolerates
-//!   `password = 'x'`; horizontal whitespace only, never a newline), and
-//!   the value is a libpq single-quoted string — which may
-//!   carry spaces, honors the `\'` and `\\` escapes and SQL's `''`
-//!   doubling, so the quote run
-//!   must be consumed whole or the tail of the secret rides along after
-//!   the `***` — a double-quoted string (the same with `\"` and `\"\"`), or
-//!   an unquoted token running to whitespace or `&`. The token
-//!   deliberately does NOT stop at `@`: a password may legally contain an
-//!   unencoded `@`, so stopping at `@` would leave the tail riding after
-//!   the `***`.
-//!
-//!   The unquoted class is unchanged for real plaintext (`key=x;token=y`
-//!   still masks whole), and two composed forms are the exception: an
-//!   already-masked `***` keeps only the canonical punctuation after it
-//!   (`,`, `;`, or a repr's `)`/`]`/`}` closers with an optional trailing
-//!   `,`/`;`), through an equal edit so the value is still a fixed point
-//!   that returns a fresh object, and a correlation token (below) is preserved
-//!   whole, quoted interior included. Anything else after the mask is value
-//!   content, so the run masks whole and the pass fails closed. When
-//!   `api_key_headers` is active, `[?&]api_key=` is delegated to that lane and
-//!   the conninfo pass advances its cursor past the exact owned value extent
-//!   instead of re-masking it: `?api_key=***` stays borrowed with zero
-//!   compiled spans and compact JSON or shell wrappers are not corrupted,
-//!   while `LOG_RULES_DEFAULT`, standalone `uri_query_creds_extended`, and
-//!   standalone `uri_query_creds_bare` keep the owned one-span behavior (the
-//!   shared-six `uri_query_creds` selection does not match `api_key`). The
-//!   delegation itself is a single monotonic, allocation-free cursor advance.
-//!   Conninfo structural handling builds at most one line view per escape
-//!   arity in `0..=8` (at most 9 `O(N)` builds per line, total `O(N)` work and
-//!   retained memory), failing closed above arity 8, with `O(log K)`
-//!   active-container lookups. Clean no-edit fixed points that take a rule-free
-//!   `Cow::Borrowed` path allocate nothing, while plain bracketed conninfo
-//!   lines allocate linearly through the line-scoped bracket index and
-//!   multi-opener/nested lines additionally retain those bounded line container
-//!   views with `O(log K)` active-container lookups.
+//! Each pass never rescans its own output. A rule that fires and splices to an
+//! equal value returns a fresh string, while `tors.scrub_log_text` repeats the
+//! chain until a round leaves the value unchanged (capped at
+//! `MAX_SCRUB_ROUNDS`), failing closed to `***` if the value is still changing
+//! at the cap. The `Cow` identity convention holds across the call: the
+//! original object is returned exactly when no rule fired in any round.
 //!
 //! Serialized multi-value header arrays (a quoted header key followed by `:`
-//! and `[`) are masked per string element in place across all eleven HTTP
-//! credential header names and the five lanes: `cookie_headers`
-//! (`set-cookie`/`cookie`; cookie-shaped elements mask, non-cookie prose is
-//! rescanned), `api_key_headers`, and the colon-only `authorization`,
-//! `proxy-authorization`, and `proxy_authorization` names in `auth_headers`,
-//! `auth_headers_extended`, and `auth_headers_strict`. Compact/pretty JSON,
-//! Python `repr`, depth-1 JSON-in-JSON, `repr(json.dumps(...))`, mixed
-//! `json.dumps(repr(json.dumps(...)))`, and depth-2
-//! forms round-trip with JSON/Python scalars and preserved elements (`"***"`,
-//! empty/whitespace strings, correlation tokens, valid PEM private-key
-//! headers) verbatim and other bare unquoted tokens failing closed to `***`.
-//! Each string element is a separate candidate and every emitted mask span is
-//! its own edit: in a `CompiledRedactor`, `allow_exact`/`allow_prefixes` judge
-//! each element, literal/template/token replacements apply per emitted span
-//! (known-scheme auth lanes keep their scheme prefix and span the credential),
-//! and `max_spans` charges one edit per emitted span. On the Node/Bun surface
-//! every span is a UTF-16 code unit, so `text.slice(span.start, span.end)`
-//! recovers the exact masked span. Explicit out-of-scope deferrals:
-//! `oauth_tokens` arrays
-//! (`{"access_token": ["t1", "t2"]}`), Go `fmt.Printf` unquoted bracket
-//! syntax (`map[Set-Cookie:[...]]`) and bare unquoted `[` values
-//! (`x-api-key: [k1]`), Python tuple serialization
-//! (`{'x-api-key': ('k1', 'k2')}`), closer-led comma lists, the pre-existing
-//! scalar Basic `auth_headers` no-op span on `Authorization: Bearer ***`
-//! (including nested scalar headers reached via prose reentry), and arbitrary
-//! self-matching custom-replacement idempotence and caller replacement
-//! JSON-escaping.
+//! and `[`) mask per string element in place across the HTTP credential
+//! headers and their lanes, preserving JSON/Python scalars, exact `***`,
+//! correlation tokens, and valid PEM headers while bare unquoted tokens fail
+//! closed. `oauth_tokens` arrays, Go unquoted bracket syntax, tuple
+//! serialization, and caller-supplied custom-replacement idempotence are
+//! explicit out-of-scope deferrals.
 //!
-//! Composing with `scrub_secrets`: every value-masking rule above leaves a
-//! value that is exactly one `scrub_secrets` correlation token
-//! (`<head>~<12 lowercase hex>`) verbatim, because that value is already the
-//! redacted form and overwriting it would destroy the correlation id the
-//! caller kept. A value holding a token AND other material is never exempt,
-//! except that a strict scheme-less or api-key header value preserves a
-//! leading token and its clean boundary while masking the remaining value.
-//! A known-scheme credential ends at its own RFC 9110 single-token boundary;
-//! a bare unquoted-key frame holding a scheme-collapsed correlation token
-//! whose head is in [`AUTH_HEADER_SCHEMES`] keeps clean trailing diagnostics,
-//! while quoted, escaped-quoted, double-escaped-quoted, wrapper-quoted, and
-//! quoted-key frames stay excluded. Trailing text is a lexical boundary, not
-//! a certification that the remainder is benign, and glued material, a nested
-//! known scheme, a following emitted correlation token, a trailing `***`
-//! prefix, or an inactive reserved anchor fails closed.
+//! # Grammar seams and complexity
 //!
-//! Canonical order (the chain's own application order, not a caller
-//! choice): the userinfo pass (`uri_userinfo`, or widest-mode-wins
-//! `uri_userinfo_full`; `uri_userinfo` and `uri_userinfo_passwordless` fused
-//! into one stage when both are selected), then `pg_detail_lines` (real
-//! pass, then escaped
-//! pass), then the protocol rules: the auth-header family, where
-//! `auth_headers_strict` subsumes `auth_headers_extended` and pairs with
-//! `auth_headers`' legacy complement outside strict-owned frames while
-//! `bare_bearer` and `bare_bearer_strict` stay independent overlap-union lanes
-//! then `cookie_headers`, `api_key_headers` (its own pass),
-//! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
-//! credential pass (its anchor
-//! grammars and key sets under their four names), then the unified secret
-//! pass (`secret_tokens` plus the opt-in `pem_key_truncated` lane) last
-//! (its
-//! spans ride no other rule's anchors and no established rule sees its
-//! masks), each rule a whole pass over the
-//! current text before the next begins. The order is a contract because
-//! the rules interact: running `uri_userinfo` before `pg_detail_lines`
-//! prevents a DETAIL deletion from eating the `@` a userinfo mask anchors
-//! on, while `uri_userinfo`'s unconditional fail-closed escaped-DETAIL
-//! boundary stops a password mask at the same `(?:\\r)?\\n[ \t|+]*DETAIL:`
-//! prefix `pg_detail_lines` recognizes so `pg_detail_lines` still drops
-//! the DETAIL payload in full (`pg://u:p\nDETAIL:x@h')`,
-//! `pg://u:hunter2\n    +   | DETAIL:x@h')`,
-//! `pg://u:hunter2\nDETAIL:no-at')`, and
-//! `pg://u:pw@h\nDETAIL:  Key (email)=(a@b)')` all scrub to `pg://u:***')`.
-//! Authority hard terminators (`/`, `?`, `#`, whitespace, and the unencoded
-//! framing characters) and pre-colon log delimiters (`&`, `;`, `,`, `'`, `(`,
-//! `)`) end the authority scan before any later escaped `DETAIL:` marker is
-//! reached, so masking before a terminator still requires a genuine `@`
-//! before it (preserving host and port:
-//! `pg://u:pw@db:5432/app\nDETAIL:  Key (email)=(a@b)')` scrubs to
-//! `pg://u:***@db:5432/app')`, `pg://u:pw@h \nDETAIL:x@h')` scrubs to
-//! `pg://u:***@h ')`), while authority-shaped text with no `@` before a hard
-//! terminator or pre-colon log delimiter is left unmasked
-//! (`https://example.com:8080/api\nDETAIL:connection refused')` scrubs to
-//! `https://example.com:8080/api')`, `pg://u:pw?x=1\nDETAIL:x@h')` scrubs to
-//! `pg://u:pw?x=1')`, `pg://u:s3cret \nDETAIL:x@h')` scrubs to
-//! `pg://u:s3cret ')`, and `pg://u&x:hunter2\nDETAIL:y@h` scrubs to
-//! `pg://u&x:hunter2`). Post-colon log delimiters stay inside the password
-//! scan and do not preempt the escaped `DETAIL:` boundary
-//! (`pg://u:hunter2&x\nDETAIL:y@h` scrubs to `pg://u:***`). Likewise `auth_headers` runs before `jwt_tokens` so
-//! `Authorization: Bearer <jwt>` keeps its frame, and the userinfo password
-//! class claims text a param value
-//! would otherwise mask separately — rule interaction is why order is
-//! pinned, the same discipline `replace_many`'s order-freedom argument
-//! inverts.
+//! Two classification seams between CPython's `re` and Rust's `std` are
+//! closed by hand for byte-identity: `\w`/`\b` via `WORD_DEMOTE_RANGES` (the
+//! Other_Alphabetic codepoints Rust's `is_alphanumeric` includes but Python's
+//! `\w` excludes), and `\s` via `is_python_space` (adding the four
+//! file-separator controls `U+001C..U+001F` Python accepts). ASCII-only
+//! case folding is the one accepted classification seam for the regex chain's
+//! `re.IGNORECASE`.
 //!
-//! The passes never rescan their own output (`re.sub`'s no-cascade
-//! semantics) and only allocate when they fire. One public call, however,
-//! runs those whole chains to a bounded fixed point: a round's replacements
-//! can arm a later round's anchor (a param mask deleting the `/` that
-//! capped a userinfo password run is the documented case), so `scrub_log_text`
-//! repeats the chain until a round leaves the value unchanged, capped at
-//! `MAX_SCRUB_ROUNDS`, and fails closed to `***` if the value is still
-//! changing when the cap is reached. The crate-wide `Cow` identity
-//! convention holds across the whole call: `tors.scrub_log_text(s, rules)`
-//! returns the original object exactly when no rule fired in any round —
-//! including the `***` fixed points, where a rule fires and splices to an
-//! equal value: those return a fresh, equal string (fired is fired; the
-//! contract is identity exactly when nothing fired, pinned in
-//! `tests/test_scrub_log_text.py`).
-//!
-//! Two classification seams between CPython's `re` and Rust's std are
-//! closed by hand, both empirically derived and both load-bearing for
-//! byte-identity (a divergence in either direction is silent
-//! under-redaction or over-redaction):
-//!
-//! * `\w`/`\b`: CPython's `\w` is `L* ∪ N* ∪ _`, while Rust's
-//!   `char::is_alphanumeric` is the Unicode `Alphabetic` property (`L* ∪
-//!   Nl ∪ Other_Alphabetic`) plus `N*`. The difference — the 6,167
-//!   Other_Alphabetic codepoints that are neither letters nor numbers
-//!   (Devanagari vowel signs, Hebrew points, circled letters, …) — is
-//!   spelled out in `WORD_DEMOTE_RANGES` below; a mark directly before a
-//!   scheme is a word boundary for the chain (the mask fires) even though
-//!   a naive Rust check would call it a word char and skip the mask.
-//! * `\s`: CPython's `\s` additionally accepts the four file-separator
-//!   controls `U+001C..U+001F`, which the Unicode `White_Space` property
-//!   Rust's `is_whitespace` implements does not; `is_python_space` adds
-//!   them back, so a `\x1c` inside a username or param value stops the
-//!   class walk exactly where the chain's walk stops.
-//!
-//! No regex engine at runtime and no new dependency: the scanners are
-//! `memchr` (newline and delimiter positions), `memmem` (the literal
-//! `"://"`, `b"\n"`, and `"DETAIL:"` needles), and small class walks. The
-//! source chain's lookahead is the reason this cannot be a literal-pattern
-//! API port; hand-rolled is the point. Every non-memo pass is linear in its
-//! input. The per-lane anchor-handoff memo adds a `BTreeMap` log factor
-//! (O(N log N)) on multi-anchor chains and nested legacy
-//! empty-header chains and conninfo's line-scoped sibling-sequence memo;
-//! certified tail memos whose inline point/range storage spills to sorted
-//! vectors and the cookie wrapper line index, whose `plain_spans` spills to a
-//! sorted `Vec` and `encoded` to a `BTreeMap` with logarithmic lookups past
-//! inline capacity, add their own lookup log factors; deferred `api_key` owner/fallback
-//! suppression's sort/partition path adds its own factor, conninfo's line
-//! container views cover `0..=8` in
-//! `O(N)` bounded work and memory with `O(log K)` active lookup, and
-//! compiled same-stage strict-auth compositions and allowlisted fused strict
-//! presets add an `O(N log N)` frame
-//! canonicalization/suppression path, and ordinary single-anchor paths
-//! allocate nothing for the memo. The strict lanes' punctuation, container,
-//! and empty-quote grammar work is linear in the input outside the
-//! certified-tail memo sorted-spill lookup factor, the cookie wrapper line
-//! index sorted-spill lookup factor (`WrapperLineIndex` spills `plain_spans`
-//! to a sorted `Vec` and `encoded` to a `BTreeMap`, with logarithmic lookups
-//! past inline capacity), and the four-key strict-tail bank fallback, with
-//! container-index work bounded by the furthest queried
-//! offset on the active line, and does not
-//! change the cold multi-anchor bound. The escaped DETAIL pass upholds its linear contract by
-//! memoizing its per-line scan state across the needle run; that pass's doc
-//! carries the war story of why the naive per-needle recomputation was not.
+//! No regex engine is used at runtime: scanners use `memchr`/`memmem` and
+//! small class walks. Every non-memo pass is linear in its input. Multi-anchor
+//! handoff memos, certified-tail memory spills, deferred `api_key` owner
+//! suppression sorting, and composed strict-auth frame canonicalization add
+//! `O(log)`/`O(N log N)` lookup factors on cold paths; ordinary single-anchor
+//! paths allocate nothing for the memo, and cleanup fixed points that take a
+//! rule-free `Cow::Borrowed` path allocate nothing. Conninfo line container
+//! views are bounded to escape arities `0..=8`, with `O(log K)` active lookup
+//! and fail-closed behavior above arity 8; container-index work is bounded by
+//! the furthest queried offset on the active line. The escaped DETAIL pass
+//! memoizes per-line scan state across the needle run to keep its linear
+//! contract.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

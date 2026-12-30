@@ -1,13 +1,13 @@
 # API reference
 
-Every function releases the GIL for its whole native pass (`py.detach`); the
-GIL-held residue of a call is only pyo3's argument borrow and the return
-marshalling. One deliberate exception is `utf8_byte_len`'s
-no-detach spelling — its whole body is the argument borrow plus an O(1) read,
-so a detach would bracket no work and starve a co-resident event loop's
-heartbeat instead of feeding it (the inverted static pin in
-`tests/test_utf8_byte_len.py` holds this both ways: utf8 must NOT detach,
-utf16's twin must). `unfold_spans` follows the detached-core model with
+Input-scaling native passes run under `py.detach`. The ordinary detached
+transform leaves argument borrowing, validation, and return marshalling under
+the GIL. Wrappers with an O(1) post-borrow core deliberately stay on the
+calling thread: `utf8_byte_len`'s whole body is the argument borrow plus an
+O(1) read, so a
+detach would bracket no work and starve a co-resident event loop's heartbeat
+instead of feeding it (utf8 must NOT detach, while utf16's twin must).
+`unfold_spans` follows the detached-core model with
 GIL-yielding chunked marshalling: it validates and extracts caller spans under
 a 2,000,000-span ceiling (`ValueError` past the cap), runs the span mapping
 detached under `py.detach`, and releases the GIL once per ~7ms (sampled at
@@ -18,14 +18,12 @@ span and sentence dict lists (`CompiledRedactor.find_spans`,
 `CompiledRedactor.find_spans_folded`, `CompiledRedactor.scrub_report`,
 `scrub_pii_report`, `scrub_secrets_report`, `highlight`, `ground_sentences`,
 and `grounding_report`) use the same shared chunked marshalling, releasing
-the GIL every ~7ms while a large report is built. The heartbeat
-cells in `tests/test_gil_release.py` cover the fold-family functions' native
-passes, `unfold_spans`, and match-dense report marshalling behaviorally.
+the GIL every ~7ms while a large report is built. The same model governs the
+fold-family functions, `unfold_spans`, and match-dense report marshalling.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi` (with public type aliases and `TypedDict`s
 defined in `python/tors/_types.py` and re-exported by both `tors` and
-`python/tors/__init__.pyi`), pinned to the live functions by
-`tests/test_pyi_drift.py`.
+`python/tors/__init__.pyi`), kept in step with the live functions.
 
 ## Lone surrogates
 
@@ -1112,15 +1110,10 @@ rule matches. A `str` holding lone surrogates is total input: each surrogate
 is neutralized 1:1 to `U+FFFD` at the argument boundary, so every rule still runs over the
 replacement as the printable character it is and the output is always valid
 UTF-8, with exact character span indices (see
-[Lone surrogates](#lone-surrogates)). The ported chain leaves such text
-with its surrogates intact; the parity gates never feed either side a
-surrogate, and tors's neutralization is pinned in its own right
-(`tests/test_surrogate_totality.py`). A surrogate in `salt=`, `rules=`, or
-`families=` is still refused with `UnicodeEncodeError` — config arguments are
-strict, text is total. Live re-sync cadence/owner: the quoted pin
-in `tests/reference.py` is the CI oracle; the live source module is
-re-checked manually whenever its grammar changes and at least once per
-Unicode/dependency bump (owner: the scrub_pii maintainer).
+[Lone surrogates](#lone-surrogates)). The port from the quoted chain leaves
+such text with its surrogates intact, while tors neutralizes each surrogate.
+A surrogate in `salt=`, `rules=`, or `families=` is still refused with
+`UnicodeEncodeError`: config arguments are strict, text is total.
 
 **Async**: `await tors.aio.scrub_pii(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). The thread-hop costs tens of microseconds: noise next to a millisecond pass, real overhead next to a microsecond-scale excerpt — prefer the sync spelling below ~100KB of error-excerpt text, `tors.aio` above it. `await tors.aio.scrub_pii_report(...)` is the report twin under the same hop.
 
@@ -3573,7 +3566,7 @@ s`). tors ships its own Unicode tables (normalization forms at Unicode 17.0.0,
 every supported Python: on older interpreters (including CPython 3.14 at UCD
 16.0.0) the only divergences from that interpreter's own `unicodedata` are on
 codepoints it leaves unassigned; no assigned codepoint diverges in any form
-(pinned exhaustively per interpreter by `tests/test_parity.py`).
+(checked exhaustively per interpreter).
 
 ## `tors.strip_accents`
 
@@ -3745,8 +3738,8 @@ The number of UAX #29 extended grapheme clusters (ZWJ emoji sequences are one cl
 combining-mark chains join their base, CRLF is one cluster, regional-indicator pairs
 join). The stdlib has no segmenter at all: the gap this exists to fill. The return is
 a single `int`: no list marshalling class at all, the cleanest GIL cell in the suite.
-Pinned by a hand-derived UAX #29 table plus structural properties
-(`tests/test_segmentation.py`).
+This follows the UAX #29 extended grapheme cluster rules, including the
+structural properties above.
 
 ```python
 tors.grapheme_count("a\r\n\U0001f469\u200d\U0001f52c")  # 3
@@ -3778,8 +3771,8 @@ denser than word segments, 3.433x on the reference prose corpus (12.58M spans
 against `word_bounds`' 3.67M at 12 MiB), which is why this return is the
 segmentation family's largest. Large lists are built in chunks that periodically
 release the GIL (roughly every 7 ms) and keep it released long enough for a
-waiting thread to take it, so a concurrent event loop stays responsive (pinned
-in `tests/test_gil_release.py`). The one cost no chunking
+waiting thread to take it, so a concurrent event loop stays responsive.
+The one cost no chunking
 can spread is the caller's own teardown: CPython frees a dropped
 multi-million-span list in a single GIL-held pass whichever thread drops it.
 The iterator below never builds that list.
@@ -3898,7 +3891,7 @@ tors.word_bounds(text, filter="alphanumeric")
 **GIL behavior**: the segmentation runs inside `py.detach` and the list is built
 by the shared chunked marshalling, which releases the GIL roughly every 7 ms on
 large results so a concurrent event loop stays responsive (the
-`grapheme_bounds` shape, pinned in `tests/test_gil_release.py`). The one cost
+`grapheme_bounds` shape). The one cost
 no chunking can spread belongs to the caller: CPython frees a dropped
 multi-million-span list in a single GIL-held pass whichever thread drops it.
 When teardown pauses or peak memory matter, use `word_bounds_iter` below,
@@ -4207,7 +4200,7 @@ the same linear pass.
 **The acceptance set is orjson 3.x's, not the stdlib's** (`json.loads`'s):
 where the two disagree, orjson's reading wins, because the gate stands in
 front of a consumer whose next step IS `orjson.loads`. The documented
-seams, each pinned in tests/test_json_is_valid.py:
+seams:
 
 - **Float-overflow literals reject**: `1e400`, `-1e400`, `1e309`, `2e308`,
   `1.7976931348623159e308` raise `JSONDecodeError` in orjson ("number is
@@ -4440,9 +4433,8 @@ and tested, never silent. The four tag strings are interned once per call, so
 A third divergence class needs no repeated flanks at all: difflib's default
 `autojunk=True` junk-handles every element appearing more than `len(b)//100 + 1`
 times once `len(b) >= 200`, dropping it from matching, so past 200 elements the
-default-constructor spelling is not the oracle — `SequenceMatcher(None, a, b,
-autojunk=False)` is, and tors deliberately keeps the un-heuristic'd answer
-(`tests/test_similarity.py` pins the threshold).
+default-constructor spelling is not the oracle: `SequenceMatcher(None, a, b,
+autojunk=False)` is, and tors deliberately keeps the un-heuristic'd answer.
 
 `deadline_ms` bounds the superlinear worst case: on hard inputs (few anchorable unique
 records: a character-level permutation is the measured shape) the Myers search's work
@@ -4754,7 +4746,7 @@ tors.find_unescaped(b'"a\\\\u0000b"', b"\\u0000")  # -1: the literal text
 tors.contains_unescaped(b'"a\\\\u0000b"', b"\\u0000")  # False
 ```
 
-Contract details, each pinned in tests/test_unescaped_scan.py:
+Contract details:
 
 - **The offsets are byte offsets, not `str` indices**: the return indexes the
   `bytes` it was handed — `haystack[i:i + len(needle)] == needle` for every
@@ -4781,12 +4773,11 @@ GIL behavior: `utf8_is_valid`'s class exactly — two zero-copy `PyBytes` borrow
 the whole memmem scan plus the per-hit parity walk under one `py.detach`, and
 `bool`/`int` returns, so there is no marshalling class at all and no error path
 past the empty-needle `ValueError` (raised under the GIL, before the detach).
-The 12 MiB pass sits well under the 10 ms heartbeat floor (memchr-class;
+At 12 MiB the pass sits well under the 10 ms heartbeat floor (memchr-class;
 ≈0.26 ms no-match and ≈0.70 ms over a 72,520-rejected-hit false-positive
-corpus — box- and load-dependent figures from the wall cells in
-tests/test_unescaped_scan.py, same order as the ≈0.25/≈0.79 ms inline
-band in tests/test_gil_release.py), so the heartbeat cells are
-ceiling-only. No aio twin: a sub-millisecond call needs no thread hop.
+corpus on the calibration box, with box- and load-dependent figures), so the
+heartbeat bound is ceiling-only. No aio twin: a sub-millisecond call needs no
+thread hop.
 
 ## `tors.utf8_byte_len`
 
@@ -4829,10 +4820,9 @@ internal UCS storage: pyo3's `to_str` hands the core a Rust `&str`, whose
 `len()` IS its UTF-8 byte length — one field read, the mechanism dried into
 the language instead of hand-rolled (an unsafe `PyUnicode_KIND`/data walk with
 surrogate-pair arithmetic would exist only to avoid one cached materialization).
-The cost model that buys, measured — all wall numbers below are
-CPython-3.12 calibration-box figures (arm64, release build; re-measure
-per target — semantic pins are the contract, timing is not; the full
-lane table is in `tests/test_performance.py`):
+The cost model that buys, measured: all wall numbers below are CPython-3.12
+calibration-box figures (arm64, release build; re-measure per target, since
+the semantic contract, not timing, is what is guaranteed):
 
 - **ASCII** (serialized JSON with `ensure_ascii=True` is pure ASCII): compact
   ASCII data is its own UTF-8, so the borrow is a zero-copy alias and the call
@@ -4873,9 +4863,8 @@ if tors.utf8_byte_len(serialized_result) > 64 * 1024:
 
 Error parity is exact: a `str` holding lone surrogates cannot be UTF-8-encoded,
 and the borrow raises CPython's own `UnicodeEncodeError` (pyo3 propagates it
-before any tors code runs) — the same exception `encode` raises, attributes
-included (`.encoding`, `.reason`, `.start`/`.end`, `.object`, pinned
-attribute-for-attribute in tests/test_utf8_byte_len.py); there is no
+before any tors code runs): the same exception `encode` raises, attributes
+included (`.encoding`, `.reason`, `.start`/`.end`, `.object`); there is no
 tors-side error path. The argument takes exactly `str` (`bytes` /
 `bytearray` / `memoryview` / `int` raise `TypeError`).
 
@@ -4928,10 +4917,9 @@ byte, so the doubled answer is at most `2 * isize::MAX`, which fits
 loud refusal if that invariant ever breaks, pinned at synthetic
 boundary counts crate-side (the injectable combine unit).
 
-The cost model, measured — all wall numbers below are
-CPython-3.12 calibration-box figures (arm64, release build; re-measure
-per target — semantic pins are the contract, timing is not; the full
-lane table is in `tests/test_performance.py`):
+The cost model, measured: all wall numbers below are CPython-3.12
+calibration-box figures (arm64, release build; re-measure per target, since
+the semantic contract, not timing, is what is guaranteed):
 
 - **Warm lanes, both corpus kinds alike** — the scan is
   representation-independent and the utf-16 expression pays its 2n
@@ -4951,8 +4939,7 @@ lane table is in `tests/test_performance.py`):
   touches UTF-8 at all; `utf16_byte_len` is NOT recommended for one-shot
   counts of fresh non-ASCII strings. The trade buys every subsequent
   call at 4-5x and the absence of a 2n `bytes` object per call. The
-  fresh-object end-to-end bench is the `measured_not_asserted` cell in
-  `tests/test_performance.py`.
+  fresh-object one-shot bench is measured, and the expression wins that lane.
 
 ```python
 tors.utf16_byte_len("café")  # 8: four BMP codepoints, 2 bytes each
@@ -4983,9 +4970,8 @@ the expression itself refuses.
 > 3-byte WTF-8 spelling in utf-8) is unsupported — no str-argument tors
 > function offers a surrogate mode, since every one needs the UTF-8 view
 > first.
-> Pinned attribute-for-attribute in tests/test_utf8_byte_len.py, the
-> byte-len family file (including the `encode("utf-16")` BOM form, which
-> answers the le length plus the 2-byte BOM). The argument takes exactly `str` (`bytes` /
+> The same attribute-for-attribute parity holds for the `encode("utf-16")` BOM
+> form, which answers the LE length plus the 2-byte BOM. The argument takes exactly `str` (`bytes` /
 `bytearray` / `memoryview` / `int` raise `TypeError`) — it counts a `str`,
 not decodes bytes; the decode side of UTF-16 is `decode_utf16`.
 
@@ -7168,10 +7154,9 @@ json_repair (Stefano Baccianella, MIT,
 [github.com/mangiucugna/json_repair](https://github.com/mangiucugna/json_repair)),
 based on upstream 0.63.4 plus 0.64.2's missing-opening-object-brace
 recovery, with the differential parity oracle pinned to
-json-repair==0.64.2: the upstream behavior corpus
-is ported into `tests/test_json_repair_{core,schema,parity}.py`, and a
-differential suite runs tors and json_repair over the same inputs, so the
-pin is proven, not asserted. The repair parser handles the failure modes model output actually
+json-repair==0.64.2: the upstream behavior corpus is carried over, and the
+differential checks run tors and json_repair over the same inputs, so the pin
+is proven, not asserted. The repair parser handles the failure modes model output actually
 exhibits: missing and trailing commas, unquoted keys and values,
 single-quoted and curly-quoted strings, truncated containers, comments,
 stray prose around the payload, Python-isms (`None`/`True`/`False`, tuple
@@ -7202,8 +7187,7 @@ does not escape as a return**: the empty-string value is itself validated agains
 the schema, so a non-string-typed schema answers the same `ValueError` every other
 nonconformant value does (an object schema: `"" is not of type "object"`):
 "nothing recoverable" becomes a raise, not a sentinel. A string-typed
-schema accepts it, an empty string being a valid string. Pinned by
-`tests/test_json_repair_native.py`.
+schema accepts it, an empty string being a valid string.
 
 **The fence pre-pass.** Before anything else, the whole input is tested
 against CommonMark's fenced-code-block grammar, the same single-block
@@ -7817,9 +7801,9 @@ below the innermost one closes the levels between (`{"a": [1, 2}` to
 `{"a": [1, 2]}`). The output is
 canonical `json.dumps`-parity text (the same escape table, `ensure_ascii`
 the same knob), so `end()` is byte-identical to `repair_json` on the same
-total text for every class above: the chunk-boundary sweep suite
-(`tests/test_json_repair_streaming.py`) streams every split position of
-every corpus text through the repairer and diffs the end against the
+total text for every class above: the chunk-boundary sweep streams every
+split position of every corpus text through the repairer and diffs the end
+against the
 whole-text engine, the oracle (`json-repair`, exact-pinned) covering the
 repaired-complete case, and hypothesis streams random JSON documents
 through random chunkings the same way. The array lane's item drops are
@@ -8037,9 +8021,8 @@ caller's code (see [Async use](async.md)).
 
 Evidence: `src/json_repair/streaming.rs` (the machine, its decisions, and
 the divergence list in the module docs) behind `src/py/json_repair.rs`'s
-`JsonRepairer` (one `py.detach` per method); the sweep and linearity pins
-live in `tests/test_json_repair_streaming.py`, the fuzz target replaying
-arbitrary chunk sequences in `fuzz/fuzz_targets/json_repair_streaming.rs`.
+`JsonRepairer` (one `py.detach` per method); the sweep covers every split
+position of every corpus text, and arbitrary chunk sequences are fuzzed.
 
 ## `tors.truncate_to_bounds`
 
@@ -8291,7 +8274,7 @@ mid-source and make the verdict depend on where the evidence sits. The one
 exception is a `source` shorter than the claim: there is nothing to window
 over, so the whole source is the evidence and the score is one direct
 difflib `2 * matched / (len(claim) + len(source))` ratio (the unwindowed
-convention `tests/test_grounded.py` pins to exact difflib parity); the two
+convention, matching exact difflib parity); the two
 formulas agree at `len(source) == len(claim)`, so the boundary is continuous.
 `fuzzy=True` is a
 superset of `fuzzy=False`: an exact-containment floor runs first, so a claim present
@@ -8309,8 +8292,8 @@ best-effort (the recall floor of the DoS windowing), and a genuine region can be
 evicted from the 64 refinement candidates by adversarial decoy text scoring higher —
 64 DISTINCT decoy regions: windows with identical content dedup at admission (they
 refine identically), so repetitive filler cannot starve a near match. That eviction
-is the regime `deadline_ms` exists for (both limits are pinned in
-`tests/test_grounded.py`).
+is the regime `deadline_ms` exists for (both limits are part of the
+contract).
 
 Windowing, rather than one whole-string diff of `claim` against all of `source`, is
 DoS discipline: the realistic RAG-grounding shape is a short claim against a
@@ -8411,14 +8394,11 @@ the CJK-family blocks outside those ranges: halfwidth Katakana
 (U+1100–U+11FF) runs stay one token, so such a run matches a query term
 only whole: `ground_sentences("ｱｲｳｴｵ。", "ｳ")` scores 0.0 where the
 fullwidth twin `ground_sentences("アイウエオ。", "ウ")` scores 1/3 (one
-of the five run tokens matches; the contrast is pinned in
-`TestCjkFilterCollateral`, `tests/test_ground_sentences.py`).
+of the five run tokens matches).
 Matching case-folds and NFC-canonicalizes
 (NFD accents match NFC queries); offsets land on token boundaries, which
 never split a grapheme cluster, so the round-trip holds through CJK,
-accents, ZWJ emoji and astral-plane text alike (pinned across all of
-these by `tests/test_grounding.py`, and fuzzed for by
-`fuzz_targets/grounding.rs`).
+accents, ZWJ emoji and astral-plane text alike.
 
 Selection: text tokens matching any query term form anchor runs; each run
 expands to its UAX #29 sentence when a single sentence covers the whole run
@@ -8598,8 +8578,7 @@ coverage, not whether the information was genuinely used. Identical
 `text` and `source` are `1.0` (up to f64 rounding of the DP's
 accumulation, within `1e-9`, pinned); disjoint, token-free, or empty
 operands are exactly `0.0` (TRACe's ratio is undefined there, `0/0`,
-and `0.0` is the conservative reading; pinned in
-`tests/test_grounding_coverage.py`). Cost: the classic weighted-LCS DP,
+and `0.0` is the conservative reading). Cost: the classic weighted-LCS DP,
 `O(|S|·|T|)` time with `O(max(|S|, |T|))` DP scratch — four reused row
 buffers (≤ ~512 KiB at the 16384-token cap) plus a lazily-grown
 `f64::powf` shaping table (≤ ~128 KiB; ≤ ~640 KiB total, never a
@@ -8767,14 +8746,14 @@ shapes at native speed, over the same Myers engine `diff_opcodes` uses.
 with `M` the matched-character total over the Myers equal-ops, difflib's own formula
 but over a different alignment: difflib's `M` comes from its longest-match recursion,
 which anchors a match and splits the surrounding change around it, so on
-repeated-pattern inputs its `M` can be smaller than the maximal one. The pinned
-divergence rows (`tests/test_similarity.py`): `"ppp"` vs `"pwpp"`, difflib `4/7`
+repeated-pattern inputs its `M` can be smaller than the maximal one. The
+divergence rows: `"ppp"` vs `"pwpp"`, difflib `4/7`
 (its anchored `"pp"` splits the insert, `M = 2`) vs tors `6/7` (`M = 3 = LCS`);
 and `"qpqpq"` vs `"qpwqpq"`, difflib `6/11` (the anchored rotated equal block
 `"qpq"`, a non-minimal insert+delete split, `M = 3`) vs tors `10/11` (`M = 5 =
 LCS`). tors's `M` is always valid — the equal ops spell a common subsequence,
-so `M <= LCS(a, b)` (structural, pinned as a size ladder in
-`tests/test_similarity.py`) — and it is maximal on the forced-alignment
+so `M <= LCS(a, b)` (structural, checked over a size ladder) and it is
+maximal on the forced-alignment
 classes (identical, empty, pure insert/delete with differing flanks) and
 measured exactly maximal through the ladder's 512-char octave, but it is
 BOUNDED-maximal, not guaranteed maximal: from the 1024-char octave upward the
@@ -8786,8 +8765,7 @@ undercounts start at 1024, worst observed ratio 0.972 at n=1024 over a
 NOT a contract). There is no lower bound on `M` past the search's limits;
 see `src/diff_impl.rs`'s module docs for
 exactly what the engine does and does not guarantee, and the size-ladder
-property test in `tests/test_similarity.py` for the pinned bounded
-property. So the two
+property checks for the bounded property. So the two
 ratios agree exactly wherever the alignment is forced (identical operands, empty
 pairs, disjoint alphabets, pure insert/delete with differing flanks) and are both
 valid but may diverge on repeated-flank contexts. difflib's anchored `M` is also
@@ -8799,8 +8777,8 @@ A third divergence class sits past difflib's `autojunk` threshold: with the defa
 off — any element appearing more than `len(b)//100 + 1` times in a `b` of 200+
 elements is junked before matching, so plain difflib's ratio collapses on such
 inputs (`"y" + "x"*300` vs `"x"*300`: difflib `0.0`) while tors keeps the
-un-heuristic'd answer (`0.9983…`), exact agreement holding with `autojunk=False` —
-the oracle's spelling above (`tests/test_similarity.py` pins the threshold).
+un-heuristic'd answer (`0.9983…`), exact agreement holding with `autojunk=False`
+(the oracle's spelling above).
 
 `get_close_matches` accepts any `Iterable[str]` for `possibilities` (`list`,
 `tuple`, `set`, `frozenset`, `dict` keys, generators, or custom iterables).
@@ -9721,8 +9699,8 @@ boundary index, a one-bit-per-codepoint bitmap built lazily, only when a
 realized level has cuts to filter, a window needs the raw-cut fallback, or
 `overlap` snaps; on pure-ASCII text the index is two SIMD byte scans instead
 of a segmentation walk, and a call that realizes no level with cuts and never
-falls back or snaps builds none of it. Measured on 12 MiB prose (min-of-3,
-`tests/test_performance.py` and `tools/bench_chunking.py`): a whole-document
+falls back or snaps builds none of it. Measured on 12 MiB prose (min-of-3, `tools/bench_chunking.py`): a
+whole-document
 budget (`max_chars` at or above the text's length) consults no level at all
 and costs ~0.1 ms whatever the hierarchy, default, custom, or `None`-spliced
 (formerly ~340 ms for the default hierarchy); a 2000-codepoint budget whose
@@ -10006,8 +9984,8 @@ the eval loop (builtins such as `len`, native tokenizers), so the worst
 heartbeat gap tracks a small multiple of the interpreter's switch interval
 rather than the call. A counter that releases the GIL itself (blocking I/O,
 a native extension using `Py_BEGIN_ALLOW_THREADS`) is schedulable on its own
-released windows. `tests/test_gil_release.py` pins both bands; for a call
-that must not touch the loop's thread at all, run the packing on a thread
+released windows. For a call that must not touch the loop's thread at all,
+run the packing on a thread
 you control (`tors.aio.chunk_to_budget`) or use the GIL-free spelling below.
 **`chunk_to_offsets` is the GIL-free choice for
 hot paths**: the O(tokens) argument walk under the GIL, then the whole pack
@@ -10291,10 +10269,9 @@ hashlib.sha256(
 surrogate-free input where `json.dumps` succeeds; where `json.dumps`
 rejects (mixed unsortable keys, over-limit ints, circular references) both
 sides raise the same exception type, and lone-surrogate `str` input is the
-documented exclusion below — pinned
-differentially against the oracle over every contract below
-(`tests/test_content_hash.py`) and literal-pinned at the byte level
-crate-side (`src/canon_impl.rs`). Deterministic by construction: any dict
+documented exclusion below. It is pinned differentially against the oracle
+over every contract below and literal-pinned at the byte level crate-side
+(`src/canon_impl.rs`). Deterministic by construction: any dict
 key order yields the same hash; the one exception is a dict with distinct
 NaN keys: NaN never compares equal to NaN, so their output order is
 timsort's own rather than a mathematical property (the delegated-sort
@@ -10438,15 +10415,13 @@ canonical-form emission, the SHA-256, AND the owned tree's teardown run
 under one `py.detach` (the tree moves into the detached closure, so no
 deep-tree `Drop` tail holds the GIL after the digest), streaming into the
 hasher. Under `spec="python"`, at 12 MiB of the records corpus the walk's
-worst heartbeat gap measured 23-32ms of 42-60ms walls (the stdlib
-spelling holds ~the whole wall: ratio 1.00 inline vs tors's 0.45-0.60;
-`tests/test_gil_release.py`), and the wall race with the full stdlib
-expression is a measured dead heat at 64 KiB-12 MiB
-(`tests/test_performance.py`): the value is the GIL release and the
-parity guarantees, not raw speed over the C encoder. At 1 MiB the wall
-stays within 1.5x the stdlib expression (`tests/test_content_hash.py`'s
-wall-ceiling pin); the exotic-key delegated sort (`list.sort` over live
-objects) is the known slow lane versus the str/int fast paths.
+worst heartbeat gap measured 23-32ms of 42-60ms walls (the stdlib spelling
+holds nearly the whole wall: ratio 1.00 inline vs tors's 0.45-0.60), and the
+wall race with the full stdlib expression is a measured dead heat at
+64 KiB-12 MiB: the value is the GIL release and the parity guarantees, not
+raw speed over the C encoder. At 1 MiB the wall stays within 1.5x the stdlib
+expression; the exotic-key delegated sort (`list.sort` over live objects) is
+the known slow lane versus the str/int fast paths.
 
 ```python
 a = {"title": "Q3 outage report", "severity": "high", "tags": ["grid", "north"]}
@@ -10465,8 +10440,8 @@ tors.content_hash(request)
 [Async use](async.md)). The GIL-held walk is only part of the wall; the
 canonical-form emission and the SHA-256 run detached, and on a large
 object tree that detached tail is exactly the work an async caller wants
-off the event loop: the 12 MiB heartbeat measurements in
-`tests/test_gil_release.py` are why the pair is wrapped. A small dict
+off the event loop: the 12 MiB heartbeat measurements are why the pair is
+wrapped. A small dict
 hashes in microseconds, call the sync spelling directly there.
 
 ## `tors.canonical_json_jcs`
@@ -10689,10 +10664,10 @@ shapes —
 `tors.sha256_digest(data) == hashlib.sha256(data).digest()`,
 `tors.hmac_sha256_hex(key, data) == hmac.new(key, data,
 hashlib.sha256).hexdigest()` — and internally one computation:
-`tors.sha256_hex(data) == tors.sha256_digest(data).hex()`. All pinned by
-exact differentials over hypothesis corpora plus the primary-source
+`tors.sha256_hex(data) == tors.sha256_digest(data).hex()`. All are verified
+by exact differentials over hypothesis corpora plus the primary-source
 known-answer vectors (RFC 1321, FIPS 180-4, RFC 4231's every
-HMAC-SHA-256 case) in `tests/test_hash.py`.
+HMAC-SHA-256 case).
 
 **`md5_hex`/`md5_digest` and `sha1_hex`/`sha1_digest` are
 checksum/legacy-interop primitives, never security primitives — either
@@ -10714,8 +10689,8 @@ str directly — `tors.sha256_hex(s) == hashlib.sha256(s.encode("utf-8"))
 therefore raises `UnicodeEncodeError` at the argument boundary, the same
 crate-wide contract. bytes input is exactly `bytes`: `bytearray` and
 `memoryview` raise TypeError rather than being copied, the bytes-in
-family's immutable-buffer doctrine (`b64_encode_bytes`,
-tests/test_b64.py) — callers holding one wrap it first,
+family's immutable-buffer doctrine (`b64_encode_bytes`): callers holding one
+wrap it first,
 `tors.sha256_hex(bytes(buf))`, then hash. Any input length is legal, empty included (the
 empty-input digests are pinned known-answer vectors); there are no
 ValueError paths on this surface.
@@ -10910,10 +10885,9 @@ exactly one length each: `md5_digest` 16 bytes, `sha1_digest` 20,
 `sha256_digest` 32, `sha512_digest` 64, `hmac_sha256_digest` 32. The
 object is built per call (`PyBytes::new`), never cached or interned, so
 handing the digest to a second consumer layer cannot alias tors's
-internals. Three parity identities hold for every input and are pinned
-differentially in `tests/test_hash.py` (`TestDifferentialParity`,
-hypothesis corpora plus RFC 1321 / FIPS 180-4 / RFC 4231 known-answer
-vectors through both spellings):
+internals. Three parity identities hold for every input, verified
+differentially over hypothesis corpora plus RFC 1321 / FIPS 180-4 / RFC 4231
+known-answer vectors through both spellings:
 
 - `tors.md5_digest(x) == hashlib.md5(x).digest()` and likewise for
   sha1/sha256/sha512 (cross-implementation agreement: RustCrypto vs
@@ -11027,9 +11001,9 @@ the position
 wants one grammar, the canonical one every producer emits, not the
 stdlib's permissive union; that closed-set strictness is the same contract
 `b64_decode`'s `validate=True` default and the `errors=`/`boundary=`
-parameters already establish. The divergences are pinned, not accidental:
-`tests/test_uuid.py` proves the stdlib accepts each loose form in the same
-test that pins tors rejecting it. The parse mechanics behind the contract:
+parameters already establish. The divergences are deliberate, not
+accidental: the stdlib accepts each loose form that tors rejects. The parse
+mechanics behind the contract:
 `Uuid::parse_str` (the crate's) owns structure and the text-to-bytes
 transcode, and tors's strictness layer is one comparison — accepted text
 must be byte-equal to its parsed value's re-encoded canonical form, which
@@ -11074,8 +11048,7 @@ contract's honest exception: its whole work *is* the 36-byte parse (there
 is no int-out tail to detach) and it runs GIL-held by design, ~70ns a call
 (re-measured after the `uuid`-crate adoption; the crate's const-fn parser
 is faster than the hand-rolled scan it replaced).
-Every per-call GIL-held residue on this surface is sub-microsecond; the
-heartbeat cell in `tests/test_gil_release.py` pins the batch-loop band.
+Every per-call GIL-held residue on this surface is sub-microsecond.
 
 ## `tors.simhash64`
 
@@ -11140,9 +11113,8 @@ short text. There is **no universal near-duplicate cutoff**: the distance
 a "same document, small edit" pair sits at scales with document length
 (short texts have thin per-bit vote margins, on the order of the square
 root of the token count, so the same edit flips more bits), and the
-unrelated floor depends on vocabulary overlap. The measured anchors
-(pinned in `src/simhash_impl.rs`'s test suite and mirrored in
-`tests/test_simhash.py`): over a 95-word document, every single-word
+unrelated floor depends on vocabulary overlap. The measured anchors: over a
+95-word document, every single-word
 swap/drop/insert moves the fingerprint at most 4 bits; over 8-12-word
 sentences, the identical class of edit moves up to 14 bits; unrelated
 sentence pairs measured as close as 23 bits apart in the same battery.
@@ -11264,7 +11236,7 @@ determinism contract, and the same empty-set sentinel:
   alpha(m, u) factor is about 1/2 while the union cardinality u is under
   the signature size m, so at u = 100 the SuperMinHash RMSE measures
   ~0.7x the classic engine's at the same k, converging to parity as
-  u >> m (measured over the pinned RMSE grid in `tests/test_minhash.py`).
+  u >> m (measured over the RMSE grid).
 
 The two engines' signatures are NOT cross-compatible: the agreement
 fraction of a mixed pair estimates nothing, and the SuperMinHash
@@ -11315,7 +11287,7 @@ HYPHEN onto it (`tors.word_bounds("\x1f\u0301")` is the single token
 `["\x1f\u0301"]`). A `token + U+001F + token` join would rest on the
 narrower (and segmentation-table-sensitive) claim that U+001F never
 mixes into a longer segment; the framing rests on nothing the segmenter
-can take away. Both directions are pinned in `tests/test_minhash.py`:
+can take away. Both directions hold:
 the `\x1f`-adjacent mark corpus (every combining mark in U+0300–U+036F,
 plus ZWJ and SOFT HYPHEN, attaches) and the framing's injectivity over a
 separator-bearing window domain. Word shingles,
@@ -11366,11 +11338,10 @@ For `"xxh"` (the default):
   permutation order (so a smaller `num_perm` yields a prefix of a larger
   signature at the same seed — an `"xxh"`-only property; the
   `"superminhash"` rows described under **The two engines (`method=`).**
-  above have no prefix property). `rand` is deliberately not involved: it is
-  not in tors's dependency tree and its stream internals are not a
-  semver-stable contract, while the ~8-line SplitMix64 derivation is
-  golden-pinned on both the Rust and Python sides
-  (`tests/test_minhash.py`).
+  above have no prefix property). `rand` is deliberately not involved in this
+  derivation: its stream internals are not a semver-stable contract, while the
+  ~8-line SplitMix64 derivation is golden-pinned on both the Rust and Python
+  sides.
 
 This is fixture-grade determinism, not cryptography: nothing here resists
 an adversary crafting collisions, and nothing needs to.
@@ -11443,8 +11414,8 @@ wide fillable shingle window (`shingle_size > 1024` with at least
 token-hashes — work peaking near `shingle_size ≈ tokens/2`, not at the
 huge widths the sentinel short-circuit already absorbs — and past the
 sweep budget of 2^26 token-hashes (~0.4 s) the call raises `ValueError`
-naming the bound, the same two-sided pattern as `num_perm`'s cap
-(pinned in `tests/test_minhash.py`). The gate's own token count is
+naming the bound, the same two-sided pattern as `num_perm`'s cap. The
+gate's own token count is
 capped at `⌊budget/shingle_size⌋ + shingle_size` tokens (≤ ~66.5k for
 every admissible width), so a huge stream is rejected in constant time
 without a GIL-held walk of the whole input, and the error reports the
@@ -11454,9 +11425,8 @@ permutations completes in ~0.25 s, while 1 MiB of distinct-rich text
 (every token unique, the `minhash_signature_distinct` bench row and the
 Python worst-case cell) costs ~104 ms at k=128 and ~226 ms at k=1024
 (criterion medians, 10 samples) — the ~100M-affine-op worst case the
-caller bound is calibrated on; the suite's 2.5 s regression ceiling is
-~10x the repetitive nominal
-(see `tests/test_minhash.py`), a tripwire, not a target. `await
+caller bound is calibrated on; the 2.5 s regression ceiling is ~10x the
+repetitive nominal, a tripwire, not a target. `await
 tors.aio.minhash_signature(...)` runs the call under `asyncio.to_thread`
 (see [Async use](async.md)).
 
@@ -11575,7 +11545,7 @@ Returns `{"pairs": [(i, j), ...]}` with `i < j`, deduplicated across
 bands (a pair sharing several band buckets appears once) and in ascending
 `(i, j)` order. The candidate relation is a function of the signatures'
 CONTENT, not their positions: permuting the input permutes the same
-relation, pinned in `tests/test_lsh.py`.
+relation.
 
 **The false-positive contract, stated plainly.** Dissimilar signatures
 CAN become candidates, in exactly two ways, and both are by design:
@@ -11610,9 +11580,8 @@ quadratic work is confined to the pairs those buckets contribute.
 Per-band pair sorting and merge-dedup work over the emitted pairs and
 ascending accumulator. Resident memory is one band's flat posting scratch
 (reused across bands) plus the sorted pair accumulator's merge scratch,
-`O(n + pairs)`. The scaling class is pinned by growth-ratio cells in
-`tests/test_scaling_pins.py`, the memory class by a VmHWM guard in
-`tests/test_lsh.py`, and the pass is benchmarked in `benches/lsh.rs`.
+`O(n + pairs)`. The scaling and memory classes are checked by growth-ratio
+and peak-RSS measurements, and the pass is benchmarked in `benches/lsh.rs`.
 
 **Bounds.** `bands` and `rows` must each be at least 1, their product
 must fit `u32` (at most `2**32 - 1`, else `ValueError` naming the
@@ -11669,9 +11638,9 @@ tors.lsh_probability(0.1, bands=32, rows=4)
 
 `s` must be in `[0.0, 1.0]` (NaN refused), else `ValueError`; `bands`
 and `rows` at least 1, else `ValueError`. The ends are exact and the
-curve is monotone in `s` — both pinned against exact
-`fractions.Fraction` arithmetic and over a grid of sample points in
-`tests/test_lsh.py`. Pure float arithmetic over two integers: no GIL
+curve is monotone in `s`, both verified against exact `fractions.Fraction`
+arithmetic and over a grid of sample points. Pure float arithmetic over two
+integers: no GIL
 release (the `simhash_distance` zero-detach class) and no `aio` twin —
 the thread hop would cost more than the call.
 
@@ -11768,10 +11737,9 @@ token wins both processes), `y = exp(r*(t - beta))`, `z = y*exp(r)`,
 `a = c/z`; the permutation's sample is the token minimizing `a`, ties
 (measure-zero) breaking to the lowest token hash -- tokens sweep in
 ascending-(hash, weight) order, the pinned deterministic order. The
-estimator's consistency -- the agreement fraction estimates the
-generalized Jaccard -- is Ioffe's theorem, made empirical by the RMSE
-cell in `tests/test_weighted_minhash.py` (measured bias +0.005, RMSE
-0.037 at k=128, on the binomial band). There is no prefix property and
+estimator's consistency (the agreement fraction estimates the generalized
+Jaccard) is Ioffe's theorem, made empirical by RMSE measurement (bias +0.005,
+RMSE 0.037 at k=128, on the binomial band). There is no prefix property and
 no cross-compatibility with the binary engines' signatures: the
 generalized Jaccard is a different quantity than the Jaccard, and
 `minhash_weighted_jaccard` is the only estimator that reads these rows.
@@ -11809,8 +11777,8 @@ lying length cannot abort the call. A `str` input bearing lone
 surrogates raises `UnicodeEncodeError` (the crate-wide str-borrow
 contract), as do surrogate token-list elements and
 mapping keys. Cost is O(tokens) hashing to count the multiset
-plus O(num_perm * distinct_tokens) in the ICWS sweep -- linear in
-tokens times num_perm (pinned in `tests/test_scaling_pins.py`). GIL
+plus O(num_perm * distinct_tokens) in the ICWS sweep, linear in
+tokens times num_perm. GIL
 model: the input walk and validation under the GIL, the count + sweep
 pass under one `py.detach`, then the `2 * num_perm`-element int-list
 marshalling. `await tors.aio.weighted_minhash_signature(...)` runs the
@@ -12050,9 +12018,9 @@ persistent index, and never an approximate LSH band. All three hold
 O(total input) of per-text state; the LSH banding table a corpus-scale
 pipeline builds on these signatures is caller state — docs/design.md's
 scope cut, the same boundary `bm25_rank` sits on. The documented
-candidate-set shape has an explicit calling-thread CPU budget in
-`tests/test_scaling_pins.py`, and the methods are benchmarked at
-n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of
+candidate-set shape has an explicit calling-thread CPU budget, and the
+methods are benchmarked at n = 100/1k/10k in `benches/near_dup.rs`; beyond
+tens of
 thousands of candidates, generate candidates from `minhash_signature`
 output with `lsh_candidates` and score them here.
 
@@ -12455,7 +12423,7 @@ combines a keyword and a vector leg. Weights live in score space, never
 rank space: a weight re-scales one list's votes and touches no rank.
 `weights=None` (the default) is the paper's original fusion EXACTLY:
 every weight 1.0 and the outputs are byte-identical to the unweighted
-spelling (pinned in `tests/test_rank_fusion.py`). A duplicate id votes
+spelling. A duplicate id votes
 once per LIST, weighted by THAT list's weight (the dedup-first contract,
 extended). A zero, negative, NaN, or infinite weight raises `ValueError`
 (strictly positive finite: Elasticsearch admits zero, tors does not —
@@ -12566,7 +12534,7 @@ GIL-held share is structurally the majority of a fusion call at large
 sizes (the content_hash arg-walk class), so inputs past ~10^6 total
 entries hold the GIL for 100ms+ in the walk alone: this family is a
 reranking-scale primitive (hundreds to thousands of entries per list),
-not a whole-corpus one. Measured bands: `tests/test_gil_release.py`.
+not a whole-corpus one.
 Id-shape caveat, honestly stated: those bands were measured on
 cheap-to-hash ids (short `str` ids); hash-expensive ids (10-int tuples
 are the measured pathological shape) make each dedup/membership dict
@@ -12636,7 +12604,7 @@ def score_fuse[T: Hashable](
 ) -> list[tuple[T, float]]: ...
 ```
 
-**Async**: `await tors.aio.score_fuse(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). Honest caveat, measured, the same one `rank_fuse`'s line carries: the pair walk (one dict op plus one score extraction per entry, interpreter hashing) and the O(distinct-ids) tuple marshalling are GIL-held inside the worker thread (ratios 0.52-0.74 at 100k entries across the three methods), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back. Evidence: `src/py/score_fusion.rs` holds the walk under the GIL and detaches the normalization/accumulation/sort; `tests/test_gil_release.py::test_score_fuse_in_a_thread_...` carries the band.
+**Async**: `await tors.aio.score_fuse(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). Honest caveat, measured, the same one `rank_fuse`'s line carries: the pair walk (one dict op plus one score extraction per entry, interpreter hashing) and the O(distinct-ids) tuple marshalling are GIL-held inside the worker thread (ratios 0.52-0.74 at 100k entries across the three methods), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back. Evidence: `src/py/score_fusion.rs` holds the walk under the GIL and detaches the normalization/accumulation/sort; the GIL heartbeat measurements confirm the band.
 
 `score_fuse` is the **score-based sibling of `rank_fuse`**: the same id
 table, the same first-appearance tie-break, the same one-pair-per-id
@@ -12681,7 +12649,7 @@ Elasticsearch's linear-retriever pattern:
   multiplier, min-max normalized, the same per-retriever `weight`
   shape weighted RRF carries.
 
-**The normalization conventions** (pinned in `tests/test_score_fusion.py`):
+**The normalization conventions**:
 `norm_i` is min-max per list over that list's OWN scores, and the
 edges are pinned:
 
@@ -12765,8 +12733,7 @@ then the O(distinct-ids) `(id, score)` tuple marshalling. The same
 reranking-scale guidance as `rank_fuse`: hundreds to thousands of
 entries per list, not whole-corpus; the id-shape caveat
 (hash-expensive ids push the GIL-held share toward 1.0) carries over
-verbatim. Measured bands: `tests/test_gil_release.py`, scaling pins
-in `tests/test_scaling_pins.py`.
+verbatim.
 
 ```python
 tors.score_fuse([
@@ -13058,7 +13025,7 @@ key; `random_b62(22)` is a 22-character id; `random_b64url(43)` is a
 43-character urlsafe token; `random_string(n, alphabet)` is n characters of
 whatever alphabet you carry. All four are ONE char-sampling engine:
 `random_hex`/`random_b62`/`random_b64url` are exactly `random_string` over
-their fixed alphabets (pinned as literal equality in `tests/test_random.py`).
+their fixed alphabets.
 The uuids are the family's other engine — bit-structured byte fills handed to
 the uuid crate's builders — because a UUID is a field layout, not a string
 length.
@@ -13086,11 +13053,10 @@ family.** Two spellings, never interchangeable:
 
 The seeded mode is deterministic cross-platform (ChaCha20 plus Lemire
 sampling plus the crate formatters are platform-independent arithmetic), so
-seeded outputs are safe to pin as test fixtures; `tests/test_random.py`
-pins them two ways — against committed literals, and against an
-independent Python re-implementation of the documented construction
-(rand_core's PCG32 seed derivation, the RFC 8439 ChaCha block, Lemire's
-nearly-divisionless draw).
+seeded outputs are safe to pin as test fixtures. The suite pins them two
+ways: against committed literals, and against an independent Python
+re-implementation of the documented construction (rand_core's PCG32 seed
+derivation, the RFC 8439 ChaCha block, Lemire's nearly-divisionless draw).
 
 Sampling has **no modulo bias**: all four token spellings (the
 `random_string` engine and its hex/b62/b64url delegations) draw alphabet
@@ -13101,9 +13067,9 @@ have this property). The uuids sample raw bytes, uniform by construction.
 The committed goldens pin determinism (same seed, same output), never
 unbiasedness on their own — a modulo transcription reproduces short
 goldens without ever hitting its < 2^-58-per-draw rejection region; the
-unbiasedness claim is owned by the 300k-draw chi-square/exact-count pins
-in `tests/test_random.py` (whose digests a `%` transcription fails in
-full) and the crate-side reject-path unit.
+unbiasedness claim is owned by the 300k-draw chi-square/exact-count checks
+(whose digests a `%` transcription fails in full) and the crate-side
+reject-path unit.
 
 Errors follow the repo taxonomy, uniformly across the four token spellings:
 a negative `length` raises `ValueError` naming the parameter and the accepted
@@ -13305,10 +13271,10 @@ tors.uuid7_bytes().hex()[:12]  # the timestamp-slice shape
 ```
 
 Contracts: `uuid4_bytes(seed=s)` yields exactly the 16 bytes whose
-canonical hyphenated form is `uuid4(seed=s)` — one construction, two return
-spellings, pinned as literal equality in `tests/test_random.py` (the seeded
-bytes are pure functions of the seed, pinned against the same independent
-oracle). `uuid7_bytes()[:6]` big-endian is the call's Unix-epoch
+canonical hyphenated form is `uuid4(seed=s)`: one construction, two return
+spellings, checked for literal equality (the seeded bytes are pure functions
+of the seed, pinned against the same independent oracle).
+`uuid7_bytes()[:6]` big-endian is the call's Unix-epoch
 milliseconds (`int.from_bytes(b[:6], "big")` — the `u[:8] + u[9:13]`
 field's own bytes), the same 5-second clock tolerance `uuid7`'s timestamp
 contract carries. The seed contract and security warning are `uuid4`'s own
@@ -13407,9 +13373,9 @@ defaulting to `None`; lone surrogates raise `UnicodeEncodeError` at the
 argument boundary (the standard str-in boundary, paid by every item and both
 set arguments). Error precedence on both-bad calls is pyo3 left-to-right
 extraction order: `first` beats `rest`, and set-argument conversion errors
-beat the items-walk entry errors. The contract is proven against a pure-Python membership-loop
-oracle plus the equivalent anchored regexes rebuilt from the same set halves
-over hypothesis-generated inputs (tests/test_first_invalid_charset.py).
+beat the items-walk entry errors. The contract is proven against a pure-Python
+membership-loop oracle plus the equivalent anchored regexes rebuilt from the
+same set halves over generated inputs.
 
 GIL model: one GIL-held walk of the items sequence (the standard str-in
 borrow class, O(items) handles; the one-time O(input) UTF-8 materialization
@@ -13427,7 +13393,7 @@ the same string), a real sort for a 10k-codepoint
 non-ASCII spelling whose sort cost is deferred (correctness pinned,
 unmeasured beyond the ASCII band). At realistic batch sizes the whole call sits far under
 the 10 ms ping floor, so the GIL cell is ceiling-only (the `utf8_is_valid`
-class), pinned in tests/test_gil_release.py. The core is a trivial one-pass
+class). The core is a trivial one-pass
 membership walk (one-bit-per-codepoint ASCII mask plus a sorted non-ASCII
 tail; no index arithmetic, no `unsafe`), which is why it ships no
 cargo-fuzz target: the hypothesis differentials over arbitrary Unicode
@@ -13469,12 +13435,12 @@ item's FIRST offending position, `None` when every item passes.
   `first_invalid_charset(...)` answers `-1`, and when not `None` the
   tuple's first field IS the int spelling's answer. The differential
   battery pins it against the reference oracle extended to return the
-  detail (tests/test_first_invalid_charset.py).
+  detail.
 - A `== -1` / `!= -1` test ported from the int spelling does not
   transfer: a tuple never equals `-1`, so an `!= -1` invalidity guard
   fires on every batch and an `== -1` validity guard never does, both
-  silently. The clean spelling is `is None` / `is not None`, pinned on
-  both branches (clean AND offending) in tests/test_first_invalid_charset.py.
+  silently. The clean spelling is `is None` / `is not None`, checked on
+  both branches (clean AND offending).
 
 ```python
 import string
@@ -13573,10 +13539,9 @@ Three shapes are deliberately OUT, each for a structural reason:
   worth a name.
 
 The constants' contents are contract, pinned byte-exact with the
-length/uniqueness/subset algebra that makes the family coherent
-(tests/test_first_invalid_charset.py); the stub carries their type (`str`)
-and is held to `tors.__all__` by the same drift guard as every function
-(tests/test_pyi_drift.py).
+length/uniqueness/subset algebra that makes the family coherent; the stub
+carries their type (`str`) and is held to `tors.__all__` by the same drift
+guard as every function.
 
 ## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES` / `tors.AUTH_HEADER_SCHEMES` / `tors.PII_RULES_*` / `tors.SECRET_RULES_*` / `tors.LOG_RULES_*`
 
@@ -13616,11 +13581,11 @@ closed family set by hand, at every call site. Being data, they carry
 no argument contract, no GIL story (nothing runs), and no `tors.aio`
 twin (`aio` wraps functions; a constant read is not a call to hide).
 All fourteen sit in `tors.__all__`, and the stub is held to it by the same
-drift guard as every function (`tests/test_pyi_drift.py`).
+drift guard as every function.
 
 The five alphabets are plain `str` literals defined in the package's
-`__init__.py`, and their CONTENT is contract, pinned byte-exact in
-`tests/test_first_invalid_charset.py`; the stub carries the type only,
+`__init__.py`, and their content is contract, pinned byte-exact; the stub
+carries the type only,
 so the live module stays the single spelling of each alphabet:
 
 ```python
@@ -13700,8 +13665,7 @@ tors.scrub_pii("ssn 123-45-6789", families=["ssn"])
 
 The installed distribution's version, read once at import from its
 metadata (`importlib.metadata.version("tors")`, the same source
-`pip`/`uv` report, so they cannot disagree; pinned by
-`tests/test_package_version.py`). It is never a second literal in the
+`pip`/`uv` report, so they cannot disagree). It is never a second literal in the
 source that release tooling cannot bump. Where the distribution
 metadata is absent (a source tree imported off-path) it answers
 `"unknown"` rather than lying. Declared on the typed surface as plain
@@ -13765,8 +13729,7 @@ pay nothing for documents unless you install and import them.
 The engines are chosen per format family by head-to-head measurement (the
 `.msg` row is the crate's own reader, since no third-party engine in the tree
 reads MS-OXMSG). The comparison and its fixtures are documented in the
-`documents_impl` crate docs, and the suite that pins them is
-`tests/test_documents_engines.py`:
+`documents_impl` crate docs:
 
 | format family | engine | why (measured) |
 |---|---|---|
@@ -13805,14 +13768,8 @@ hazard this removes is concrete: the official pdf_oxide pyo3 wheel
 measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
 document under a 10ms ping, growing with document size); this
 payload calls the crate's Rust API directly under `py.detach` instead. The
-band is pinned by the suite (`tests/test_documents_engines.py`,
-`tests/test_documents_html_main_content.py`, `tests/test_documents_page_layout.py`,
-`tests/test_documents_page_extract.py`, `tests/test_documents_structure.py`,
-and `tests/test_pdf.py` hold the heartbeat-granularity gates;
-`tests/test_documents_engines.py`, `tests/test_documents_html.py`,
-`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-and `tests/test_pdf.py` also hold the 8-thread byte-identical concurrency
-gates).
+input-scaling document functions use this detached native-pass model, and
+concurrent conversions return byte-identical results.
 
 **Error taxonomy** (shared by every path-taking function here):
 
@@ -14043,8 +14000,8 @@ explicit notice; tors adds no further general output-size cap. anydoc caps
 decompression engine-side with the same entry/part/total numbers; the seam's
 audit runs on the anydoc lane too, keeping that engine's
 `resource limit exceeded (max_entry_count | max_entry_bytes |
-max_total_bytes)` wording. A zip-bomb fixture lane in the suite pins both
-engines' caps firing.
+max_total_bytes)` wording. Both engines enforce their caps on a zip-bomb
+input.
 
 `exclude_tags=` is the HTML element-tree filter, `to_markdown`/`to_text` and
 [`html_extract`](#torsdocumentshtml_extract) only: each entry must be one tag
@@ -14100,16 +14057,15 @@ stripping. The strip's inline machinery (link labels, image labels, emphasis)
 recurses per nesting level and is depth-bounded at 256: past the bound the
 remaining `[…](…)` machinery degrades to literal text instead of recursing toward
 a stack overflow: a 30,000-deep `[[[…x…]]()…]()` nest converts (exit 0,
-non-empty output) where the unbounded strip crashed the process (the fix's
-subprocess pin is in `tests/test_documents_engines.py`; the exact degradation
-shape is unit-pinned in `src/gfm_strip_impl.rs`).
+non-empty output) where the unbounded strip crashed the process (the exact
+degradation shape is documented in `src/gfm_strip_impl.rs`).
 
 A multi-sheet workbook renders whole: anydoc emits each sheet as its own
 `## <sheet name>` section (a measured two-sheet workbook, an `Alpha` table over a
 `Beta` one, comes back as `## Alpha\n\n|...|\n\n## Beta\n\n|...|`), so per-sheet
 output is the caller's split on the `## ` headings. A single-sheet workbook
-renders with no `##` heading at all (the table is the whole output; the
-committed engines_samples.xlsx does exactly that), so that split must tolerate
+renders with no `##` heading at all (the table is the whole output; a plain
+single-sheet workbook does exactly that), so that split must tolerate
 its absence. There is no
 sheet-selection argument: whole-document output is the shape downstream callers
 consume.
@@ -14146,24 +14102,24 @@ timestamp recovery, dialect markup, speaker, `NOTE`, and budget rules are in
 ```python
 import tors.documents
 
-fmt, markdown = tors.documents.to_markdown("tests/engines_corpus/engines_page.html")
+fmt, markdown = tors.documents.to_markdown("page.html")
 # (Format.HTML, "# Annual Engineering Report\n\n## Transformer Program\n\nSee the
 #  [field handbook](https://handbook.example.com/torque) for torque tables.\n\n...")
 
-fmt, text = tors.documents.to_text("tests/engines_corpus/engines_link.pdf")
+fmt, text = tors.documents.to_text("link.pdf")
 # (Format.PDF, "Visit the field handbook (https://handbook.example.com/guide)\n")
 #  the /Link annotation survived as `label (url)`: the plain-text link shape
 
-fmt, text = tors.documents.to_text("tests/engines_corpus/engines_units.csv")
+fmt, text = tors.documents.to_text("units.csv")
 # (Format.CSV, "unit | status\nT-101 | healthy\nT-102 | needs review\n")
 #  table rows join their cells with " | "
 
 # a page subset: page index 1 only (0-based), byte-identical rule included
-fmt, md = tors.documents.to_markdown("tests/engines_corpus/engines_two_page.pdf", pages=1)
+fmt, md = tors.documents.to_markdown("two_page.pdf", pages=1)
 # (Format.PDF, "second page line\n")
-tors.documents.to_markdown("tests/engines_corpus/engines_two_page.pdf", pages=(0, 2))[
+tors.documents.to_markdown("two_page.pdf", pages=(0, 2))[
     1
-] == tors.documents.to_markdown("tests/engines_corpus/engines_two_page.pdf")[1]
+] == tors.documents.to_markdown("two_page.pdf")[1]
 # True: a full range is the whole document, byte-identical
 ```
 
@@ -14172,29 +14128,25 @@ A file with no usable extension still converts; the content markers decide:
 ```python
 from pathlib import Path
 
-# engines_report.docx's bytes, saved with no extension (a temp-file download):
+# a .docx's bytes saved with no extension (a temp-file download):
 tors.documents.to_markdown("upload.bin")
 # (Format.DOCX, "Quarterly Review Q3 2026\n\n...")
 
 # ...or never write the temp file at all: the bytes in, the same answer out
-data = Path("engines_report.docx").read_bytes()
-tors.documents.to_markdown(data=data) == tors.documents.to_markdown("engines_report.docx")
+data = Path("report.docx").read_bytes()
+tors.documents.to_markdown(data=data) == tors.documents.to_markdown("report.docx")
 # True: byte-identical, the pinned contract of the in-memory entry
 ```
 
 An Outlook message renders its header block over the selected body part:
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_msg_structure
-
-fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+fmt, markdown = tors.documents.to_markdown("message.msg")
 # (Format.MSG, "# Quarterly & <numbers> é\n\n**From:** Alice & Bob
 #  <alice@example.com>\n\n**Date:** 2026-12-07T16:26:35Z\n\n---\n\nHTML body\n")
-fmt, text = tors.documents.to_text(data=generate_msg_structure())
+fmt, text = tors.documents.to_text("message.msg")
 # (Format.MSG, "Quarterly & <numbers> é\n\nFrom: Alice & Bob
 #  <alice@example.com>\n\nDate: 2026-12-07T16:26:35Z\n\nHTML body\n")
 #  the message's own `&` and `<` in the header stay literal in both spellings
@@ -14278,7 +14230,7 @@ without that default ceiling.
 ```python
 import tors.documents
 
-tors.documents.html_title("tests/engines_corpus/engines_page.html")
+tors.documents.html_title("page.html")
 # 'Page Title'
 tors.documents.html_title(data=b"<html><body>no head at all</body></html>")
 # None
@@ -14351,7 +14303,7 @@ applies on both spellings: a `path=` read refuses pre-read; an over-ceiling
 import tors.documents
 
 result = tors.documents.html_extract(
-    "tests/engines_corpus/engines_page.html",
+    "page.html",
     exclude_tags=tors.documents.HTML_BOILERPLATE_TAGS,
 )
 result.title
@@ -14745,7 +14697,7 @@ def _zip_bytes(entries: list[tuple[str, bytes]]) -> bytes:
     return buf.getvalue()
 
 # A clean package: inspected, no evidence.
-tors.documents.has_macros("tests/engines_corpus/engines_report.docx")
+tors.documents.has_macros("report.docx")
 # False
 
 # A macro-enabled package with no macro part (the alias container).
@@ -14905,19 +14857,19 @@ contract failure precedes the work, so an encrypted document under
 ```python
 import tors.documents
 
-pages, markdown = tors.documents.pdf_extract("tests/engines_corpus/engines_two_page.pdf")
+pages, markdown = tors.documents.pdf_extract("two_page.pdf")
 # (["first page line", "second page line"], "first page line\n\n---\n\nsecond page line\n")
 #  per-page plain text + the joined markdown, one open, one pass
 
 # the lane vocabulary: "oxide" is the engine "auto" already routes PDF to,
 # "anydoc" a capability refusal pointing at the conversion pair
-tors.documents.pdf_extract("tests/engines_corpus/engines_two_page.pdf", backend="oxide") == (
+tors.documents.pdf_extract("two_page.pdf", backend="oxide") == (
     pages,
     markdown,
 )
 # True: the same pdf_oxide lane either way, byte-identical answers
 try:
-    tors.documents.pdf_extract("tests/engines_corpus/engines_two_page.pdf", backend="anydoc")
+    tors.documents.pdf_extract("two_page.pdf", backend="anydoc")
 except ValueError as exc:
     exc
     # ValueError('backend "anydoc" cannot serve the per-page text probe (the
@@ -14955,7 +14907,7 @@ pre-read.
 ```python
 import tors.documents
 
-tors.documents.pdf_page_count("tests/engines_corpus/engines_two_page.pdf")
+tors.documents.pdf_page_count("two_page.pdf")
 # 2
 ```
 
@@ -15043,9 +14995,8 @@ password and read their decrypted labels.
 
 ```python
 import tors.documents
-from documents import generate_pdf_page_labels  # tests/documents.py; run from the repo root
 
-tors.documents.pdf_page_labels(data=generate_pdf_page_labels())
+tors.documents.pdf_page_labels("labeled.pdf")
 # ['iii', 'iv', 'v', 'A-1', 'A-2', 'cover']
 #  lower-roman from 3, decimal with the "A-" prefix, the constant "cover"
 tors.documents.pdf_page_labels(data=b"%PDF-1.4\n...")   # a tree-less PDF
@@ -15133,7 +15084,7 @@ from pathlib import Path
 
 import tors.documents
 
-raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+raw = Path("two_page.pdf").read_bytes()
 
 tors.documents.pdf_page_markdown(data=raw)
 # ['first page line\n', 'second page line\n']
@@ -15270,7 +15221,7 @@ from pathlib import Path
 
 import tors.documents
 
-raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+raw = Path("two_page.pdf").read_bytes()
 
 tors.documents.pdf_page_text(data=raw)
 # ['first page line', 'second page line']
@@ -15371,20 +15322,16 @@ report its reader never makes — an explicit budget binding pre-read).
 
 ```python
 import tors.documents
-from documents import ENGINES_CORPUS  # tests/documents.py; run from the repo root
 
-report = tors.documents.pdf_security(data=ENGINES_CORPUS["pdf_two_page"])
+report = tors.documents.pdf_security("report.pdf")
 report.encrypted, report.permissions
 # (False, None): no /Encrypt dict, no /P to report
 
-# an RC4-128 user-locked fixture (the helper in tests/documents.py, the
-# same behavioral fixture the fail-closed door tests use)
-from documents import encrypted_pdf
-
-report = tors.documents.pdf_security(data=encrypted_pdf())
+# a password-protected document read with and without the password
+report = tors.documents.pdf_security("locked.pdf")
 report.encrypted, report.unlocked_with_supplied_password
 # (True, False): locked, and no password was supplied
-report = tors.documents.pdf_security(data=encrypted_pdf(), password="torque")
+report = tors.documents.pdf_security("locked.pdf", password="torque")
 report.unlocked_with_supplied_password, report.owner_password_only
 # (True, False): the right password unlocks; the empty string does not
 ```
@@ -15477,9 +15424,8 @@ or interpreter shutdown).
 
 ```python
 import tors.documents
-from tests.documents import ENGINES_CORPUS  # run from the repository root
 
-with tors.documents.PdfDocument.open(data=ENGINES_CORPUS["pdf_two_page"]) as doc:
+with tors.documents.PdfDocument.open("two_page.pdf") as doc:
     doc.page_count           # 2, cached at open
     doc.outlines()           # [], no outline tree in this document
     doc.form_fields()        # [], no AcroForm in this document
@@ -15546,13 +15492,13 @@ instead of returning a partial walk.
 ```python
 import tors.documents
 
-tors.documents.pdf_link_uris("tests/engines_corpus/engines_link.pdf")
+tors.documents.pdf_link_uris("link.pdf")
 # [["https://handbook.example.com/guide"]]: page 0's one link annotation
-tors.documents.pdf_link_uris("tests/engines_corpus/engines_two_page.pdf")
+tors.documents.pdf_link_uris("two_page.pdf")
 # [[], []]: no link annotations anywhere, empty lists, never fabricated
-tors.documents.pdf_link_uris("tests/engines_corpus/engines_link.pdf", max_pages=1)
-# [["https://handbook.example.com/guide"]]: the one-page fixture fits a budget of 1
-tors.documents.pdf_link_uris("tests/engines_corpus/engines_two_page.pdf", max_pages=1)
+tors.documents.pdf_link_uris("link.pdf", max_pages=1)
+# [["https://handbook.example.com/guide"]]: the one-page document fits a budget of 1
+tors.documents.pdf_link_uris("two_page.pdf", max_pages=1)
 # ValueError: PDF extraction count 2 exceeds the max_pages ceiling of 1
 ```
 
@@ -15614,9 +15560,8 @@ GIL-free in one `py.detach`; entries are owned and stay valid after
 
 ```python
 import tors.documents
-from tests.documents import generate_pdf_outline_guide  # run from the repository root
 
-items = tors.documents.pdf_outlines(data=generate_pdf_outline_guide())
+items = tors.documents.pdf_outlines("outlines.pdf")
 items
 # [PdfOutlineItem(title="Overview", level=0, parent=None, page_index=0, uri=None),
 #  PdfOutlineItem(title="Install", level=1, parent=0, page_index=1, uri=None),
@@ -15714,9 +15659,8 @@ in one `py.detach`; entries stay valid after `PdfDocument.close()`.
 
 ```python
 import tors.documents
-from tests.documents import generate_pdf_form_survey  # run from the repository root
 
-fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
+fields = tors.documents.pdf_form_fields("form.pdf")
 [f.name for f in fields]
 # ['applicant.name', 'applicant.agree', 'applicant.plan', 'applicant.contact', 'applicant.signature']
 fields[0]
@@ -15885,13 +15829,13 @@ before any file is read or decrypted.
 ```python
 import tors.documents
 
-cls = tors.documents.pdf_classify("tests/engines_corpus/engines_mixed.pdf")
+cls = tors.documents.pdf_classify("mixed.pdf")
 # PdfClassification(page_count=2, page_kinds=[<PageKind.TEXT: 'text'>,
 #                   <PageKind.SCANNED: 'scanned'>], pages_needing_ocr=[1])
 cls.has_text, cls.image_only, cls.pages_needing_ocr
 # (True, False, [1]): page index 1 (0-based: the second page) is the scan
 
-cls = tors.documents.pdf_classify("tests/engines_corpus/engines_blank.pdf")
+cls = tors.documents.pdf_classify("blank.pdf")
 # PdfClassification(page_count=1, page_kinds=[<PageKind.EMPTY: 'empty'>], pages_needing_ocr=[])
 #  blank ≠ scanned: nothing to extract, nothing to recover, no OCR routing
 ```
@@ -15966,7 +15910,7 @@ stays untagged.
 ```python
 import tors.documents
 
-tors.documents.page_geometry("tests/engines_corpus/engines_two_page.pdf")
+tors.documents.page_geometry("two_page.pdf")
 # [PageGeometry(width_pt=612.0, height_pt=792.0, rotation=0, crop=None),
 #  PageGeometry(width_pt=612.0, height_pt=792.0, rotation=0, crop=None)]
 tors.documents.page_geometry(data=b"unit,status\nT-101,healthy\nT-102,failing\n")
@@ -16097,7 +16041,7 @@ unparseable content-stream tokens return the page's geometry with empty
 ```python
 import tors.documents
 
-pages = tors.documents.page_layout("tests/engines_corpus/engines_two_page.pdf")
+pages = tors.documents.page_layout("two_page.pdf")
 pages[0].page_index, pages[0].spans[0].text, pages[0].spans[0].bbox
 # (0, 'first page line', (50.0, 700.0, 71.36399841308594, 12.0))
 line = pages[1].lines[0]
@@ -16107,7 +16051,7 @@ line.text, [(w.text, w.bbox) for w in line.words]
 #                       ('line', (122.0479736328125, 700.0, 18.6719970703125, 12.0))])
 " ".join(w.text for w in line.words) == line.text  # the join law, per line
 # True
-tors.documents.page_layout("tests/engines_corpus/engines_report.docx", pages=[0])
+tors.documents.page_layout("report.docx", pages=[0])
 # ValueError: pages= applies to PDF documents only, not "docx"
 ```
 
@@ -16178,22 +16122,19 @@ ceiling binding even though `tables` is always `[]` there).
 import tors.documents
 
 # a no-tables page: empty, never an error, never a refusal
-entry = tors.documents.page_tables("tests/engines_corpus/engines_two_page.pdf")[0]
+entry = tors.documents.page_tables("two_page.pdf")[0]
 entry.tables, entry.tables_refused
 # ([], False)
 
-# an office row: tables are PDF-only in v1 — `tables: []` is the per-format
+# an office row: tables are PDF-only in v1; `tables: []` is the per-format
 # capability statement, and the entry's `format` field is the marker
-tors.documents.page_tables("tests/engines_corpus/engines_report.docx")
+tors.documents.page_tables("report.docx")
 # [PageTables(page_index=0, format="docx", geometry=None, tables=[], tables_refused=False)]
 
-# the cells: the test suite's ruled 2x2 fixture (tests/documents.py's
-# generate_pdf_table_ruled; run from the repo root)
-from documents import generate_pdf_table_ruled
-
-entry = tors.documents.page_tables(data=generate_pdf_table_ruled())[0]
+# the cells of a ruled 2x2 table
+entry = tors.documents.page_tables("ruled_table.pdf")[0]
 entry.tables[0].col_count, entry.tables[0].has_header
-# (2, False)  — has_header is always False on the ruled (intersection) branch
+# (2, False): has_header is always False on the ruled (intersection) branch
 [(cell.text, cell.bbox) for cell in entry.tables[0].rows[0].cells]
 # [('A', (100.0, 700.0, 200.0, 100.0)), ('B', (300.0, 700.0, 200.0, 100.0))]
 entry.tables_refused
@@ -16285,20 +16226,16 @@ provenance (embedded-image placements for XML OOXML come from
 [`document_images`](#torsdocumentsdocument_images)).
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_pdf_layout_dct, generate_pdf_layout_gradient
-
-# the container passthrough: hash the JPEG the file itself carries
-entry = tors.documents.page_images(data=generate_pdf_layout_dct(), decode="container")[0]
+# the container passthrough: hash the JPEG a page embeds
+entry = tors.documents.page_images("jpeg_image.pdf", decode="container")[0]
 img = entry.images[0]
 (img.color_space, img.data.kind, img.data.container, len(img.data.bytes))
 # ("DeviceRGB", "container", "jpeg", 301)
 
-# the pixel decode: the gradient's own bytes
-entry = tors.documents.page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+# the pixel decode: the image's own bytes
+entry = tors.documents.page_images("gradient_image.pdf", decode="pixels")[0]
 img = entry.images[0]
 (img.data.kind, img.data.pixel_format, len(img.data.pixels), img.data.bpc)
 # ("raw", "grayscale", 4096, 8)
@@ -16348,13 +16285,9 @@ slicing aligns); the union of their boxes is the highlight box, and the WHOLE-sp
 box is the span's own mapped box, never the char union.
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_pdf_layout_baseline
-
-page = tors.documents.page_text_chars(data=generate_pdf_layout_baseline())[0]
+page = tors.documents.page_text_chars("baseline.pdf")[0]
 "".join(c.char for c in page.chars[:5]), page.chars[0].bbox[:2]
 # ("Hello", (72.0, 700.0))  — y is the baseline; descenders hang below
 ```
@@ -16862,7 +16795,7 @@ the core's seam); `.page_count` the document's page count.
 import tors.documents
 
 try:
-    tors.documents.to_markdown("tests/engines_corpus/engines_scanned.pdf", backend="anydoc")
+    tors.documents.to_markdown("scanned.pdf", backend="anydoc")
 except tors.documents.NeedsOcrError as exc:
     exc.pages, exc.page_count
     # ([0], 1): page index 0 of 1 needs OCR
@@ -17074,13 +17007,9 @@ metadata field sets `text_truncated`.
 [`sniff`](#torsdocumentssniff).
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_xlsx_structure
-
-report = tors.documents.document_structure(data=generate_xlsx_structure())
+report = tors.documents.document_structure("workbook.xlsx")
 report.format
 # "xlsx"
 payload = report.payload
@@ -17096,9 +17025,7 @@ cell = payload.sheets[0].cells[0]
 (cell.ref, cell.type, cell.value)
 # ("A1", "string", "unit label")
 
-from documents import generate_msg_structure
-
-message = tors.documents.document_structure(data=generate_msg_structure()).payload
+message = tors.documents.document_structure("message.msg").payload
 isinstance(message, tors.documents.MsgStructure)
 # True
 (message.sender.name, message.sender.address, message.sender.address_type)
@@ -17138,13 +17065,9 @@ tors.documents.to_text(data=srt)
 Temporal decoding and the cell-text cap, against real workbooks:
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_xlsx_temporal, generate_xlsx_shared_text
-
-report = tors.documents.document_structure(data=generate_xlsx_temporal())
+report = tors.documents.document_structure("temporal.xlsx")
 cells = report.payload.sheets[0].cells
 [(c.ref, c.type, c.value, c.raw_serial) for c in cells[:4]]
 # [("A1", "date", "2026-01-02", 46024.0),
@@ -17155,7 +17078,7 @@ cells[0].number_format_id, cells[0].number_format
 # (164, "yyyy-mm-dd")
 
 big = tors.documents.document_structure(
-    data=generate_xlsx_shared_text("x" * 40_000, cells=2),
+    "shared_text.xlsx",
     max_cell_chars=100,
 )
 cell = big.payload.sheets[0].cells[0]
