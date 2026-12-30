@@ -82,11 +82,12 @@
 //! vote-existence signal (the first-appearance walk), never score
 //! positivity: every distinct id that received a vote appears — a
 //! `0.0`-score pair included, ordered last, ties among the `0.0`
-//! scores broken by first appearance like any other tie. Only an id
-//! NO list voted for (an index a loose dedup table sized; unreachable
-//! from the binding) is not emitted. The zero-weight list that would
-//! "legitimately" score `0.0` is not in the domain (rejected at the
-//! binding), so a `0.0` score is always the underflow shape.
+//! scores broken by first appearance like any other tie. Only an index
+//! NO list voted for (a gap in a sparse numbering; unreachable from the
+//! binding, which numbers ids densely) is not emitted. The zero-weight
+//! list that would "legitimately" score `0.0` is not in the domain
+//! (rejected at the binding), so a `0.0` score is always the underflow
+//! shape.
 //!
 //! # The metrics
 //!
@@ -146,6 +147,8 @@
 //! ceiling) no caller supplies, so the saturation is the documented
 //! approximation, not a hidden one.
 
+use crate::fusion_table::FusionTable;
+
 /// The accepted `duplicates=` policy names for the IR ranking metrics.
 pub const DUPLICATE_POLICY_NAMES: &[&str] = &["deduplicate", "preserve_positions"];
 
@@ -181,62 +184,28 @@ pub fn parse_duplicate_policy(name: &str) -> Result<DuplicatePolicy, String> {
 /// `score(d) = Σ w_i/(k + r(d))`).
 ///
 /// `lists` holds per-list vectors of dedup indices (the py layer's id
-/// table); `n_docs` is the number of distinct ids. `weights` is
-/// `None` (the all-1.0 default, the paper's own fusion) or one positive
-/// finite weight per list; a weight slice shorter than `lists` is
-/// tolerated at the core (the missing tails answer 1.0) because the
-/// fuzz target exercises the padding shapes, but the binding validates
-/// the exact length before handing the slice over. Returns one
-/// `(index, score)` pair per distinct id, sorted by score descending,
-/// ties broken by earliest first appearance across the lists in caller
-/// order (tracked here in the same walk that scores), so the tie-break
-/// is the paper-shape contract no matter how the caller numbered its
-/// indices. Emission is vote-existence (one pair per distinct id any
-/// list voted for), not score positivity: a legal denormal weight can
+/// table). `weights` is `None` (the all-1.0 default, the paper's own
+/// fusion) or one positive finite weight per list; a weight slice
+/// shorter than `lists` is tolerated at the core (the missing tails
+/// answer 1.0) because the fuzz target exercises the padding shapes,
+/// but the binding validates the exact length before handing the slice
+/// over. Returns one `(index, score)` pair per distinct id any list
+/// voted for, sorted by score descending, ties broken by earliest first
+/// appearance across the lists in caller order (tracked in the same
+/// walk that scores), so the tie-break is the paper-shape contract no
+/// matter how the caller numbered its indices. Emission is
+/// vote-existence, not score positivity: a legal denormal weight can
 /// underflow a doc's every vote to 0.0 (5e-324/61 rounds away at any
 /// rank), and that id still appears -- as a 0.0-score pair, ordered
-/// last, ties among the 0.0 scores by first appearance. `k` is trusted
-/// here as already-validated (`k >= 1`): the
-/// pyo3 layer's job, matching this crate's usual split of caller-facing
-/// validation from the trusted core. `n_docs` carries a named precondition
-/// of its own (the assert below): every ranked id must be < `n_docs`; it
-/// may be LOOSER than the data (a sparse numbering with a huge table costs
-/// no allocation — the sweep clamps to the data's own max).
-pub fn rank_fuse(
-    lists: &[Vec<u32>],
-    k: u64,
-    n_docs: usize,
-    weights: Option<&[f64]>,
-) -> Vec<(u32, f64)> {
-    // The sweep needs one slot per index that can receive a vote: the
-    // data's own max index bounds that, so a caller-supplied n_docs
-    // looser than the data (a sparse numbering with a huge table)
-    // costs no allocation: every index above the max is unvoted and
-    // filtered below anyway.
-    let max_index = lists
-        .iter()
-        .flat_map(|list| list.iter())
-        .copied()
-        .max()
-        .map_or(0, |m| m as usize + 1);
-    // Every dedup index must be < n_docs: the scores/first_seen slots
-    // below are indexed by the data's own ids, so a caller-supplied
-    // n_docs SMALLER than the data is a shape violation, named like
-    // `lsh_candidates`' bands/rows asserts — not a silent clamp (the
-    // pre-fix spelling only min-clamped the loose-LARGER side and
-    // panicked here with the raw index-out-of-bounds message). The
-    // pyo3 binding always satisfies this: its dedup indices are
-    // assigned on first sight, so the data's max index is
-    // ids.len() - 1.
-    assert!(
-        max_index <= n_docs,
-        "every ranked id must be < n_docs ({n_docs}): the data's largest id is {}",
-        max_index.saturating_sub(1)
-    );
-    let n_docs = n_docs.min(max_index);
-    let mut scores = vec![0.0f64; n_docs];
-    let mut first_seen = vec![u32::MAX; n_docs];
-    let mut seen_count = 0u32;
+/// last, ties among the 0.0 scores by first appearance. The dense
+/// tables are sized from the data's own largest index, so no separate
+/// document count is needed and a sparse numbering's unvoted gaps are
+/// never emitted.
+/// `k` is trusted here as already-validated (`k >= 1`): the pyo3
+/// layer's job, matching this crate's usual split of caller-facing
+/// validation from the trusted core.
+pub fn rank_fuse(lists: &[Vec<u32>], k: u64, weights: Option<&[f64]>) -> Vec<(u32, f64)> {
+    let mut table = FusionTable::sized_for(lists.iter().flat_map(|list| list.iter().copied()));
     for (list_idx, list) in lists.iter().enumerate() {
         // The default path's multiplier is exactly 1.0, so the division
         // below is the identical expression the unweighted spelling has
@@ -245,43 +214,13 @@ pub fn rank_fuse(
             .and_then(|w| w.get(list_idx).copied())
             .unwrap_or(1.0);
         for (position, &doc) in list.iter().enumerate() {
-            let doc = doc as usize;
             // Ranks are 1-based (the paper's own convention): the first
-            // entry of a list contributes 1/(k + 1).
-            scores[doc] += weight / (k as f64 + position as f64 + 1.0);
-            // First appearance, in the same pass: lists in caller
-            // order, positions within a list, so the first walk visit
-            // IS the earliest appearance.
-            if first_seen[doc] == u32::MAX {
-                first_seen[doc] = seen_count;
-                seen_count += 1;
-            }
+            // entry of a list contributes 1/(k + 1). The table stamps
+            // each document's first appearance in the same walk.
+            table.vote(doc, weight / (k as f64 + position as f64 + 1.0));
         }
     }
-    let mut ranked: Vec<(u32, f64)> = scores
-        .into_iter()
-        .enumerate()
-        // Emission is the VOTE-EXISTENCE signal (first_seen assigned in
-        // the scoring walk), never score positivity: a legal denormal
-        // weight (5e-324, the smallest subnormal) can underflow every
-        // one of a doc's votes to 0.0 (`w/(k+r)` rounds away at any
-        // rank), and the contract is one (id, score) pair per distinct
-        // voted id -- a 0.0-score pair included, ordered last (score
-        // descending) by first appearance among its 0.0 ties. The
-        // filter's remaining job is the one it always had: an index the
-        // caller's dedup table sized but no list ever ranked (a loose
-        // `n_docs`; unreachable from the binding, which only assigns
-        // indices on first sight) is still not a document to emit.
-        .filter(|(i, _)| first_seen[*i] != u32::MAX)
-        .map(|(i, score)| (i as u32, score))
-        .collect();
-    ranked.sort_by(|(a_idx, a_score), (b_idx, b_score)| {
-        b_score
-            .partial_cmp(a_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(first_seen[*a_idx as usize].cmp(&first_seen[*b_idx as usize]))
-    });
-    ranked
+    table.into_ranked()
 }
 
 /// nDCG@k (Järvelin & Kekäläinen, TOIS 2002) over per-position gains:
@@ -384,24 +323,12 @@ mod tests {
     // --- rank_fuse ------------------------------------------------------
 
     #[test]
-    #[should_panic(expected = "n_docs")]
-    fn n_docs_below_the_data_is_a_named_contract_violation() {
-        // A caller-supplied n_docs smaller than the data's own ids: the
-        // scores/first_seen slots are indexed by id, so this is a shape
-        // violation, named like lsh_candidates' bands/rows asserts — the
-        // pre-fix spelling defended only the loose-LARGER side and
-        // panicked here with the raw "index out of bounds" message.
-        let _ = rank_fuse(&[vec![5u32]], 60, 1, None);
-    }
-
-    #[test]
-    fn loose_larger_n_docs_stays_correct() {
-        // The other side the min-clamp defends: a loose-LARGER n_docs (a
-        // sparse numbering) neither panics nor emits the unvoted slots.
-        assert_eq!(
-            rank_fuse(&[vec![5u32]], 60, 10_000, None),
-            vec![(5, 1.0 / 61.0)]
-        );
+    fn sparse_indices_emit_only_voted_ids() {
+        // The dense tables are sized from the data's own largest index:
+        // a sparse numbering (index 5, with 0..4 unvoted gaps) emits
+        // only the voted id, without a caller-supplied document count
+        // and without panicking.
+        assert_eq!(rank_fuse(&[vec![5u32]], 60, None), vec![(5, 1.0 / 61.0)]);
     }
 
     #[test]
@@ -410,7 +337,7 @@ mod tests {
         // rank 2); d1 = 1/62 (L0 rank 2) + 1/61 (L1 rank 1). The scores
         // tie exactly; first appearance breaks the tie (d0 first).
         let lists = [vec![0u32, 1u32], vec![1u32, 0u32]];
-        let fused = rank_fuse(&lists, 60, 2, None);
+        let fused = rank_fuse(&lists, 60, None);
         assert_eq!(fused[0].0, 0);
         assert!(close(fused[0].1, fused[1].1));
         assert_eq!(fused[0].1, fused[1].1);
@@ -422,7 +349,7 @@ mod tests {
         // The RRF thesis: a document ranked 2nd by two lists beats a
         // document ranked 1st by one (and absent from the other).
         let lists = [vec![0u32, 1u32], vec![2u32, 1u32]];
-        let fused = rank_fuse(&lists, 60, 3, None);
+        let fused = rank_fuse(&lists, 60, None);
         // d1: 1/62 + 1/62 = 0.03225...; d0: 1/61; d2: 1/61.
         assert_eq!(fused[0].0, 1);
         // The two single-vote documents tie at 1/61; d0 appeared first.
@@ -437,7 +364,7 @@ mod tests {
         // A single list of three: the top document scores exactly 1/61
         // at k=60 (not 1/60), the third 1/63.
         let lists = [vec![0u32, 1u32, 2u32]];
-        let fused = rank_fuse(&lists, 60, 3, None);
+        let fused = rank_fuse(&lists, 60, None);
         assert!(close(fused[0].1, 1.0 / 61.0));
         assert!(close(fused[2].1, 1.0 / 63.0));
     }
@@ -447,7 +374,7 @@ mod tests {
         // k tunes how sharply the top of a list is weighted; ranks, not
         // scores, are consumed either way.
         let lists = [vec![0u32, 1u32], vec![1u32]];
-        let fused_k1 = rank_fuse(&lists, 1, 2, None);
+        let fused_k1 = rank_fuse(&lists, 1, None);
         // d0: 1/2; d1: 1/3 + 1/2 = 0.8333...; d1 wins (two votes beat one).
         assert_eq!(fused_k1[0].0, 1);
         assert!(close(fused_k1[0].1, 1.0 / 3.0 + 1.0 / 2.0));
@@ -459,7 +386,7 @@ mod tests {
         // Both documents score exactly 1/61 (rank 1 of one list each);
         // the HIGHER id appeared first and must outrank the lower.
         let lists = [vec![9u32], vec![3u32]];
-        let fused = rank_fuse(&lists, 60, 10, None);
+        let fused = rank_fuse(&lists, 60, None);
         assert!(close(fused[0].1, fused[1].1));
         assert_eq!(fused[0].0, 9);
         assert_eq!(fused[1].0, 3);
@@ -468,7 +395,7 @@ mod tests {
     #[test]
     fn single_list_preserves_its_order() {
         let lists = [vec![4u32, 0u32, 2u32]];
-        let fused = rank_fuse(&lists, 60, 5, None);
+        let fused = rank_fuse(&lists, 60, None);
         assert_eq!(
             fused.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
             vec![4, 0, 2]
@@ -478,7 +405,7 @@ mod tests {
     #[test]
     fn empty_inner_lists_contribute_no_votes() {
         let lists = [vec![1u32], Vec::new(), vec![0u32]];
-        let fused = rank_fuse(&lists, 60, 2, None);
+        let fused = rank_fuse(&lists, 60, None);
         assert_eq!(
             fused.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
             vec![1, 0]
@@ -493,14 +420,14 @@ mod tests {
         // binding's dedup-first pass is what makes this unreachable from
         // Python (pinned py-side, not here).
         let lists = [vec![0u32, 0u32]];
-        let fused = rank_fuse(&lists, 60, 1, None);
+        let fused = rank_fuse(&lists, 60, None);
         assert!(close(fused[0].1, 1.0 / 61.0 + 1.0 / 62.0));
     }
 
     #[test]
     fn scores_are_finite_and_positive() {
         let lists = [vec![0u32, 1, 2], vec![2, 1], Vec::new(), vec![1]];
-        for (_, score) in rank_fuse(&lists, 1, 3, None) {
+        for (_, score) in rank_fuse(&lists, 1, None) {
             assert!(score.is_finite() && score > 0.0);
         }
     }
@@ -715,7 +642,7 @@ mod tests {
         // d2: 1/8 + 1/6 + 1/7 = 0.434523... (L0 rank 3, L1 rank 1, L2 rank 2)
         // d3: 1/7 = 0.142857...        (L1 rank 2)
         let lists = [vec![0u32, 1, 2], vec![2u32, 3, 0], vec![1u32, 2]];
-        let fused = rank_fuse(&lists, 5, 4, None);
+        let fused = rank_fuse(&lists, 5, None);
         let by_id: std::collections::HashMap<u32, f64> = fused.iter().copied().collect();
         assert!(close(by_id[&0], 1.0 / 6.0 + 1.0 / 8.0));
         assert!(close(by_id[&1], 1.0 / 7.0 + 1.0 / 6.0));
@@ -734,8 +661,8 @@ mod tests {
         // The default must be THE paper fusion, not a weighted spelling
         // of it: same scores bit for bit, same order.
         let lists = [vec![0u32, 1, 2], vec![2u32, 0], vec![1u32]];
-        let plain = rank_fuse(&lists, 60, 3, None);
-        let ones = rank_fuse(&lists, 60, 3, Some(&[1.0, 1.0, 1.0]));
+        let plain = rank_fuse(&lists, 60, None);
+        let ones = rank_fuse(&lists, 60, Some(&[1.0, 1.0, 1.0]));
         assert_eq!(plain, ones);
     }
 
@@ -748,7 +675,7 @@ mod tests {
         // d2: 2/8 + 0.5/6 (L1 rank 1) + 1.0/7 (L2 rank 2)
         // d3: 0.5/7 (L1 rank 2)
         let lists = [vec![0u32, 1, 2], vec![2u32, 3, 0], vec![1u32, 2]];
-        let fused = rank_fuse(&lists, 5, 4, Some(&[2.0, 0.5, 1.0]));
+        let fused = rank_fuse(&lists, 5, Some(&[2.0, 0.5, 1.0]));
         let by_id: std::collections::HashMap<u32, f64> = fused.iter().copied().collect();
         assert!(close(by_id[&0], 2.0 / 6.0 + 0.5 / 8.0));
         assert!(close(by_id[&1], 2.0 / 7.0 + 1.0 / 6.0));
@@ -763,8 +690,8 @@ mod tests {
         // to hide behind), pinned bit for bit on a single-list shape
         // where the whole score IS that list's contribution.
         let lists = [vec![0u32, 1, 2, 3]];
-        let singles = rank_fuse(&lists, 60, 4, Some(&[1.0]));
-        let doubled = rank_fuse(&lists, 60, 4, Some(&[2.0]));
+        let singles = rank_fuse(&lists, 60, Some(&[1.0]));
+        let doubled = rank_fuse(&lists, 60, Some(&[2.0]));
         for (a, b) in singles.iter().zip(doubled.iter()) {
             assert_eq!(a.0, b.0);
             assert_eq!(b.1, 2.0 * a.1);
@@ -777,9 +704,9 @@ mod tests {
         // outrank the two unweighted consensus votes it loses at equal
         // weights (3/61 > 2/62 ... where the unweighted 1/61 < 2/62).
         let vote_shape = [vec![0u32], vec![1u32], vec![1u32]];
-        let equal = rank_fuse(&vote_shape, 60, 2, Some(&[1.0, 1.0, 1.0]));
+        let equal = rank_fuse(&vote_shape, 60, Some(&[1.0, 1.0, 1.0]));
         assert_eq!(equal[0].0, 1); // two consensus votes win at equal weights
-        let boosted = rank_fuse(&vote_shape, 60, 2, Some(&[3.0, 1.0, 1.0]));
+        let boosted = rank_fuse(&vote_shape, 60, Some(&[3.0, 1.0, 1.0]));
         assert_eq!(boosted[0].0, 0); // the weighted top rank now wins
         assert!(close(boosted[0].1, 3.0 / 61.0));
         assert!(close(boosted[1].1, 1.0 / 61.0 + 1.0 / 61.0));
@@ -793,7 +720,7 @@ mod tests {
         // dedup-first weighted contract (one vote per LIST, weighted by
         // that list) is the binding pass's, pinned py-side.
         let lists = [vec![0u32, 0, 0], vec![0u32]];
-        let fused = rank_fuse(&lists, 60, 1, Some(&[2.0, 5.0]));
+        let fused = rank_fuse(&lists, 60, Some(&[2.0, 5.0]));
         assert!(close(
             fused[0].1,
             2.0 / 61.0 + 2.0 / 62.0 + 2.0 / 63.0 + 5.0 / 61.0
@@ -805,7 +732,7 @@ mod tests {
         // The core tolerates a loose slice (the binding validates the
         // exact length); the missing tail votes at weight 1.0.
         let lists = [vec![0u32], vec![1u32]];
-        let fused = rank_fuse(&lists, 60, 2, Some(&[4.0]));
+        let fused = rank_fuse(&lists, 60, Some(&[4.0]));
         let by_id: std::collections::HashMap<u32, f64> = fused.iter().copied().collect();
         assert!(close(by_id[&0], 4.0 / 61.0));
         assert!(close(by_id[&1], 1.0 / 61.0));
@@ -814,7 +741,7 @@ mod tests {
     #[test]
     fn weighted_scores_stay_finite_and_positive() {
         let lists = [vec![0u32, 1], vec![2u32], Vec::new()];
-        for (_, score) in rank_fuse(&lists, 1, 3, Some(&[f64::MAX, 1e-300, 1.0])) {
+        for (_, score) in rank_fuse(&lists, 1, Some(&[f64::MAX, 1e-300, 1.0])) {
             assert!(score.is_finite() && score > 0.0);
         }
     }
@@ -827,7 +754,7 @@ mod tests {
         // still emit -- 0.0-score pairs in first-appearance order (all
         // scores tie at 0.0, so the tie-break decides).
         let lists = [vec![0u32, 1, 2]];
-        let fused = rank_fuse(&lists, 60, 3, Some(&[5e-324]));
+        let fused = rank_fuse(&lists, 60, Some(&[5e-324]));
         assert_eq!(fused, vec![(0, 0.0), (1, 0.0), (2, 0.0)]);
     }
 
@@ -837,21 +764,21 @@ mod tests {
         // not; both appear, the positive score first, the 0.0 last
         // (score descending), the order deterministic.
         let lists = [vec![0u32], vec![1u32]];
-        let fused = rank_fuse(&lists, 60, 2, Some(&[5e-324, 1.0]));
+        let fused = rank_fuse(&lists, 60, Some(&[5e-324, 1.0]));
         assert_eq!(fused[0], (1, 1.0 / 61.0));
         assert_eq!(fused[1], (0, 0.0));
     }
 
     #[test]
-    fn a_loose_n_docs_still_emits_only_voted_indices() {
-        // The filter's surviving job: indices the caller's dedup table
-        // sized but no list voted for (here doc 3, inside a 4-wide
-        // table) stay unemitted, even though their score is 0.0 too.
-        let lists = [vec![0u32, 1, 2]];
-        let fused = rank_fuse(&lists, 60, 4, None);
+    fn sparse_index_gaps_stay_unemitted() {
+        // A gap between voted ids (index 1 here) receives no vote and
+        // stays unemitted, even though its slot exists in the dense
+        // table sized from the data's own largest index.
+        let lists = [vec![0u32, 2u32]];
+        let fused = rank_fuse(&lists, 60, None);
         assert_eq!(
             fused.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            vec![0, 2]
         );
     }
 

@@ -635,9 +635,10 @@
 //! Shared modules used by more than one surface (`decode_impl`, `forms_impl`,
 //! `encoding_impl`, `html_impl`, `html_table`, `utf8_impl`, `utf16_impl`,
 //! `utf32_impl`, `fence_impl`, `segmentation_impl`, `truncate_impl`, plus the
-//! crate-private `char_class_impl`, `deadline_impl`, and `matching_fold_impl`
-//! helpers) are enabled by each feature whose modules use them, so every
-//! feature above builds standalone and pulls only its own dependency cluster.
+//! crate-private `char_class_impl`, `deadline_impl`, `matching_fold_impl`,
+//! and `fusion_table` helpers) are enabled by each feature whose modules use
+//! them, so every feature above builds standalone and pulls only its own
+//! dependency cluster.
 //! The `documents` surface shares `decode_impl`, `encoding_impl`, `html_impl`,
 //! `html_table`, `utf8_impl`, `utf16_impl`, and `utf32_impl`.
 //!
@@ -652,9 +653,10 @@
 // Crate-private helpers shared by the per-surface features below:
 // CPython-exact word/space classification and whitespace collapsing
 // (`char_class_impl`), the wall-clock deadline arithmetic (`deadline_impl`),
-// and the matching-form fold shared by grounding and near-dup
-// (`matching_fold_impl`). Enabling any surface that needs a helper compiles
-// it without pulling another surface's optional dependencies.
+// the matching-form fold shared by grounding and near-dup
+// (`matching_fold_impl`), and the dense fusion table shared by rank and
+// score fusion (`fusion_table`). Enabling any surface that needs a helper
+// compiles it without pulling another surface's optional dependencies.
 #[cfg(any(
     feature = "fold",
     feature = "redaction",
@@ -677,6 +679,10 @@ mod deadline_impl;
 // fold widens no standalone dependency cluster.
 #[cfg(any(feature = "grounding", feature = "retrieval"))]
 mod matching_fold_impl;
+// Rank fusion and score fusion already sit behind `retrieval`, so the shared
+// dense table widens no standalone dependency cluster.
+#[cfg(feature = "retrieval")]
+mod fusion_table;
 
 #[cfg(feature = "encoding")]
 pub mod b64_impl;
