@@ -4574,21 +4574,20 @@ class TestScrubSecretsScaling:
             label="the dense-class AWS-head flood pin",
         )
 
-# --- lsh_candidates: the documented linear banding pass ----------------------------
+# --- lsh_candidates: the documented output-sensitive banding pass -------------------
 #
-# The banding pass is one sweep: O(n * num_perm) band hashing plus pair
-# emission ONLY inside shared buckets (O(output) -- nothing is quadratic
-# in the bucket sizes beyond the pairs they contribute, the
-# output-sensitive contract docs/api.md states). The pins hold that
-# class on both axes: linear in n at a fixed shape, linear in the band
-# count at a fixed num_perm (the shape axis a caller tunes through the
-# S-curve).
+# Band hashing is O(n * num_perm), and ordering the flat postings adds
+# O(bands * n log n). Pair emission stays inside shared buckets, never a
+# pairwise scan over non-candidates. The pins hold the resulting
+# near-linear growth on both axes: signature count at a fixed shape and
+# band count at a fixed num_perm (the shape axis a caller tunes through
+# the S-curve).
 
 
 def _lsh_signatures(n: int, num_perm: int = 64) -> list:
     # Signature-DISTINCT random u64 signatures: no bucket sharing, so the
-    # pass runs its full hashing sweep and emits (almost) no pairs -- the
-    # hashing cost is what is under test, not the marshalling.
+    # pass runs its full hashing and posting-ordering work and emits
+    # (almost) no pairs; pair marshalling is not the cost under test.
     import random
 
     rng = random.Random(20260924)
@@ -4597,11 +4596,11 @@ def _lsh_signatures(n: int, num_perm: int = 64) -> list:
 
 class TestLshCandidatesScaling:
     @pytest.mark.timing
-    def test_stays_linear_in_the_signature_count(self) -> None:
+    def test_scales_near_linearly_in_the_signature_count(self) -> None:
         """10k -> 20k signatures (2x, bands=16/rows=4 fixed, distinct
-        signatures): the hashing sweep is linear in n, measured ~2.1x,
-        gate 3.0x per doubling (a quadratic pairing pass over non-sharing
-        buckets would be nowhere near this gate)."""
+        signatures): hashing is linear in n and the posting sort adds its
+        log factor, gate 3.0x per doubling (a quadratic pairing pass over
+        non-sharing buckets would be nowhere near this gate)."""
         small_sigs, large_sigs = _lsh_signatures(10_000), _lsh_signatures(20_000)
         _assert_linear_pair(
             lambda: tors.lsh_candidates(small_sigs, bands=16, rows=4),
@@ -4611,10 +4610,10 @@ class TestLshCandidatesScaling:
         )
 
     @pytest.mark.timing
-    def test_stays_linear_in_the_band_count(self) -> None:
+    def test_scales_near_linearly_in_the_band_count(self) -> None:
         """Fixed 10k signatures at num_perm=64, bands 8 -> 16 (rows 8 ->
-        4, so every row is hashed exactly once either way and the bucket
-        tables double): measured ~2.1x, gate 3.0x per doubling."""
+        4, so every row is hashed exactly once either way and the flat
+        posting passes double): gate 3.0x per doubling."""
         sigs = _lsh_signatures(10_000, num_perm=64)
         _assert_linear_pair(
             lambda: tors.lsh_candidates(sigs, bands=8, rows=8),
@@ -4627,10 +4626,9 @@ class TestLshCandidatesScaling:
     def test_documented_corpus_shape_has_an_explicit_cpu_budget(self) -> None:
         """The budget pin, absolute, not relative: the documented
         corpus-scale shape (20k signatures x 128 rows, bands=32/rows=4)
-        must complete in well under a second -- measured ~125ms of
-        calling-thread CPU (hashing plus the Python signature extraction).
-        1.0s is ~8x the measured band and still pins the 'one fast pass'
-        contract; a regression past it is a defect, not noise. Thread CPU
+        must complete within one second of calling-thread CPU, including
+        hashing, posting ordering, and Python signature extraction. A
+        regression past that budget is a defect, not noise. Thread CPU
         rather than wall keeps runner descheduling out of the absolute
         budget (a loaded runner previously pushed the 5-sample wall
         minimum past 1.2s with unchanged work)."""

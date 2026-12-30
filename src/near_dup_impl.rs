@@ -95,6 +95,7 @@
 //! every position, a sentinel against a real signature at none.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -631,6 +632,19 @@ fn dedup_shingles(sets: &[Vec<u64>], threshold: f64) -> DedupOutcome {
     dedup_shingles_counted(sets, threshold).0
 }
 
+/// One kept representative's prefix posting in the flat arena, chained to
+/// the key's next posting in ascending representative order.
+struct PrefixPosting {
+    kept_index: usize,
+    next: Option<usize>,
+}
+
+/// The head and tail of one prefix key's chain in the posting arena.
+struct PrefixPostingList {
+    head: usize,
+    tail: usize,
+}
+
 /// [`dedup_shingles`] with the candidate-evaluation count the prefix
 /// filter's deterministic verification needs: the `usize` counts the
 /// [`shingle_sets_are_duplicate`] calls the sweep let through — zero on
@@ -675,8 +689,12 @@ fn dedup_shingles_counted(sets: &[Vec<u64>], threshold: f64) -> (DedupOutcome, u
             evaluations,
         );
     }
-    // Prefix shingle -> ascending kept representatives holding it.
-    let mut postings: HashMap<u64, Vec<usize>> = HashMap::new();
+    // Prefix shingle -> chain head/tail in the flat posting arena. Kept
+    // representatives are appended in ascending index order, so every
+    // chain stays ascending with `ki` without a per-key `Vec` heap
+    // allocation.
+    let mut postings: HashMap<u64, PrefixPostingList> = HashMap::new();
+    let mut posting_arena: Vec<PrefixPosting> = Vec::new();
     // `seen[ki] == i + 1` means candidate `ki` was already scored for
     // query document `i` (document indices are unique, so they are the
     // generation stamps; no counter to reset).
@@ -703,10 +721,14 @@ fn dedup_shingles_counted(sets: &[Vec<u64>], threshold: f64) -> (DedupOutcome, u
         let mut best_ki: Option<usize> = None;
         let stamp = i + 1;
         for &hash in &set[..prefix_len] {
-            let Some(candidates) = postings.get(&hash) else {
+            let Some(list) = postings.get(&hash) else {
                 continue;
             };
-            for &ki in candidates {
+            let mut cursor = Some(list.head);
+            while let Some(position) = cursor {
+                let posting = &posting_arena[position];
+                let ki = posting.kept_index;
+                cursor = posting.next;
                 // Postings ascend with `ki`: once one reaches the best
                 // match so far, no later entry in this list can beat it.
                 if best_ki.is_some_and(|best| ki >= best) {
@@ -732,7 +754,24 @@ fn dedup_shingles_counted(sets: &[Vec<u64>], threshold: f64) -> (DedupOutcome, u
                 kept.push(i);
                 groups.push(vec![i]);
                 for &hash in &set[..prefix_len] {
-                    postings.entry(hash).or_default().push(ki);
+                    let node = posting_arena.len();
+                    posting_arena.push(PrefixPosting {
+                        kept_index: ki,
+                        next: None,
+                    });
+                    match postings.entry(hash) {
+                        Entry::Occupied(mut entry) => {
+                            let list = entry.get_mut();
+                            posting_arena[list.tail].next = Some(node);
+                            list.tail = node;
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(PrefixPostingList {
+                                head: node,
+                                tail: node,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -787,6 +826,103 @@ mod tests {
             _ => Fingerprint::compute(a, method)
                 .is_duplicate(&Fingerprint::compute(b, method), threshold),
         }
+    }
+
+    /// The straightforward per-key `Vec` prefix posting sweep the flat arena
+    /// must reproduce exactly, including its candidate-evaluation count.
+    fn reference_shingle_prefix_counted(
+        sets: &[Vec<u64>],
+        threshold: f64,
+    ) -> (DedupOutcome, usize) {
+        let mut evaluations = 0usize;
+        let mut kept: Vec<usize> = Vec::new();
+        let mut dropped: Vec<usize> = Vec::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        if sets.is_empty() {
+            return (
+                DedupOutcome {
+                    kept,
+                    dropped,
+                    groups,
+                },
+                evaluations,
+            );
+        }
+        if threshold == 0.0 {
+            kept.push(0);
+            groups.push((0..sets.len()).collect());
+            dropped.extend(1..sets.len());
+            return (
+                DedupOutcome {
+                    kept,
+                    dropped,
+                    groups,
+                },
+                evaluations,
+            );
+        }
+        let mut postings: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut seen: Vec<usize> = vec![0; sets.len()];
+        let mut first_empty_ki: Option<usize> = None;
+        for (i, set) in sets.iter().enumerate() {
+            if set.is_empty() {
+                match first_empty_ki {
+                    Some(ki) => {
+                        dropped.push(i);
+                        groups[ki].push(i);
+                    }
+                    None => {
+                        first_empty_ki = Some(kept.len());
+                        kept.push(i);
+                        groups.push(vec![i]);
+                    }
+                }
+                continue;
+            }
+            let prefix_len = shingle_prefix_len(set.len(), threshold);
+            let mut best_ki: Option<usize> = None;
+            let stamp = i + 1;
+            for &hash in &set[..prefix_len] {
+                let Some(candidates) = postings.get(&hash) else {
+                    continue;
+                };
+                for &ki in candidates {
+                    if best_ki.is_some_and(|best| ki >= best) {
+                        break;
+                    }
+                    if seen[ki] == stamp {
+                        continue;
+                    }
+                    seen[ki] = stamp;
+                    evaluations += 1;
+                    if shingle_sets_are_duplicate(set, &sets[kept[ki]], threshold) {
+                        best_ki = Some(ki);
+                    }
+                }
+            }
+            match best_ki {
+                Some(ki) => {
+                    dropped.push(i);
+                    groups[ki].push(i);
+                }
+                None => {
+                    let ki = kept.len();
+                    kept.push(i);
+                    groups.push(vec![i]);
+                    for &hash in &set[..prefix_len] {
+                        postings.entry(hash).or_default().push(ki);
+                    }
+                }
+            }
+        }
+        (
+            DedupOutcome {
+                kept,
+                dropped,
+                groups,
+            },
+            evaluations,
+        )
     }
 
     /// The battery: every string over {a, b, space} up to length 5 plus
@@ -1385,6 +1521,41 @@ mod tests {
         assert_eq!(evaluations, 1);
         assert_eq!(out.kept, vec![0, 1, 2]);
         assert!(out.dropped.is_empty());
+    }
+
+    #[test]
+    fn shingle_prefix_sweep_matches_reference_counts_on_mixed_corpora() {
+        let disjoint: Vec<Vec<u64>> = (0..10)
+            .map(|row| (0..4).map(|offset| row * 100 + offset).collect())
+            .collect();
+        let dense: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![1, 2, 3, 4],
+            vec![1, 2, 3, 4],
+            vec![1, 2, 3, 5],
+            vec![1, 2, 4, 5],
+            vec![1, 3, 4, 5],
+            vec![2, 3, 4, 5],
+            vec![1, 2, 3, 4, 5],
+            vec![],
+            vec![1, 2, 3],
+        ];
+        let empty: Vec<Vec<u64>> = vec![];
+        let corpora: [(&str, &[Vec<u64>]); 3] = [
+            ("empty", &empty),
+            ("disjoint", &disjoint),
+            ("dense", &dense),
+        ];
+        for (label, sets) in corpora {
+            for threshold in [0.0, 1e-12, 0.25, 0.5, 0.5 + 1e-12, 2.0 / 3.0, 0.9, 1.0] {
+                let expected = reference_shingle_prefix_counted(sets, threshold);
+                assert_eq!(
+                    dedup_shingles_counted(sets, threshold),
+                    expected,
+                    "{label} at threshold {threshold}"
+                );
+            }
+        }
     }
 
     #[test]

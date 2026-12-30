@@ -2,11 +2,11 @@
 //! ladder (1k / 10k signatures, the corpus-scale shapes the API docs
 //! name) crossed with the band axis `b {8, 16, 32}` at a fixed
 //! `num_perm` of 128 (rows 16 / 8 / 4 -- the shape a caller tunes
-//! through the S-curve, and the knob that decides how many bucket
-//! tables the sweep builds). Signatures are random full-range u64s:
-//! no bucket sharing, so the bench measures the hashing sweep and the
-//! per-band bucket tables, the cost class the scaling pins in
-//! `tests/test_scaling_pins.py` hold linear.
+//! through the S-curve, and the knob that decides how many band passes
+//! the sweep runs). Signatures are random full-range u64s: no bucket
+//! sharing, so the bench measures the hashing sweep and the flat
+//! per-band postings and their sort, the cost class the scaling pins in
+//! `tests/test_scaling_pins.py` exercise.
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench lsh`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
@@ -41,7 +41,7 @@ fn bench_lsh_candidates(c: &mut Criterion) {
     for n in [1_000usize, 10_000] {
         let sigs = signatures(n, 128);
         // Throughput = the signature rows the sweep hashes (n x num_perm),
-        // the input the pass is linear in.
+        // the input the hashing portion is linear in.
         group.throughput(Throughput::Elements((n * 128) as u64));
         for bands in [8usize, 16, 32] {
             let rows = 128 / bands;
