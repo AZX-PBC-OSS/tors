@@ -8048,15 +8048,19 @@ def truncate_to_bounds(
 Truncates `text` to at most `max_chars` codepoints, releasing the GIL across
 the native work, cutting at the last word (default), sentence
 (`boundary="sentence"`), or extended grapheme-cluster (`boundary="grapheme"`)
-boundary at or before `max_chars`. `"grapheme"` and `"word"` stop once the
-budget is exceeded (`O(max_chars)` prefix work on `"grapheme"` and pure-ASCII
-`"word"`); `"sentence"` skips segmentation on terminator-free ASCII prefixes
-and otherwise delegates to `unicode-segmentation`'s forward UAX #29 sentence
-iterator stopping past `max_chars` (linear on normal prose, though a
-terminator-bearing prefix or sentence extending past the limit can scan
-further, inheriting upstream SB8's quadratic scan on pathological long
-space/close runs after `.` / `ATerm`). The result never exceeds `max_chars`
-codepoints:
+boundary at or before `max_chars`. `"grapheme"`, `"word"`, and `"sentence"`
+stop once the budget is exceeded (`O(max_chars)` prefix work on `"grapheme"`
+and pure-ASCII `"word"`). `"word"` reads at most two non-WB4 codepoints of
+right context, so an Extend/Format/ZWJ run at the cut can extend that
+lookahead. `"sentence"` skips segmentation on terminator-free
+ASCII prefixes and otherwise segments a bounded slice ending at the first
+character past the last in-budget cluster boundary, so an unterminated tail
+is not scanned to find the first segment end (within that slice it still
+inherits upstream SB8's quadratic scan on pathological long space/close runs
+after `.` / `ATerm`); only SB8's right-context check after an `ATerm` can look
+past the slice, stopping at the first lowercase or blocker character (a long
+run of SB8-neutral characters there is still scanned). The result never
+exceeds `max_chars` codepoints:
 
 - **`"word"` and `"sentence"`** compose `word_bounds`/`sentence_bounds` (the
   crate's own UAX #29 segmentation) so `text[:max_chars]` never cuts a word or
@@ -8129,12 +8133,17 @@ sequences, and regional-indicator flag pairs stay whole or are dropped. Cluster
 safety covers the kept prefix in the original text; `ellipsis` is appended byte
 for byte without normalization or re-segmentation, so a bare combining mark or
 ZWJ can join the final kept cluster rather than standing alone. The caller owns
-the marker's shape. `"grapheme"` and pure-ASCII `"word"` stop
-once the byte budget is exceeded; `"sentence"` skips segmentation on
-terminator-free ASCII prefixes and otherwise delegates to
-`unicode-segmentation`'s forward UAX #29 sentence iterator (linear on normal
-prose, inheriting upstream SB8's quadratic scan on pathological long
-space/close runs after `.` / `ATerm`).
+the marker's shape. `"grapheme"`, `"word"`, and `"sentence"` stop once the
+byte budget is exceeded (`O(budget)` prefix work on `"grapheme"` and
+pure-ASCII `"word"`). `"word"` reads at most two non-WB4 codepoints of right
+context, so an Extend/Format/ZWJ run at the cut can extend that lookahead.
+`"sentence"` skips segmentation on terminator-free ASCII
+prefixes and otherwise segments a bounded slice ending at the first character
+past the last in-budget cluster boundary (within that slice it still inherits
+upstream SB8's quadratic scan on pathological long space/close runs after
+`.` / `ATerm`); only SB8's right-context check after an `ATerm` can look past
+the slice, stopping at the first lowercase or blocker character (a long run of
+SB8-neutral characters there is still scanned).
 
 `tors.truncate_to_bytes(s, n, boundary, ellipsis) is s` exactly when
 `utf8_byte_len(s) <= n` (the `Cow` identity convention: zero allocation, zero

@@ -5289,6 +5289,82 @@ class TestFoldScaling:
 
 class TestTruncatePrefixScaling:
     @pytest.mark.timing
+    def test_non_ascii_word_tail_stays_outside_a_small_prefix_budget(self) -> None:
+        """A long non-ASCII word must not make word segmentation scan the tail."""
+        small_text = "é" * 4096
+        large_text = "é" * (4 * _MIB)
+
+        for text in (small_text, large_text):
+            assert tors.truncate_to_bounds(text, 64, "word") == "é" * 64
+            assert tors.truncate_to_bytes(text, 128, "word") == "é" * 64
+
+        def measure() -> tuple[float, float]:
+            return min_thread_cpu_pair_ms(
+                lambda: tors.truncate_to_bounds(small_text, 64, "word"),
+                lambda: tors.truncate_to_bounds(large_text, 64, "word"),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large < 8 * small, (
+                f"small-budget word truncation scanned the non-ASCII tail: "
+                f"{small:.3f}ms -> {large:.3f}ms CPU"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the non-ASCII word prefix bound")
+
+    @pytest.mark.timing
+    def test_non_aterm_sentence_break_does_not_trigger_sb8_tail_lookahead(self) -> None:
+        """An STerm break is final without SB8 right-context resolution,
+        even when an unterminated neutral tail extends beyond the budget."""
+        small_text = "a!" + "#" * 4094
+        large_text = "a!" + "#" * (4 * _MIB - 2)
+
+        for text in (small_text, large_text):
+            assert tors.truncate_to_bounds(text, 64, "sentence") == "a!"
+            assert tors.truncate_to_bytes(text, 64, "sentence") == "a!"
+
+        def measure() -> tuple[float, float]:
+            return min_thread_cpu_pair_ms(
+                lambda: tors.truncate_to_bounds(small_text, 64, "sentence"),
+                lambda: tors.truncate_to_bounds(large_text, 64, "sentence"),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large < 8 * small, (
+                f"STerm truncation scanned SB8-neutral tail: {small:.3f}ms -> {large:.3f}ms CPU"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the STerm prefix bound")
+
+    @pytest.mark.timing
+    def test_unterminated_sentence_tail_stays_outside_a_small_prefix_budget(self) -> None:
+        """A terminator inside a tiny budget must not make sentence segmentation
+        scan an unterminated multi-megabyte tail before reporting the first segment."""
+        small_text = "a." + "b" * 4094
+        large_text = "a." + "b" * (4 * _MIB - 2)
+
+        for text in (small_text, large_text):
+            assert tors.truncate_to_bounds(text, 2, "sentence") == "a."
+            assert tors.truncate_to_bytes(text, 2, "sentence") == "a."
+
+        def measure() -> tuple[float, float]:
+            return min_thread_cpu_pair_ms(
+                lambda: tors.truncate_to_bounds(small_text, 2, "sentence"),
+                lambda: tors.truncate_to_bounds(large_text, 2, "sentence"),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large < 8 * small, (
+                f"small-budget sentence truncation scanned the tail: "
+                f"{small:.3f}ms -> {large:.3f}ms CPU"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the sentence prefix bound")
+
+    @pytest.mark.timing
     def test_zero_prefix_budget_avoids_proportional_word_segmentation(self) -> None:
         """A zero total budget and an exact-fit marker both leave no prefix
         bytes, so they must return in O(1) without scanning the input."""

@@ -3,7 +3,8 @@
 Every measurement below names its workload, and derived memory envelopes name
 their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
 `tests/grounding_alloc_scaling.rs`, `tests/gfm_strip_alloc_scaling.rs`,
-`tests/redaction_alloc_scaling.rs`, `tests/scrub_folded_scaling.rs`,
+`tests/chunk_truncate_alloc_scaling.rs`, `tests/redaction_alloc_scaling.rs`,
+`tests/scrub_folded_scaling.rs`,
 `tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
 `tests/test_performance.py`, `tests/test_scaling_pins.py`,
 `tests/test_scrub_folded_scaling.py`, and the bench scripts in `tools/`
@@ -424,6 +425,29 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   list first (pure-ASCII text skips the grapheme bitmap entirely):
   `chunk_by_words` over 12 MiB went from ~1.9 s and ~500 MiB transient to
   ~160 ms and ~90 MiB, and to ~52 ms and ~2 MiB once the walk streamed.
+- `chunk_text` and `chunk_text_overlapping` cut on the shared compact
+  `GraphemeIndex` bitmap (ASCII all-ones with CRLF LF bits cleared) and a
+  streaming whitespace tracker advanced over monotonically increasing cuts,
+  instead of two per-cluster `Vec<usize>` arrays (about 16 bytes per
+  codepoint). The hard-cut fallback is the single `GraphemeIndex::hard_cut`
+  implementation. `truncate_to_bounds` and `truncate_to_bytes` bound their
+  grapheme-boundary walks to the prefix without parallel `Vec<usize>` offset
+  grids, using a byte GB3 shortcut when the probe through the budget is pure
+  ASCII and a zero-allocation forward boundary cursor otherwise. Word
+  segmentation reads at most two non-WB4 codepoints of right context rather
+  than scanning a giant word to the document's end. Sentence segmentation
+  scans only a slice extending one char past the last in-budget
+  cluster boundary; SB8's right-context resolution may look further only when
+  a candidate terminator break's lookahead crosses that slice, stopping at
+  the first SB8-significant character, so an unterminated lowercase tail
+  resolves inside the bounded prefix. `truncate_to_grapheme_bounds`
+  and `truncate_ellipsis` share the ASCII shortcut in
+  `last_grapheme_byte_within`. `tests/chunk_truncate_alloc_scaling.rs` pins
+  near-full ASCII chunking and truncation under 2 bytes per input byte on
+  a 1 MiB fixture (versus the former 16-byte-per-codepoint grid), and pins
+  equal allocation for a 64-codepoint budget over 4 KiB and 2 MiB ASCII
+  inputs so small-budget truncation allocation stays independent of the
+  unread tail.
 
 The line and paragraph twins are byte-level scans: `memchr2` hops between
 break bytes behind an 8-byte inline density window (dense break runs never

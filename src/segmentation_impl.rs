@@ -261,7 +261,7 @@ pub(crate) fn is_non_whitespace_segment(segment: &str) -> bool {
 /// pair. The exhaustive ASCII pin in the tests below holds the two spellings
 /// together.
 #[inline]
-fn is_ascii_unicode_whitespace(b: u8) -> bool {
+pub(crate) fn is_ascii_unicode_whitespace(b: u8) -> bool {
     matches!(b, b'\t'..=b'\r' | b' ')
 }
 

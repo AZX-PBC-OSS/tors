@@ -35,7 +35,9 @@ use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::segmentation_impl::is_ascii_grapheme_boundary;
+use crate::segmentation_impl::{
+    codepoint_len, is_ascii_grapheme_boundary, is_ascii_unicode_whitespace,
+};
 
 pub(crate) use crate::char_class_impl::{char_count, count_utf8_chars};
 #[cfg(test)]
@@ -49,10 +51,9 @@ use crate::segmentation_impl;
 /// once across all clusters), not O(n) per cluster.
 ///
 /// Test-only since the [`GraphemeIndex`] bitmap replaced every production
-/// consumer: this Vec spelling is the differential oracle the bitmap (and
-/// `chunk_impl::grapheme_safe_hard_cut`'s rule via
-/// `GraphemeIndex::hard_cut`) is pinned against: the semantic definition
-/// in entries, the bitmap the compressed production spelling.
+/// consumer: this Vec spelling is the differential oracle the bitmap is
+/// pinned against, the semantic definition in entries and the bitmap the
+/// compressed production spelling.
 #[cfg(test)]
 pub(crate) fn grapheme_boundary_chars(text: &str) -> Vec<usize> {
     let mut boundaries = Vec::new();
@@ -63,6 +64,26 @@ pub(crate) fn grapheme_boundary_chars(text: &str) -> Vec<usize> {
     }
     boundaries.push(char_idx);
     boundaries
+}
+
+/// Test-only Vec-grid oracle for the hard-cut rule [`GraphemeIndex::hard_cut`]
+/// implements: the largest boundary at or before `limit` when that is strict
+/// forward progress past `start`, otherwise the first boundary after `start`.
+/// `grapheme_starts` must be ascending and include `0`.
+#[cfg(test)]
+pub(crate) fn grapheme_safe_hard_cut(
+    grapheme_starts: &[usize],
+    start: usize,
+    limit: usize,
+) -> usize {
+    let ghi = grapheme_starts.partition_point(|&g| g <= limit);
+    let candidate = if ghi > 0 { grapheme_starts[ghi - 1] } else { 0 };
+    if candidate > start {
+        candidate
+    } else {
+        let nhi = grapheme_starts.partition_point(|&g| g <= start);
+        grapheme_starts[nhi]
+    }
 }
 
 /// Where `truncate_to_bounds` is allowed to cut: at a word boundary (UAX #29
@@ -86,13 +107,38 @@ fn exceeds_max_chars(text: &str, max_chars: usize) -> bool {
     text.chars().nth(max_chars).is_some()
 }
 
+/// The byte offset of the largest pure-ASCII grapheme boundary at or before
+/// `cut`, or `None` when the probe prefix through the byte at `cut` is not
+/// pure ASCII. The probe reads only `cut + 1` bytes, so a small budget on a
+/// huge text never scans the tail.
+#[inline]
+fn ascii_grapheme_boundary_at_or_before(text: &str, cut: usize) -> Option<usize> {
+    let probe = &text.as_bytes()[..cut.saturating_add(1).min(text.len())];
+    probe.is_ascii().then(|| {
+        if is_ascii_grapheme_boundary(text.as_bytes(), cut) {
+            cut
+        } else {
+            cut - 1
+        }
+    })
+}
+
 /// Byte offset of the largest grapheme-cluster boundary at or before
-/// `max_chars` codepoints. Zero allocations, `O(max_chars)` prefix-only walk.
+/// `max_chars` codepoints. Zero allocations. Pure ASCII in the budget takes
+/// the GB3 shortcut (CRLF is the only cluster join in ASCII, checked by
+/// [`is_ascii_grapheme_boundary`]); the ASCII probe reads only the bytes up
+/// to and including the budget, so a small budget on a huge text never scans
+/// the tail. Non-ASCII text in the budget runs the `O(max_chars)` prefix
+/// walk.
 fn last_grapheme_byte_within(text: &str, max_chars: usize) -> usize {
+    let cut = max_chars.min(text.len());
+    if let Some(boundary) = ascii_grapheme_boundary_at_or_before(text, cut) {
+        return boundary;
+    }
     let mut char_idx = 0usize;
     let mut byte_idx = 0usize;
     for cluster in text.graphemes(true) {
-        let next_chars = char_idx + cluster.chars().count();
+        let next_chars = char_idx + codepoint_len(cluster);
         if next_chars > max_chars {
             break;
         }
@@ -103,20 +149,13 @@ fn last_grapheme_byte_within(text: &str, max_chars: usize) -> usize {
 }
 
 /// Byte offset of the largest grapheme-cluster boundary at or before
-/// `max_bytes` bytes. Pure-ASCII text in the budget uses the GB3 shortcut
-/// (CRLF is the only cluster join in ASCII, checked by
-/// [`is_ascii_grapheme_boundary`]); the ASCII probe reads only the bytes up to
-/// and including the budget, so a small budget on a huge text never scans the
-/// tail. Non-ASCII text in the budget runs the `O(max_bytes)` prefix walk.
+/// `max_bytes` bytes. Pure-ASCII text in the budget uses the same GB3
+/// shortcut [`last_grapheme_byte_within`] shares; non-ASCII text in the budget
+/// runs the `O(max_bytes)` prefix walk.
 fn last_grapheme_byte_within_bytes(text: &str, max_bytes: usize) -> usize {
     let cut = max_bytes.min(text.len());
-    let ascii_prefix = &text.as_bytes()[..cut.saturating_add(1).min(text.len())];
-    if ascii_prefix.is_ascii() {
-        return if is_ascii_grapheme_boundary(text.as_bytes(), cut) {
-            cut
-        } else {
-            cut - 1
-        };
+    if let Some(boundary) = ascii_grapheme_boundary_at_or_before(text, cut) {
+        return boundary;
     }
     let mut byte_idx = 0usize;
     for cluster in text.graphemes(true) {
@@ -136,71 +175,85 @@ enum BudgetUnit {
     Bytes,
 }
 
-/// Every grapheme-cluster boundary at or before `limit` (in codepoints or
-/// UTF-8 bytes, per `unit`), in both index units at once: parallel ascending
-/// arrays of each boundary's codepoint index and byte offset, from one forward
-/// pass that stops at the budget.
-///
-/// Every position a prefix cut can land on (a cluster-safe segment end, the
-/// hard-cut fallback, and the byte offset the final slice needs) is a cluster
-/// boundary inside that range, so the walk never passes it: a small budget on
-/// a huge corpus walks only the prefix instead of the whole text. The caller
-/// has already established the text exceeds `limit`, so the walk always stops
-/// at the first cluster boundary past the budget; 0 always records.
-#[inline]
-fn grapheme_boundary_offsets_within(
-    text: &str,
-    limit: usize,
+/// A zero-allocation forward cursor over a text's grapheme-cluster
+/// boundaries, positioned in `unit` (codepoints or UTF-8 bytes) with the
+/// matching byte offset. Callers advance it monotonically through segment
+/// ends, so the cursor answers membership and the last boundary at or before
+/// a limit in one bounded prefix walk without a `Vec<usize>` grid.
+struct GraphemeCursor<'a> {
+    clusters: unicode_segmentation::Graphemes<'a>,
     unit: BudgetUnit,
-) -> (Vec<usize>, Vec<usize>) {
-    let cap = limit.saturating_add(1).min(text.len().saturating_add(1));
-    let mut char_starts = Vec::with_capacity(cap);
-    let mut byte_starts = Vec::with_capacity(cap);
-    let mut char_idx = 0usize;
-    let mut byte_idx = 0usize;
-    for cluster in text.graphemes(true) {
-        let pos = match unit {
-            BudgetUnit::Chars => char_idx,
-            BudgetUnit::Bytes => byte_idx,
-        };
-        if pos > limit {
-            break;
-        }
-        char_starts.push(char_idx);
-        byte_starts.push(byte_idx);
-        char_idx += cluster.chars().count();
-        byte_idx += cluster.len();
-    }
-    (char_starts, byte_starts)
+    cur_pos: usize,
+    cur_byte: usize,
+    next: Option<(usize, usize)>,
 }
 
-/// The word/sentence segment ends that are also grapheme-cluster
-/// boundaries (the cluster-safety intersection every cut in this module
-/// and `chunk_impl` filters through), as one ascending `Vec<usize>`:
-/// `bounds`'s ends merged against `grapheme_starts`, both ascending, one
-/// two-pointer pass. This is the shared helper behind both modules' cut
-/// machinery (one copy, owned here with the rest of the boundary/cut
-/// rule, imported by `chunk_impl`), and it replaces the `HashSet<usize>`
-/// both spellings formerly built: a 12 MiB prose input holds millions of
-/// boundaries, where a multi-million-entry hash set costs an order of
-/// magnitude more memory than this flat `Vec<usize>` while answering the
-/// same membership question; the callers that need a range (the largest
-/// end at or before a budget) binary-search it with `partition_point`,
-/// O(log n) per cut. `grapheme_starts` chooses the range: `chunk_text`
-/// passes every boundary of the text, `truncate_to_bounds` only those at
-/// or before its budget, which bounds the merge output exactly where its
-/// own `<= max_chars` filter would have cut anyway.
+impl<'a> GraphemeCursor<'a> {
+    fn new(text: &'a str, unit: BudgetUnit) -> Self {
+        let mut clusters = text.graphemes(true);
+        let next = clusters
+            .next()
+            .map(|cluster| Self::step(unit, 0, 0, cluster));
+        Self {
+            clusters,
+            unit,
+            cur_pos: 0,
+            cur_byte: 0,
+            next,
+        }
+    }
+
+    #[inline]
+    fn step(unit: BudgetUnit, pos: usize, byte: usize, cluster: &str) -> (usize, usize) {
+        let byte_end = byte + cluster.len();
+        let pos_end = match unit {
+            BudgetUnit::Chars => pos + codepoint_len(cluster),
+            BudgetUnit::Bytes => byte_end,
+        };
+        (pos_end, byte_end)
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        let Some((next_pos, next_byte)) = self.next else {
+            return;
+        };
+        self.cur_pos = next_pos;
+        self.cur_byte = next_byte;
+        self.next = self
+            .clusters
+            .next()
+            .map(|cluster| Self::step(self.unit, next_pos, next_byte, cluster));
+    }
+
+    /// Advance to the largest cluster boundary at or before `target` (in the
+    /// cursor's unit) and report whether `target` is itself a boundary.
+    fn seek_le(&mut self, target: usize) -> bool {
+        while let Some((next_pos, _)) = self.next {
+            if next_pos > target {
+                break;
+            }
+            self.advance();
+        }
+        self.cur_pos == target
+    }
+}
+
+/// The word/sentence segment ends that are also grapheme-cluster boundaries
+/// (the cluster-safety intersection `chunk_impl`'s cut machinery filters
+/// through), as one ascending `Vec<usize>`: `bounds`'s ends filtered through
+/// [`GraphemeIndex::is_boundary`]. Replaces the former `HashSet<usize>` and
+/// two-pointer merge over a `Vec` of cluster starts: the bitmap answers each
+/// membership question in O(1) without materializing a per-cluster grid, and
+/// the callers that need a range (the largest end at or before a budget)
+/// binary-search the resulting ascending ends with `partition_point`.
 pub(crate) fn cluster_safe_ends(
     bounds: &[(usize, usize)],
-    grapheme_starts: &[usize],
+    graphemes: &GraphemeIndex,
 ) -> Vec<usize> {
     let mut ends = Vec::with_capacity(bounds.len());
-    let mut gi = 0usize;
     for &(_, end) in bounds {
-        while gi < grapheme_starts.len() && grapheme_starts[gi] < end {
-            gi += 1;
-        }
-        if gi < grapheme_starts.len() && grapheme_starts[gi] == end {
+        if graphemes.is_boundary(end) {
             ends.push(end);
         }
     }
@@ -217,24 +270,16 @@ pub(crate) fn cluster_safe_ends(
 /// every cut-safety filter in the chunking family asks, and the two
 /// positional queries (largest boundary at or before `x`, first boundary
 /// after `x`) are word scans over the same bits. Shared by
-/// `chunk_hierarchical` (its cut filter, raw-cut fallback, and overlap
-/// snap: built lazily, at most once per call) and `chunk_by_segment`
-/// (the mid-cluster merge its non-ASCII word and sentence streams apply),
-/// replacing the `HashSet<usize>` both
-/// formerly built from the whole `Vec<usize>`: a 12 MiB document holds
+/// `chunk_impl` (its cluster-safe ends, hard-cut fallback, and whitespace
+/// trim scanner), `chunk_hierarchical` (its cut filter, raw-cut fallback,
+/// and overlap snap: built lazily, at most once per call), `chunk_markdown`,
+/// and `chunk_by_segment` (the mid-cluster merge its non-ASCII word and
+/// sentence streams apply), replacing the `HashSet<usize>` those callers
+/// formerly built from a whole `Vec<usize>`: a 12 MiB document holds
 /// ~12.6M boundaries, and ~12.6M hashed inserts cost ~1.2 s while being
-/// superlinear on top of it.
-///
-/// Why a bitmap when [`cluster_safe_ends`] spells the cluster-safety
-/// intersection as a two-pointer merge over the `Vec<usize>`: that helper
-/// answers one question shape, which single-ended bounds are
-/// cluster-safe, while the chunkers' cuts are `(end, next_start)` pairs
-/// and their merge edges need arbitrary membership, and one bitmap
-/// answers every question those callers ask without the ~100 MB usize
-/// grid a 12 MiB document would materialize. `grapheme_safe_hard_cut`
-/// (in `chunk_impl`) stays the Vec spelling's home; the rule it encodes
-/// is replicated (and differential-pinned against it) here as
-/// [`GraphemeIndex::hard_cut`].
+/// superlinear on top of it. It is also the single production owner of the
+/// grapheme-safe hard-cut rule ([`GraphemeIndex::hard_cut`]), pinned against
+/// a test-only `Vec` grid oracle.
 pub(crate) struct GraphemeIndex {
     /// Bit `i` = "codepoint index `i` is a grapheme-cluster boundary".
     /// `words.len() == total / 64 + 1`: one word past bit `total`'s own
@@ -359,15 +404,13 @@ impl GraphemeIndex {
         }
     }
 
-    /// The raw-cut fallback's end for the window `[start, limit]`:
-    /// `chunk_impl::grapheme_safe_hard_cut`'s exact rule against the
-    /// bitmap: the largest boundary `<= limit` when that is genuine
-    /// forward progress past `start`, otherwise the first boundary after
-    /// `start` (a single cluster wider than the whole remaining budget is
-    /// kept whole rather than split, the same documented exception
-    /// `chunk_text`'s hard cut carries: one chunk may exceed `max_chars`).
-    /// `start < total` and `limit < total` are the chunk loop's own
-    /// invariants.
+    /// The raw-cut fallback's end for the window `[start, limit]`: the
+    /// largest boundary `<= limit` when that is genuine forward progress
+    /// past `start`, otherwise the first boundary after `start` (a single
+    /// cluster wider than the whole remaining budget is kept whole rather
+    /// than split, the documented exception `chunk_text`'s hard cut carries:
+    /// one chunk may exceed `max_chars`). `start < total` and
+    /// `limit < total` are the chunk loop's own invariants.
     pub(crate) fn hard_cut(&self, start: usize, limit: usize) -> usize {
         let candidate = self.last_at_or_before(limit);
         if candidate > start {
@@ -375,6 +418,376 @@ impl GraphemeIndex {
         } else {
             self.first_after(start)
         }
+    }
+}
+
+/// Resettable grapheme-cluster boundary oracle shared by the segment walks:
+/// a stateless byte-level GB3 check on the ASCII path, or a monotonic
+/// [`GraphemeCursor`] seek on the Unicode path. `reset` rewinds the Unicode
+/// cursor before a restarted segment pass.
+trait ClusterBoundary {
+    fn reset(&mut self);
+    fn is_boundary(&mut self, pos: usize) -> bool;
+}
+
+struct AsciiBoundary<'a>(&'a [u8]);
+
+impl ClusterBoundary for AsciiBoundary<'_> {
+    fn reset(&mut self) {}
+
+    fn is_boundary(&mut self, pos: usize) -> bool {
+        is_ascii_grapheme_boundary(self.0, pos)
+    }
+}
+
+struct UnicodeBoundary<'a> {
+    text: &'a str,
+    unit: BudgetUnit,
+    cursor: GraphemeCursor<'a>,
+}
+
+impl<'a> UnicodeBoundary<'a> {
+    fn new(text: &'a str, unit: BudgetUnit) -> Self {
+        Self {
+            text,
+            unit,
+            cursor: GraphemeCursor::new(text, unit),
+        }
+    }
+}
+
+impl ClusterBoundary for UnicodeBoundary<'_> {
+    fn reset(&mut self) {
+        self.cursor = GraphemeCursor::new(self.text, self.unit);
+    }
+
+    fn is_boundary(&mut self, pos: usize) -> bool {
+        self.cursor.seek_le(pos)
+    }
+}
+
+/// Whether WB4 ignores `ch` (`Extend | Format | ZWJ`). A non-ASCII scalar
+/// between two dollar signs joins the first segment only through WB4: every
+/// other word rule needs a letter, number, Katakana, or Regional Indicator on
+/// the left. The dependency's own word iterator therefore answers the category
+/// query without duplicating its Unicode tables.
+fn is_word_ignored(ch: char) -> bool {
+    if ch.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 6];
+    buf[0] = b'$';
+    ch.encode_utf8(&mut buf[1..]);
+    let joined_end = 1 + ch.len_utf8();
+    buf[joined_end] = b'$';
+    let Ok(probe) = std::str::from_utf8(&buf[..joined_end + 1]) else {
+        debug_assert!(false, "word probe is valid UTF-8 by construction");
+        return false;
+    };
+    probe
+        .split_word_bounds()
+        .next()
+        .is_some_and(|segment| segment.len() == joined_end)
+}
+
+/// End of the shortest prefix with enough right context to decide every word
+/// boundary through `last_byte`. WB6/WB7b/WB12 look two non-WB4 codepoints
+/// ahead; the other rules need no more. Usually this is two codepoints, while
+/// an ignored Extend/Format/ZWJ run extends only to the second significant
+/// scalar rather than segmenting the rest of the document.
+fn word_slice_end(text: &str, last_byte: usize) -> usize {
+    let mut significant = 0;
+    for (offset, ch) in text[last_byte..].char_indices() {
+        if !is_word_ignored(ch) {
+            significant += 1;
+            if significant == 2 {
+                return last_byte + offset + ch.len_utf8();
+            }
+        }
+    }
+    text.len()
+}
+
+/// Largest word/sentence segment end within `limit` (in whichever unit the
+/// caller's `segment_pos` reports) that is also a grapheme-cluster boundary,
+/// returned as its byte offset.
+///
+/// * `Boundary::Word`: [`word_slice_end`] preserves every word boundary in
+///   `0..=limit` identically to full-text segmentation without letting one
+///   giant word force a scan of the unread tail.
+/// * `Boundary::Sentence`: see [`last_cluster_safe_sentence_end`].
+///
+/// The caller supplies the position measure (`segment_pos`, codepoints for a
+/// char budget or bytes for a byte budget) and the cluster-boundary oracle.
+fn last_cluster_safe_segment_end(
+    text: &str,
+    limit: usize,
+    boundary: Boundary,
+    last_byte: usize,
+    mut segment_pos: impl FnMut(&str) -> usize,
+    boundaries: &mut impl ClusterBoundary,
+) -> Option<usize> {
+    match boundary {
+        Boundary::Word => {
+            let slice = &text[..word_slice_end(text, last_byte)];
+            let mut pos = 0usize;
+            let mut byte_end = 0usize;
+            let mut last_safe_end = None;
+            for segment in slice.split_word_bounds() {
+                pos += segment_pos(segment);
+                byte_end += segment.len();
+                if pos > limit {
+                    break;
+                }
+                if boundaries.is_boundary(pos) {
+                    last_safe_end = Some(byte_end);
+                }
+            }
+            last_safe_end
+        }
+        Boundary::Sentence => {
+            last_cluster_safe_sentence_end(text, limit, last_byte, segment_pos, boundaries)
+        }
+    }
+}
+
+/// Largest sentence-segment end within `limit` that is also a
+/// grapheme-cluster boundary, scanning only the bounded prefix through the
+/// codepoint after `last_byte` rather than the tail.
+///
+/// `split_sentence_bounds` yields a segment only after finding its end, so
+/// running it on the full text scans a long unterminated tail before the
+/// caller can stop at `limit`. Slicing at the first char after `last_byte`
+/// keeps the walk bounded for every break the slice decides locally: in UAX
+/// #29 an interior break only fires after `ParaSep`, `ATerm`, or `STerm`
+/// (SB4/SB11), and the rules deciding a break at a position at or before
+/// `last_byte` depend only on characters up to and including that position.
+///
+/// The one exception is SB8's right-context scan from an `ATerm`
+/// (`(not OLetter | Upper | Lower | ParaSep | SATerm)* Lower`): a candidate
+/// break the slice reports may still be suppressed in the full text if the
+/// tail beyond the slice reaches a Lower before a blocker. Only when that
+/// candidate follows ATerm does an SB8 lookahead scan run from the cut; a
+/// suppressed candidate at `last_byte` still retries so an earlier sentence
+/// end is not skipped. The slice extends just past
+/// the first SB8-significant character it finds before retrying, so the
+/// ordinary unterminated-lowercase tail resolves at the first char inside
+/// the bounded prefix.
+fn last_cluster_safe_sentence_end(
+    text: &str,
+    limit: usize,
+    last_byte: usize,
+    mut segment_pos: impl FnMut(&str) -> usize,
+    boundaries: &mut impl ClusterBoundary,
+) -> Option<usize> {
+    let prefix_bytes = &text.as_bytes()[..last_byte];
+    if prefix_bytes.is_ascii()
+        && !prefix_bytes
+            .iter()
+            .any(|&b| matches!(b, b'\r' | b'\n' | b'.' | b'!' | b'?'))
+    {
+        return None;
+    }
+    let next_len = text[last_byte..].chars().next()?.len_utf8();
+    let mut slice_end = last_byte + next_len;
+    loop {
+        boundaries.reset();
+        let mut pos = 0usize;
+        let mut byte_end = 0usize;
+        let mut candidate = None;
+        for segment in text[..slice_end].split_sentence_bounds() {
+            pos += segment_pos(segment);
+            byte_end += segment.len();
+            if pos > limit {
+                break;
+            }
+            if boundaries.is_boundary(pos) {
+                candidate = Some(byte_end);
+            }
+        }
+        let cut = candidate?;
+        if !sb8_may_suppress_break(text, cut) {
+            return Some(cut);
+        }
+        match sb8_first_significant_char_end(text, cut) {
+            Some(resolved_end) if resolved_end > slice_end => slice_end = resolved_end,
+            _ => return Some(cut),
+        }
+    }
+}
+
+/// How a codepoint participates in UAX #29 SB8's right-context scan after an
+/// `ATerm`: a `Lower` suppresses the break, a blocker (`OLetter`, `Upper`,
+/// `ParaSep`, `SATerm`) ends the scan with the break intact, and every other
+/// category is skipped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sb8Role {
+    Lower,
+    Blocker,
+    Neutral,
+}
+
+/// The SB8 role of `ch`, using the ASCII categories directly and the
+/// dependency's own UAX #29 sentence rules for non-ASCII via a tiny probe.
+/// The probe `"a.@" + ch + sentinel` places the break decision after a
+/// neutral `@` so SB8 is the only rule that can decide it: with a Lower
+/// sentinel the break is reported only when `ch` is a blocker, and with a
+/// blocker sentinel only when `ch` is a blocker or neutral. No Unicode
+/// sentence table is duplicated.
+fn sb8_role(ch: char) -> Sb8Role {
+    if ch.is_ascii() {
+        return match ch {
+            'a'..='z' => Sb8Role::Lower,
+            'A'..='Z' | '\r' | '\n' | '.' | '!' | '?' => Sb8Role::Blocker,
+            _ => Sb8Role::Neutral,
+        };
+    }
+    let mut buf = [0u8; 12];
+    buf[..3].copy_from_slice(b"a.@");
+    ch.encode_utf8(&mut buf[3..]);
+    let base_len = 3 + ch.len_utf8();
+    buf[base_len] = b'b';
+    let lower_breaks = sb8_probe_breaks(&buf[..base_len + 1]);
+    buf[base_len] = b'A';
+    let blocker_breaks = sb8_probe_breaks(&buf[..base_len + 1]);
+    match (lower_breaks, blocker_breaks) {
+        (false, false) => Sb8Role::Lower,
+        (true, true) => Sb8Role::Blocker,
+        (false, true) => Sb8Role::Neutral,
+        (true, false) => {
+            debug_assert!(
+                false,
+                "SB8 probe cannot be blocker-sensitive and lower-insensitive"
+            );
+            Sb8Role::Neutral
+        }
+    }
+}
+
+/// Whether the probe's sentence iterator reports the break after `"a."`:
+/// the probe is built from valid ASCII plus one encoded scalar, so UTF-8
+/// decoding cannot fail.
+fn sb8_probe_breaks(bytes: &[u8]) -> bool {
+    sb8_probe_breaks_at(bytes, 2)
+}
+
+fn sb8_probe_breaks_at(bytes: &[u8], cut: usize) -> bool {
+    let Ok(probe) = std::str::from_utf8(bytes) else {
+        debug_assert!(false, "SB8 probe is valid UTF-8 by construction");
+        return false;
+    };
+    probe
+        .split_sentence_bound_indices()
+        .next()
+        .is_some_and(|(_, segment)| segment.len() == cut)
+}
+
+/// Whether SB8 can suppress the candidate sentence break at `cut`. A
+/// candidate segment ends in ParaSep or SATerm plus trailing Close/Sp (with
+/// Extend/Format ignored), so the first SB8-significant scalar walking back
+/// from its end is the terminator that decides this. STerm and ParaSep breaks
+/// are final without right context; only ATerm enters SB8.
+fn sb8_may_suppress_break(text: &str, cut: usize) -> bool {
+    for ch in text[..cut].chars().rev() {
+        match sb8_role(ch) {
+            Sb8Role::Neutral => continue,
+            Sb8Role::Lower => return false,
+            Sb8Role::Blocker => return sb8_is_aterm(ch),
+        }
+    }
+    false
+}
+
+/// Whether `ch` is ATerm, using SB8 itself to distinguish it from the other
+/// non-alphabetic blockers. In `"a" + ch + "@b"`, an ATerm lets the lowercase
+/// continuation suppress a break before `@`; STerm and ParaSep break there.
+fn sb8_is_aterm(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch == '.';
+    }
+    if ch.is_alphabetic() {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    buf[0] = b'a';
+    ch.encode_utf8(&mut buf[1..]);
+    let terminator_end = 1 + ch.len_utf8();
+    buf[terminator_end] = b'@';
+    buf[terminator_end + 1] = b'b';
+    !sb8_probe_breaks_at(&buf[..terminator_end + 2], terminator_end)
+}
+
+/// End byte offset of the first SB8-significant codepoint in `text[from..]`,
+/// or `None` when the rest of the text is all SB8-neutral.
+fn sb8_first_significant_char_end(text: &str, from: usize) -> Option<usize> {
+    for (offset, ch) in text[from..].char_indices() {
+        if sb8_role(ch) != Sb8Role::Neutral {
+            return Some(from + offset + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// The prefix cut for a budget whose byte probe through the budget is pure
+/// ASCII. The byte and codepoint positions coincide there and GB3 (CRLF) is
+/// the only cluster join, so the whole cut runs without allocating a grid or
+/// decoding graphemes.
+fn ascii_prefix_cut(text: &str, limit: usize, boundary: Boundary) -> usize {
+    let bytes = text.as_bytes();
+    let last_byte = if is_ascii_grapheme_boundary(bytes, limit) {
+        limit
+    } else {
+        limit - 1
+    };
+    let mut boundaries = AsciiBoundary(bytes);
+    last_cluster_safe_segment_end(
+        text,
+        limit,
+        boundary,
+        last_byte,
+        |segment| segment.len(),
+        &mut boundaries,
+    )
+    .unwrap_or(last_byte)
+}
+
+/// The prefix cut for a budget whose byte probe is not pure ASCII: one
+/// bounded [`GraphemeCursor`] walk finds the last cluster boundary within the
+/// budget (the fallback and the word/sentence slice anchor), and a second
+/// cursor merges the segment walk's ascending ends against the bitmap-free
+/// boundary stream. Both grapheme walks stop at the first boundary past the
+/// budget, and sentence segmentation scans only the bounded slice except for
+/// SB8's own right-context resolution.
+fn unicode_prefix_cut(text: &str, limit: usize, unit: BudgetUnit, boundary: Boundary) -> usize {
+    let mut probe = GraphemeCursor::new(text, unit);
+    probe.seek_le(limit);
+    let last_byte = probe.cur_byte;
+    let last_pos = probe.cur_pos;
+    let mut boundaries = UnicodeBoundary::new(text, unit);
+    last_cluster_safe_segment_end(
+        text,
+        last_pos,
+        boundary,
+        last_byte,
+        |segment| match unit {
+            BudgetUnit::Chars => codepoint_len(segment),
+            BudgetUnit::Bytes => segment.len(),
+        },
+        &mut boundaries,
+    )
+    .unwrap_or(last_byte)
+}
+
+/// The largest word/sentence segment end within `limit` that is also a
+/// grapheme-cluster boundary, as a byte offset; falls back to the largest
+/// cluster boundary within the budget.
+fn prefix_boundary_cut(text: &str, limit: usize, unit: BudgetUnit, boundary: Boundary) -> usize {
+    debug_assert!(limit > 0 && limit < text.len());
+    let probe = &text.as_bytes()[..limit.saturating_add(2).min(text.len())];
+    if probe.is_ascii() {
+        ascii_prefix_cut(text, limit, boundary)
+    } else {
+        unicode_prefix_cut(text, limit, unit, boundary)
     }
 }
 
@@ -413,77 +826,6 @@ impl GraphemeIndex {
 ///   violating the never-mid-cluster invariant above). Trimming can only
 ///   ever shrink the result further, so it cannot violate the `max_chars`
 ///   invariant above.
-///
-/// Largest word/sentence segment end `<= max_chars` that is also in
-/// `grapheme_starts`, computed without segmenting past the prefix.
-///
-/// * `Boundary::Word`: no ASCII byte is WB4 (`Extend | Format | ZWJ`), and
-///   every UAX #29 WB rule looks at most two non-WB4 codepoints ahead
-///   (WB6/WB7b/WB12). When the two bytes starting at `last_byte` are both
-///   ASCII, slicing `text` at `last_byte + 2` preserves every word boundary in
-///   `0..=max_chars` identically to full-text segmentation while keeping a
-///   single giant ASCII word strictly `O(max_chars)`. Otherwise,
-///   `split_word_bounds()` runs lazily and stops as soon as `cp_end > max_chars`.
-/// * `Boundary::Sentence`: in UAX #29 SB1-SB998, an interior sentence break
-///   only fires after `ParaSep`, `ATerm`, or `STerm` (SB4/SB11). When
-///   `text[..last_byte]` is pure ASCII with none of `\r`, `\n`, `.`, `!`, `?`,
-///   no sentence boundary can exist in `1..=max_chars`. Otherwise,
-///   `split_sentence_bounds()` runs lazily and stops as soon as
-///   `cp_end > max_chars`.
-fn last_cluster_safe_segment_end(
-    text: &str,
-    max_chars: usize,
-    boundary: Boundary,
-    grapheme_starts: &[usize],
-    last_byte: usize,
-) -> Option<usize> {
-    let mut cp_end = 0usize;
-    let mut gi = 0usize;
-    let mut last_safe_end = None;
-    let mut consider = |segment: &str| -> bool {
-        cp_end += segment.chars().count();
-        if cp_end > max_chars {
-            return false;
-        }
-        while gi < grapheme_starts.len() && grapheme_starts[gi] < cp_end {
-            gi += 1;
-        }
-        if gi < grapheme_starts.len() && grapheme_starts[gi] == cp_end {
-            last_safe_end = Some(cp_end);
-        }
-        true
-    };
-    match boundary {
-        Boundary::Word => {
-            let slice = match text.as_bytes().get(last_byte..last_byte + 2) {
-                Some(&[a, b]) if a.is_ascii() && b.is_ascii() => &text[..last_byte + 2],
-                _ => text,
-            };
-            for segment in slice.split_word_bounds() {
-                if !consider(segment) {
-                    break;
-                }
-            }
-        }
-        Boundary::Sentence => {
-            let prefix_bytes = &text.as_bytes()[..last_byte];
-            if prefix_bytes.is_ascii()
-                && !prefix_bytes
-                    .iter()
-                    .any(|&b| matches!(b, b'\r' | b'\n' | b'.' | b'!' | b'?'))
-            {
-                return None;
-            }
-            for segment in text.split_sentence_bounds() {
-                if !consider(segment) {
-                    break;
-                }
-            }
-        }
-    }
-    last_safe_end
-}
-
 pub fn truncate_to_bounds(text: &str, max_chars: usize, boundary: Boundary) -> Cow<'_, str> {
     if !exceeds_max_chars(text, max_chars) {
         return Cow::Borrowed(text);
@@ -491,34 +833,7 @@ pub fn truncate_to_bounds(text: &str, max_chars: usize, boundary: Boundary) -> C
     if max_chars == 0 {
         return Cow::Owned(String::new());
     }
-    // The text exceeds the budget, so the boundary walk below stops at
-    // the first cluster boundary past it and never touches the rest of
-    // the text.
-    let (grapheme_starts, byte_starts) =
-        grapheme_boundary_offsets_within(text, max_chars, BudgetUnit::Chars);
-    if grapheme_starts.len() <= 1 {
-        return Cow::Owned(String::new());
-    }
-    let last_byte = *byte_starts.last().expect("0 always records");
-    let cut_chars =
-        match last_cluster_safe_segment_end(text, max_chars, boundary, &grapheme_starts, last_byte)
-        {
-            Some(end) => end,
-            None => {
-                // No word/sentence boundary is also cluster-safe within budget
-                // (or none fit at all): fall back to the largest grapheme
-                // boundary <= max_chars, the bounded walk's last recorded start
-                // (0 always records, so this always exists).
-                *grapheme_starts.last().expect("0 always records")
-            }
-        };
-    // The cut is one of the walk's recorded boundaries by construction
-    // (an end that survived the cluster-safety merge, or the fallback's
-    // own last record), so its byte offset is the parallel array's entry
-    // at the same index: no `char_indices` re-walk of the text to turn a
-    // codepoint index back into a byte offset.
-    let cut_idx = grapheme_starts.partition_point(|&g| g < cut_chars);
-    let byte_cut = byte_starts[cut_idx];
+    let byte_cut = prefix_boundary_cut(text, max_chars, BudgetUnit::Chars, boundary);
     Cow::Owned(trim_end_grapheme_safe(&text[..byte_cut]).to_string())
 }
 
@@ -645,22 +960,8 @@ fn truncate_prefix_bytes<'a>(
 /// The largest word/sentence segment end at or before `budget` bytes that is
 /// also a grapheme-cluster boundary, as a byte offset. When no such end fits,
 /// this falls back to the largest grapheme-cluster boundary within budget.
-///
-/// Reuses [`last_cluster_safe_segment_end`] unchanged by translating the byte
-/// budget into the codepoint index of the last cluster boundary that fits:
-/// both indices increase strictly along cluster boundaries, so the
-/// cluster-safe segment ends with a byte offset `<= budget` are exactly those
-/// with a codepoint index `<= last_cp`. The returned codepoint end maps back
-/// through the same parallel arrays, with no second codepoint-to-byte walk.
 fn byte_prefix_cut_at_boundary(text: &str, budget: usize, boundary: Boundary) -> usize {
-    let (char_starts, byte_starts) =
-        grapheme_boundary_offsets_within(text, budget, BudgetUnit::Bytes);
-    let last_cp = *char_starts.last().expect("0 always records");
-    let last_byte = *byte_starts.last().expect("0 always records");
-    match last_cluster_safe_segment_end(text, last_cp, boundary, &char_starts, last_byte) {
-        Some(cp_end) => byte_starts[char_starts.partition_point(|&cp| cp < cp_end)],
-        None => last_byte,
-    }
+    prefix_boundary_cut(text, budget, BudgetUnit::Bytes, boundary)
 }
 
 /// The trailing-whitespace trim of a cut point, cluster-safe: whole
@@ -679,6 +980,16 @@ fn byte_prefix_cut_at_boundary(text: &str, budget: usize, boundary: Boundary) ->
 /// cluster with any non-whitespace member (the Prepend pair, " " +
 /// combining accent) stays whole.
 fn trim_end_grapheme_safe(text: &str) -> &str {
+    if text.is_ascii() {
+        // ASCII has no multi-codepoint whitespace cluster except CRLF, whose
+        // both scalars are whitespace, so trimming ASCII whitespace scalars
+        // removes exactly the all-whitespace clusters.
+        let mut end = text.len();
+        while end > 0 && is_ascii_unicode_whitespace(text.as_bytes()[end - 1]) {
+            end -= 1;
+        }
+        return &text[..end];
+    }
     let mut end = text.len();
     for cluster in text.graphemes(true).rev() {
         if !cluster.chars().all(char::is_whitespace) {
@@ -1010,6 +1321,31 @@ mod tests {
         ]
     }
 
+    /// SB8 lookahead shapes whose right context is an SB8-neutral run
+    /// (ASCII or emoji) followed by a Lower or a blocker, or runs to the end
+    /// of the text, over both the ASCII and non-ASCII prefix paths.
+    fn sentence_lookahead_cases() -> Vec<String> {
+        let hash = "#".repeat(20);
+        let emoji = "\u{1F600}".repeat(20);
+        vec![
+            format!("a.{hash}b"),
+            format!("a.{hash}B"),
+            format!("a.{hash}"),
+            format!("a.{emoji}b"),
+            format!("a.{emoji}B"),
+            format!("a.{emoji}"),
+            format!("a.{}", "b".repeat(64)),
+            format!("\u{4E2D}.{hash}b"),
+            format!("\u{4E2D}.{hash}B"),
+            format!("\u{4E2D}.{emoji}b"),
+            "!a.#a".to_string(),
+            "!a\u{2024}#a".to_string(),
+            "!a\u{FE52}#a".to_string(),
+            "!a\u{FF0E}#a".to_string(),
+            "!a\u{2E2E}#a".to_string(),
+        ]
+    }
+
     #[test]
     fn grapheme_index_answers_every_query_the_vec_spelling_does() {
         for text in boundary_corpus() {
@@ -1149,9 +1485,8 @@ mod tests {
         // Pseudo-random mixed-script text (the LCG from char_count's
         // soup test), so the index is checked against the Vec spelling on
         // inputs no hand-written corpus anticipates: every position,
-        // every query, plus the hard-cut rule against
-        // chunk_impl::grapheme_safe_hard_cut where its preconditions hold.
-        use crate::chunk_impl::grapheme_safe_hard_cut;
+        // every query, plus the hard-cut rule against the Vec-grid oracle
+        // where its preconditions hold.
         let mut state = 0x9E3779B97F4A7C15u64;
         let mut alphabet: Vec<char> = ('a'..='z').collect();
         alphabet.extend([
@@ -1190,8 +1525,8 @@ mod tests {
                     );
                 }
             }
-            // The hard-cut rule is grapheme_safe_hard_cut's rule: pin it
-            // against the original over a strided (start, limit) window
+            // Pin the hard-cut rule against the Vec-grid oracle over a
+            // strided (start, limit) window
             // sweep (dense enough to hit every seam class: cluster
             // interiors, tight windows, wide windows: without the full
             // O(total^2) cross product).
@@ -1404,6 +1739,14 @@ mod tests {
     }
 
     #[test]
+    fn ellipsis_respects_the_ascii_crlf_cluster() {
+        // Prefix budget 2 lands between CR and LF, so the cut backs off to
+        // the boundary before the pair.
+        assert_eq!(ellipsis("a\r\nb", 3), "a\u{2026}");
+        assert_eq!(ellipsis("a\r\nb", 4), "a\r\nb");
+    }
+
+    #[test]
     fn ellipsis_backs_off_a_combining_cluster() {
         // "ab" + COMBINING ACUTE + "cd": budget 3 (prefix 2) lands inside
         // the b+accent cluster, so the cut snaps back to "a".
@@ -1516,20 +1859,32 @@ mod tests {
             if text.chars().count() <= max_chars {
                 return text.to_string();
             }
-            let (grapheme_starts, byte_starts) =
-                grapheme_boundary_offsets_within(text, max_chars, BudgetUnit::Chars);
+            let grapheme_starts = grapheme_boundary_chars(text);
+            let byte_starts: Vec<usize> = text
+                .grapheme_indices(true)
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .collect();
             let bounds = match boundary {
                 Boundary::Word => segmentation_impl::word_bounds(text),
                 Boundary::Sentence => segmentation_impl::sentence_bounds(text),
             };
-            let ends = cluster_safe_ends(&bounds, &grapheme_starts);
+            let ends: Vec<usize> = bounds
+                .iter()
+                .map(|&(_, end)| end)
+                .filter(|end| grapheme_starts.binary_search(end).is_ok())
+                .collect();
             let hi = ends.partition_point(|&end| end <= max_chars);
             let cut_chars = if hi > 0 {
                 ends[hi - 1]
             } else {
-                *grapheme_starts.last().unwrap()
+                *grapheme_starts
+                    .iter()
+                    .rev()
+                    .find(|&&g| g <= max_chars)
+                    .unwrap()
             };
-            let cut_idx = grapheme_starts.partition_point(|&g| g < cut_chars);
+            let cut_idx = grapheme_starts.binary_search(&cut_chars).unwrap();
             trim_end_grapheme_safe(&text[..byte_starts[cut_idx]]).to_string()
         }
 
@@ -1547,6 +1902,7 @@ mod tests {
             "\u{0600}\u{00A0}bbbb".to_string(),
             "hi \u{1f469}\u{200d}\u{1f52c} there".to_string(),
         ]);
+        cases.extend(sentence_lookahead_cases());
 
         for text in &cases {
             let total = text.chars().count();
@@ -1581,6 +1937,9 @@ mod tests {
         // Positional hard cut: cuts inside words and keeps trailing whitespace.
         assert_eq!(truncate_to_grapheme_bounds("cats are cute", 6), "cats a");
         assert_eq!(truncate_to_grapheme_bounds("abc   def", 5), "abc  ");
+        // ASCII GB3: the LF of a CRLF pair is not a grapheme boundary.
+        assert_eq!(truncate_to_grapheme_bounds("a\r\nb", 2), "a");
+        assert_eq!(truncate_to_grapheme_bounds("a\r\nb", 3), "a\r\n");
         // Combining marks, Thai SARA AM, ZWJ emoji, regional-indicator flags.
         assert_eq!(truncate_to_grapheme_bounds("ab\u{0301}cd", 2), "a");
         assert_eq!(truncate_to_grapheme_bounds("ab\u{0301}cd", 3), "ab\u{0301}");
@@ -1986,7 +2345,11 @@ mod tests {
                         Boundary::Word => segmentation_impl::word_bounds(text),
                         Boundary::Sentence => segmentation_impl::sentence_bounds(text),
                     };
-                    let ends = cluster_safe_ends(&bounds, &char_starts);
+                    let ends: Vec<usize> = bounds
+                        .iter()
+                        .map(|&(_, end)| end)
+                        .filter(|end| char_starts.binary_search(end).is_ok())
+                        .collect();
                     let hi = ends.partition_point(|&end| end <= last_cp);
                     let cut_cp = if hi > 0 { ends[hi - 1] } else { last_cp };
                     let index = char_starts.partition_point(|&cp| cp < cut_cp);
@@ -2010,6 +2373,7 @@ mod tests {
             "hi \u{1F469}\u{200D}\u{1F52C} there".to_string(),
             "\u{0600}\u{00A0}bbbb".to_string(),
         ]);
+        cases.extend(sentence_lookahead_cases());
         for text in &cases {
             for max_bytes in 0..=text.len() + 3 {
                 for ellipsis in ["", "\u{2026}", "..", "...."] {

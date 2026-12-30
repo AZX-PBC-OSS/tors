@@ -54,133 +54,101 @@
 //! shape to deserve its own file.
 
 use crate::segmentation_impl;
-use crate::truncate_impl::{Boundary, cluster_safe_ends};
+use crate::segmentation_impl::is_ascii_unicode_whitespace;
+use crate::truncate_impl::{Boundary, GraphemeIndex, char_count, cluster_safe_ends};
 use fastcdc::v2020::{
     AVERAGE_MAX, AVERAGE_MIN, FastCDC, MAXIMUM_MAX, MAXIMUM_MIN, MINIMUM_MAX, MINIMUM_MIN,
 };
-use unicode_segmentation::UnicodeSegmentation;
 
-/// Snap `limit` down to the largest grapheme-cluster boundary `<= limit`:
-/// the hard-cut fallback's grapheme-safety, the same rule
-/// `truncate_impl::truncate_to_bounds`'s own hard-cut fallback applies
-/// (see that module's docs for the Thai SARA AM / combining-mark
-/// motivation this closes). Unlike `truncate_to_bounds`, a covering
-/// chunker cannot simply drop content that doesn't fit: if the only
-/// grapheme boundary `<= limit` is `start` itself (a single cluster wider
-/// than the remaining budget: pathological, but possible, e.g. a long
-/// ZWJ emoji chain), that content still has to go in some chunk, so this
-/// advances to the next grapheme boundary strictly after `start` instead:
-/// the chunk exceeds `max_chars` rather than split the cluster,
-/// correctness over the budget, forward progress unconditional either
-/// way. `grapheme_starts` must be ascending and include `0`; every caller
-/// here gets that from [`grapheme_boundary_chars`].
-pub(crate) fn grapheme_safe_hard_cut(
-    grapheme_starts: &[usize],
-    start: usize,
-    limit: usize,
-) -> usize {
-    let ghi = grapheme_starts.partition_point(|&g| g <= limit);
-    let candidate = if ghi > 0 { grapheme_starts[ghi - 1] } else { 0 };
-    if candidate > start {
-        candidate
-    } else {
-        let nhi = grapheme_starts.partition_point(|&g| g <= start);
-        grapheme_starts[nhi]
-    }
+/// Streaming trailing-whitespace tracker for the chunk loops: advanced over
+/// monotonically non-decreasing raw cut positions, it records the end of the
+/// last non-whitespace cluster seen so far, so trimming any span `[start,
+/// cut)` is a constant-time comparison against `start`. Each codepoint (or
+/// ASCII byte on the ASCII fast path) is visited at most once across the
+/// whole call, so the trim stays amortized O(1) per cut even when overlap
+/// windows advance one cluster at a time over a long whitespace run, with
+/// no per-cluster whitespace prefix array.
+///
+/// Backing off whole clusters lands exactly where `str::trim_end` stops: a
+/// whitespace codepoint either starts its own cluster or is the LF of a CRLF
+/// pair (whose CR is whitespace too), and a mixed cluster such as NBSP +
+/// combining accent is not all-whitespace and stays whole. On the ASCII fast
+/// path every non-whitespace byte is its own cluster end and CRLF is
+/// all-whitespace, so scanning bytes with the crate's shared ASCII
+/// whitespace predicate gives the same answer without grapheme decoding.
+struct TrimTracker<'a> {
+    text: &'a str,
+    graphemes: &'a GraphemeIndex,
+    ascii: bool,
+    scanned: usize,
+    scanned_byte: usize,
+    last_non_ws_end: usize,
 }
 
-/// The grapheme-boundary grid the chunk loop cuts on, fused with the one
-/// per-cluster fact the trim needs, precomputed to O(1): for each cut
-/// index `i` (a count of clusters), `last_non_ws_end[i]` is one past the
-/// index of the last cluster that is not entirely Unicode whitespace at
-/// or before `i`, 0 when every cluster up to `i` is whitespace. One
-/// forward pass (the same grapheme walk
-/// `truncate_impl::grapheme_boundary_chars` drives, each codepoint
-/// decoded exactly once for both the grid's char count and the
-/// whitespace test) returning the ascending cluster starts plus that
-/// running prefix. This replaces the former whole-text `Vec<char>` (a
-/// separate full decode pass and 4 bytes per codepoint): the codepoint
-/// budget's `total` is the grid's own final accumulated count (its last
-/// entry, the same total the bounds walk's last segment end carries),
-/// and the trim only ever asks where the whitespace run before a cut
-/// ends, a question the prefix answers by grid index with no walk-back
-/// at all.
-///
-/// The prefix (one `usize` per cluster) replaces the former per-cluster
-/// all-whitespace flag (one byte): the same O(n) build and O(n) memory
-/// class, buying the trim's O(1) per cut (the quadratic the flag
-/// spelling carried is documented on [`trimmed_end`]); the prefix
-/// prices that walk once, at build time, the same one-pass-then-lookup
-/// trade the grid itself already applies to the boundary ends.
-fn grapheme_boundary_whitespace(text: &str) -> (Vec<usize>, Vec<usize>) {
-    let mut starts = Vec::new();
-    // The running prefix: `last_non_ws_end[i]` is one past the last
-    // non-whitespace cluster at or before cut index `i`, 0 when there is
-    // none (the whole prefix up to `i` is whitespace; the caller's
-    // empty-chunk case). Entry `k + 1` is derived from cluster `k`:
-    // a whitespace cluster inherits the previous entry, a
-    // non-whitespace one sets the entry to its own end index.
-    let mut last_non_ws_end = vec![0usize];
-    let mut prev = 0usize;
-    let mut char_idx = 0usize;
-    for cluster in text.graphemes(true) {
-        starts.push(char_idx);
-        let mut cp_len = 0usize;
-        let mut all_ws = true;
-        for c in cluster.chars() {
-            cp_len += 1;
-            all_ws &= c.is_whitespace();
+impl<'a> TrimTracker<'a> {
+    fn new(text: &'a str, graphemes: &'a GraphemeIndex) -> Self {
+        Self {
+            text,
+            graphemes,
+            ascii: text.is_ascii(),
+            scanned: 0,
+            scanned_byte: 0,
+            last_non_ws_end: 0,
         }
-        if !all_ws {
-            prev = starts.len();
-        }
-        last_non_ws_end.push(prev);
-        char_idx += cp_len;
     }
-    starts.push(char_idx);
-    (starts, last_non_ws_end)
-}
 
-/// The end of the codepoint span `[grid[from_idx], grid[to_idx])` after
-/// `str::trim_end`'s rule, as a cluster-grid index (`to_idx` a cut the
-/// caller already knows is a cluster boundary, `from_idx` the current
-/// chunk start's own index): the largest end at or before the cut such
-/// that no cluster from `from_idx` up to it is entirely whitespace,
-/// `from_idx` itself when the whole span is whitespace (the caller's
-/// empty-chunk case). Backs the cut off over trailing all-whitespace
-/// clusters.
-///
-/// Backing off whole clusters lands exactly where `str::trim_end` stops,
-/// whether trim_end is spelled over the byte slice between the two
-/// offsets or as the former char-by-char walk over a `Vec<char>`:
-/// whitespace codepoints are their own complete UTF-8 sequences, so the
-/// byte-slice and char-slice trims agree, and no cluster mixes
-/// whitespace and non-whitespace in a way that could separate them: a
-/// whitespace codepoint either starts its own cluster (whatever combines
-/// after it, e.g. NBSP + a combining accent, makes a mixed cluster whose
-/// last codepoint is that non-whitespace mark, exactly where trim_end
-/// stops) or is the LF of a CRLF pair (whose CR is whitespace too, an
-/// all-whitespace cluster trim_end removes whole). So trim_end's
-/// stopping point is always a cluster boundary with only all-whitespace
-/// clusters between it and the cut, which is precisely what this lookup
-/// computes; the mixed battery's "a\r\nb. c\r d\ne" row pins the CRLF
-/// case.
-///
-/// O(1) by prefix, not a walk: the former spelling decremented `idx`
-/// from `to_idx` while the cluster at `idx - 1` was all-whitespace,
-/// O(the run's length) per cut, quadratic over a whitespace-heavy text
-/// whose overlap windows advance a cluster at a time (every window
-/// re-walked the whole run behind it; see
-/// [`grapheme_boundary_whitespace`] for the prefix's build). The walk
-/// stops at the largest `idx <= to_idx` with a non-whitespace cluster at
-/// `idx - 1`, exactly `last_non_ws_end[to_idx]`, one past the last
-/// non-whitespace cluster at or before `to_idx`, clamped below by
-/// `from_idx`, the walk's own floor, reached when every cluster in the
-/// span is whitespace; `max` is that clamp. The equivalence with the
-/// walk-back is pinned directly in the tests (the prefix against the
-/// naive walk over every span of the exhaustive small-alphabet corpus).
-fn trimmed_end(last_non_ws_end: &[usize], from_idx: usize, to_idx: usize) -> usize {
-    from_idx.max(last_non_ws_end[to_idx])
+    /// Advance the tracker to the cluster boundary at codepoint index `cut`.
+    /// Raw cuts are monotonically non-decreasing across a chunking call, so
+    /// each call scans only the newly covered range and the total scan stays
+    /// linear in the text.
+    fn advance_to(&mut self, cut: usize) {
+        if cut == self.scanned {
+            return;
+        }
+        debug_assert!(cut > self.scanned);
+        if self.ascii {
+            let bytes = self.text.as_bytes();
+            for (offset, &byte) in bytes[self.scanned..cut].iter().enumerate() {
+                if !is_ascii_unicode_whitespace(byte) {
+                    self.last_non_ws_end = self.scanned + offset + 1;
+                }
+            }
+            self.scanned = cut;
+            self.scanned_byte = cut;
+            return;
+        }
+        let mut char_idx = self.scanned;
+        let mut byte_idx = self.scanned_byte;
+        let mut cluster_has_non_ws = false;
+        for (rel_byte, ch) in self.text[self.scanned_byte..].char_indices() {
+            if char_idx >= cut {
+                break;
+            }
+            if char_idx > self.scanned && self.graphemes.is_boundary(char_idx) {
+                if cluster_has_non_ws {
+                    self.last_non_ws_end = char_idx;
+                }
+                cluster_has_non_ws = false;
+            }
+            cluster_has_non_ws |= !ch.is_whitespace();
+            byte_idx = self.scanned_byte + rel_byte + ch.len_utf8();
+            char_idx += 1;
+        }
+        debug_assert_eq!(char_idx, cut);
+        if cluster_has_non_ws {
+            self.last_non_ws_end = cut;
+        }
+        self.scanned = cut;
+        self.scanned_byte = byte_idx;
+    }
+
+    /// The trimmed end of `[start, cut)` as a codepoint index: `start` when
+    /// the whole span is whitespace, else the end of the last non-whitespace
+    /// cluster at or before `cut`, clamped below by `start`.
+    fn trimmed_end(&mut self, start: usize, cut: usize) -> usize {
+        self.advance_to(cut);
+        start.max(self.last_non_ws_end)
+    }
 }
 
 /// Boundary-aware chunking of `text`: consecutive `(start, end)` pairs in
@@ -206,17 +174,19 @@ fn trimmed_end(last_non_ws_end: &[usize], from_idx: usize, to_idx: usize) -> usi
 /// (see that module's docs for the Thai SARA AM / combining-mark
 /// motivation): a word/sentence segment end that would split a cluster is
 /// never accepted, and the hard-cut fallback snaps to the nearest cluster
-/// boundary (`grapheme_safe_hard_cut`) rather than a raw codepoint offset.
-/// Like `truncate_to_bounds`, this is computed once up front (the
-/// whole-text grapheme boundary grid, `grapheme_boundary_whitespace`, one
-/// O(n) pass fused with the trim's per-cluster whitespace prefix) and
-/// reused as an O(log n) boundary lookup plus an O(1) trim per chunk: no
-/// per-chunk re-scan. The one place this can still exceed `max_chars`: a single
-/// grapheme cluster wider than the whole remaining budget (e.g. an
-/// oversized ZWJ emoji chain), where a covering chunker cannot drop content
-/// that doesn't fit, so that one chunk is allowed past the budget rather
-/// than split the cluster; this never affects ordinary text (no cluster
-/// is more than a handful of codepoints).
+/// boundary through [`GraphemeIndex::hard_cut`] rather than a raw codepoint
+/// offset. The whole-text grapheme boundary set is the compact
+/// [`GraphemeIndex`] bitmap (one bit per codepoint, ASCII all-ones with the
+/// CRLF LF bits cleared by its own fast path), so this avoids the former two
+/// per-cluster `Vec<usize>` grids: cluster-safe segment ends are filtered
+/// through the bitmap in one pass, the hard cut is O(word scan) without a
+/// grid, and the trailing-whitespace trim is a streaming [`TrimTracker`]
+/// scan each cut advances once, amortized O(1) per chunk. The one place this
+/// can still exceed `max_chars`: a single grapheme cluster wider than the
+/// whole remaining budget (e.g. an oversized ZWJ emoji chain), where a
+/// covering chunker cannot drop content that doesn't fit, so that one chunk
+/// is allowed past the budget rather than split the cluster; this never
+/// affects ordinary text (no cluster is more than a handful of codepoints).
 ///
 /// Greedy-then-trim is the optimal greedy order, not an approximation:
 /// trimming the largest in-budget boundary end yields a final end at
@@ -262,34 +232,24 @@ pub fn chunk_text(text: &str, max_chars: usize, boundary: Boundary) -> Vec<(usiz
     // computed once: word/sentence bounds are already in codepoint units,
     // and every chunk's cut is a search over these ascending ends: the
     // per-suffix re-segmentation a truncate_to_bounds-per-chunk spelling
-    // would pay is the cost this avoids. `ends` is additionally
-    // intersected with grapheme-cluster boundaries up front (one O(n)
-    // merge over the whole list, `truncate_impl::cluster_safe_ends`: the
-    // same shared helper `truncate_to_bounds`'s own cut filters through,
-    // not a per-chunk re-check or a second spelling) so every accepted
-    // cut is cluster-safe by construction: see `grapheme_safe_hard_cut`
-    // for the fallback's own cluster-safety. The grid walk replaces the
-    // former `Vec<char>` whole-text collect with its own accumulated
-    // codepoint count (the grid's final entry) plus the trim's
-    // per-cluster whitespace prefix (see `grapheme_boundary_whitespace`).
-    let (grapheme_starts, last_non_ws_end) = grapheme_boundary_whitespace(text);
-    let total = *grapheme_starts
-        .last()
-        .expect("grapheme_starts always ends with total codepoint count");
-    let ends = cluster_safe_ends(&bounds, &grapheme_starts);
+    // would pay is the cost this avoids. `ends` is additionally filtered
+    // through the shared compact GraphemeIndex bitmap so every accepted cut
+    // is cluster-safe by construction, and the same index owns the hard-cut
+    // fallback (see `GraphemeIndex::hard_cut`). The TrimTracker scans
+    // monotonically advancing cuts once, with no per-cluster grid.
+    let total = char_count(text);
+    let graphemes = GraphemeIndex::build(text, total);
+    let ends = cluster_safe_ends(&bounds, &graphemes);
+    let mut trim = TrimTracker::new(text, &graphemes);
     let mut chunks = Vec::with_capacity(total / max_chars + 1);
     let mut start = 0usize;
-    // The grid index of `start` (every chunk start is a cluster boundary
-    // by construction: 0, or a previous cut or trimmed end), so the
-    // trim's end is pure index arithmetic over the prefix.
-    let mut start_idx = 0usize;
     while start < total {
         let remaining = total - start;
         if remaining <= max_chars {
             // The final span fits the budget whole and runs to the end of
             // the text untrimmed (the documented coverage exception). The
-            // end of the text is always a grapheme boundary (the last
-            // entry of `grapheme_starts`), so this is cluster-safe too.
+            // end of the text is always a grapheme boundary, so this is
+            // cluster-safe too.
             chunks.push((start, total));
             break;
         }
@@ -303,29 +263,22 @@ pub fn chunk_text(text: &str, max_chars: usize, boundary: Boundary) -> Vec<(usiz
         // `start` then every in-budget end is: the grapheme-safe hard
         // cut applies (it can, in the pathological case of a single
         // cluster wider than the remaining budget, land past `limit`:
-        // see `grapheme_safe_hard_cut`'s docs).
+        // see `GraphemeIndex::hard_cut`'s docs).
         let hi = ends.partition_point(|&end| end <= limit);
         let cut = if hi > 0 && ends[hi - 1] > start {
             ends[hi - 1]
         } else {
-            grapheme_safe_hard_cut(&grapheme_starts, start, limit)
+            graphemes.hard_cut(start, limit)
         };
-        // Every cut is a grid boundary (an end that survived the
-        // cluster-safety merge, or the hard cut's own snapped boundary),
-        // so its grid index is a binary search away.
-        let cut_idx = grapheme_starts.partition_point(|&g| g < cut);
-        let trimmed_idx = trimmed_end(&last_non_ws_end, start_idx, cut_idx);
-        if trimmed_idx > start_idx {
-            let trimmed = grapheme_starts[trimmed_idx];
+        let trimmed = trim.trimmed_end(start, cut);
+        if trimmed > start {
             chunks.push((start, trimmed));
             start = trimmed;
-            start_idx = trimmed_idx;
         } else {
             // The span is entirely whitespace: trimming it would empty
             // the chunk, so it goes out whole (the documented exception).
             chunks.push((start, cut));
             start = cut;
-            start_idx = cut_idx;
         }
     }
     chunks
@@ -414,27 +367,14 @@ pub fn chunk_text_overlapping(
     // function's comments. The overlap snap below reuses this same
     // cluster-safe `ends` list, so a snapped start is never mid-cluster
     // either.
-    let (grapheme_starts, last_non_ws_end) = grapheme_boundary_whitespace(text);
-    let total = *grapheme_starts
-        .last()
-        .expect("grapheme_starts always ends with total codepoint count");
-    let ends = cluster_safe_ends(&bounds, &grapheme_starts);
+    let total = char_count(text);
+    let graphemes = GraphemeIndex::build(text, total);
+    let ends = cluster_safe_ends(&bounds, &graphemes);
+    let mut trim = TrimTracker::new(text, &graphemes);
     let mut chunks = Vec::new();
     let mut start = 0usize;
-    // The grid index of `start`, carried across iterations exactly as
-    // chunk_text's: every start here is a snapped boundary end, a cut, or
-    // a trimmed end, all grid boundaries by construction.
-    let mut start_idx = 0usize;
     loop {
-        let chunk_end = cut_end(
-            &ends,
-            &grapheme_starts,
-            &last_non_ws_end,
-            total,
-            max_chars,
-            start,
-            start_idx,
-        );
+        let chunk_end = cut_end(&ends, &graphemes, &mut trim, total, max_chars, start);
         chunks.push((start, chunk_end));
         if chunk_end >= total {
             break;
@@ -444,51 +384,44 @@ pub fn chunk_text_overlapping(
         // the snapped position is strictly between `start` and `chunk_end`
         // AND the chunk cut from there ends strictly past `chunk_end` (the
         // [`cut_end`] lookahead: a candidate whose own chunk ends at or
-        // before this chunk's end is strictly contained in it — the same
-        // text re-embedded, no new context — so the overlap is declined,
+        // before this chunk's end is strictly contained in it, the same
+        // text re-embedded with no new context, so the overlap is declined,
         // the documented degradation), per the forward-progress guarantee
         // documented above.
         let target = chunk_end.saturating_sub(overlap);
         let snap_hi = ends.partition_point(|&end| end <= target);
         let snapped = if snap_hi > 0 { ends[snap_hi - 1] } else { 0 };
-        let snapped_idx = grapheme_starts.partition_point(|&g| g < snapped);
-        let snapped_end = cut_end(
-            &ends,
-            &grapheme_starts,
-            &last_non_ws_end,
-            total,
-            max_chars,
-            snapped,
-            snapped_idx,
-        );
-        start = if snapped > start && snapped < chunk_end && snapped_end > chunk_end {
-            snapped
+        start = if snapped > start && snapped < chunk_end {
+            let snapped_end = cut_end(&ends, &graphemes, &mut trim, total, max_chars, snapped);
+            if snapped_end > chunk_end {
+                snapped
+            } else {
+                chunk_end
+            }
         } else {
             chunk_end
         };
-        start_idx = grapheme_starts.partition_point(|&g| g < start);
     }
     chunks
 }
 
 /// One chunk's end under `chunk_text`'s cut+trim rule, extracted verbatim
 /// from `chunk_text_overlapping`'s loop body so the overlap snap's
-/// lookahead asks the loop's own question — where would the chunk that
-/// starts at `start` (grid index `start_idx`) end? — instead of a second
-/// spelling that could drift from it: `total` when the remaining span
-/// fits the budget, else the largest cluster-safe boundary end in
-/// `(start, start + max_chars]` with the trailing-whitespace trim applied.
-/// The inputs are the call-level tables `chunk_text_overlapping` already
-/// holds, so the lookahead's answer is bit-identical to what the next
-/// iteration computes for the same start.
+/// lookahead asks the loop's own question: where would the chunk that
+/// starts at `start` end? The inputs are the call-level tables
+/// `chunk_text_overlapping` already holds, so the lookahead's answer is
+/// bit-identical to what the next iteration computes for the same start.
+/// The `trim` tracker advances only monotonically: `cut_end` is called with
+/// non-decreasing starts (outer starts strictly advance, and a lookahead
+/// start lies between the current start and chunk end), so every raw cut is
+/// at or after the previous one.
 fn cut_end(
     ends: &[usize],
-    grapheme_starts: &[usize],
-    last_non_ws_end: &[usize],
+    graphemes: &GraphemeIndex,
+    trim: &mut TrimTracker<'_>,
     total: usize,
     max_chars: usize,
     start: usize,
-    start_idx: usize,
 ) -> usize {
     if total - start <= max_chars {
         return total;
@@ -498,15 +431,10 @@ fn cut_end(
     let cut = if hi > 0 && ends[hi - 1] > start {
         ends[hi - 1]
     } else {
-        grapheme_safe_hard_cut(grapheme_starts, start, limit)
+        graphemes.hard_cut(start, limit)
     };
-    let cut_idx = grapheme_starts.partition_point(|&g| g < cut);
-    let trimmed_idx = trimmed_end(last_non_ws_end, start_idx, cut_idx);
-    if trimmed_idx > start_idx {
-        grapheme_starts[trimmed_idx]
-    } else {
-        cut
-    }
+    let trimmed = trim.trimmed_end(start, cut);
+    if trimmed > start { trimmed } else { cut }
 }
 
 /// One content-defined chunk's byte span in the original input, `end`
@@ -713,7 +641,7 @@ mod tests {
 
     #[test]
     fn a_single_cluster_wider_than_the_budget_is_kept_whole_rather_than_split() {
-        // The pathological case grapheme_safe_hard_cut documents: the
+        // The pathological case the hard-cut rule documents: the
         // entire input is one grapheme cluster (2 codepoints) but
         // max_chars=1 can't fit it. A covering chunker cannot drop
         // content, so correctness wins over the budget: the whole
@@ -839,14 +767,15 @@ mod tests {
     }
 
     #[test]
-    fn the_trim_prefix_answers_the_naive_walk_back_over_every_span() {
-        // The O(1) trim against the walk-back it replaced, exhaustively:
-        // every (from_idx, to_idx) span of every row over the trim's
-        // corners (whitespace runs, CRLF pairs, the mixed NBSP + combining
-        // cluster that is NOT all-whitespace). The per-cluster flags the
-        // naive walk needs are recomputed from the text here, independently
-        // of the production pass, so agreement is evidence about the
-        // prefix, not a shared bug.
+    fn the_trim_tracker_answers_the_naive_walk_back_over_every_span() {
+        // The streaming trim against the naive cluster walk-back,
+        // exhaustively: every (from_idx, to_idx) span of every row over the
+        // trim's corners (whitespace runs, CRLF pairs, the mixed NBSP +
+        // combining cluster that is NOT all-whitespace), advancing cuts in
+        // the same non-decreasing order the chunk loops do. The per-cluster
+        // flags the naive walk needs are recomputed from the text here,
+        // independently of the production pass.
+        use crate::truncate_impl::grapheme_boundary_chars;
         let rows = [
             "",
             "a",
@@ -858,8 +787,11 @@ mod tests {
             "\u{1F469}\u{200D}\u{1F52C}  x",
         ];
         for text in rows {
-            let (starts, last_non_ws_end) = grapheme_boundary_whitespace(text);
+            let starts = grapheme_boundary_chars(text);
             let n = starts.len() - 1; // the cluster count
+            let total = *starts.last().expect("boundaries end with total");
+            let graphemes = GraphemeIndex::build(text, total);
+            let mut trim = TrimTracker::new(text, &graphemes);
             let chars: Vec<char> = text.chars().collect();
             let ws: Vec<bool> = (0..n)
                 .map(|k| {
@@ -875,12 +807,14 @@ mod tests {
                 }
                 idx
             };
-            for from_idx in 0..=n {
-                for to_idx in from_idx..=n {
+            for to_idx in 0..=n {
+                let cut = starts[to_idx];
+                for from_idx in 0..=to_idx {
+                    let from = starts[from_idx];
                     assert_eq!(
-                        trimmed_end(&last_non_ws_end, from_idx, to_idx),
-                        naive(from_idx, to_idx),
-                        "trim prefix diverged from the walk-back for {text:?} \
+                        trim.trimmed_end(from, cut),
+                        starts[naive(from_idx, to_idx)],
+                        "trim tracker diverged from the walk-back for {text:?} \
                          span [{from_idx}, {to_idx}]"
                     );
                 }

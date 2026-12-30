@@ -51,13 +51,19 @@ fn budget_to_usize(value: i64, name: &str) -> PyResult<usize> {
 ///   trailing-whitespace trim), so combining accents, Thai SARA AM, ZWJ emoji
 ///   sequences, and regional-indicator flag pairs are never split mid-cluster.
 ///
-/// All three modes never exceed `max_chars` codepoints. `"grapheme"` and
-/// `"word"` stop once the budget is exceeded (`O(max_chars)` prefix work on
-/// `"grapheme"` and pure-ASCII `"word"`); `"sentence"` skips segmentation on
-/// terminator-free ASCII prefixes and otherwise delegates to
-/// `unicode-segmentation`'s forward UAX #29 sentence iterator (linear on normal
-/// prose, inheriting upstream SB8's quadratic scan on pathological long
-/// space/close runs after `.` / `ATerm`).
+/// All three modes never exceed `max_chars` codepoints. `"grapheme"`,
+/// `"word"`, and `"sentence"` stop once the budget is exceeded
+/// (`O(max_chars)` prefix work on `"grapheme"` and pure-ASCII `"word"`).
+/// `"word"` reads at most two non-WB4 codepoints of right context, so an
+/// Extend/Format/ZWJ run at the cut can extend that lookahead. `"sentence"`
+/// skips segmentation on terminator-free ASCII prefixes and
+/// otherwise segments a bounded slice ending at the first character past the
+/// last in-budget cluster boundary, so an unterminated tail is not scanned to
+/// find the first segment end (within that slice it still inherits upstream
+/// SB8's quadratic scan on pathological long space/close runs after `.` /
+/// `ATerm`); only SB8's right-context check after an `ATerm` can look past the
+/// slice, stopping at the first lowercase or blocker character (a long run of
+/// SB8-neutral characters there is still scanned).
 ///
 /// Identity-return contract: `tors.truncate_to_bounds(s, n, boundary) is s`
 /// exactly when `s` already has `<= n` codepoints (no truncation happens).
@@ -110,11 +116,17 @@ pub fn truncate_to_bounds(
 /// All modes never exceed `max_bytes` bytes, and never split a grapheme
 /// cluster in the kept prefix: combining accents, Thai SARA AM, ZWJ emoji
 /// sequences, and regional-indicator flag pairs stay whole or are dropped.
-/// `"grapheme"` and pure-ASCII `"word"` stop once the budget is exceeded;
-/// `"sentence"` skips segmentation on terminator-free ASCII prefixes and
-/// otherwise delegates to `unicode-segmentation`'s forward UAX #29 sentence
-/// iterator (linear on normal prose, inheriting upstream SB8's quadratic scan
-/// on pathological long space/close runs after `.` / `ATerm`).
+/// `"grapheme"`, `"word"`, and `"sentence"` stop once the budget is exceeded
+/// (`O(budget)` prefix work on `"grapheme"` and pure-ASCII `"word"`).
+/// `"word"` reads at most two non-WB4 codepoints of right context, so an
+/// Extend/Format/ZWJ run at the cut can extend that lookahead. `"sentence"`
+/// skips segmentation on terminator-free ASCII prefixes and
+/// otherwise segments a bounded slice ending at the first character past the
+/// last in-budget cluster boundary (within that slice it still inherits
+/// upstream SB8's quadratic scan on pathological long space/close runs after
+/// `.` / `ATerm`); only SB8's right-context check after an `ATerm` can look
+/// past the slice, stopping at the first lowercase or blocker character (a
+/// long run of SB8-neutral characters there is still scanned).
 ///
 /// Identity-return contract: `tors.truncate_to_bytes(s, n, boundary, ellipsis)
 /// is s` exactly when `utf8_byte_len(s) <= n` (no truncation happens).
