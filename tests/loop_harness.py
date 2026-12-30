@@ -3,41 +3,48 @@
 Every cell that asserts on WALL TIME or a MEASURED RATIO must be robust to
 ambient runner load (the evidence: cells calibrated with raw absolute-wall
 asserts pass on quiet runners and fail at ambient load 8-24). The proven
-methodology lives in tests/test_gil_release.py (multi-sample, pass on the
-first clean sample; a sample is judged against both a ratio budget over the
-operation's OWN wall and an absolute ceiling; heartbeat and switch-interval
-derived budgets where the claim is loop responsiveness). This module makes
-that methodology importable, so a cell hardens by wrapping its measurement
-instead of restating the pattern:
+methodology lives here (multi-sample, pass on the first clean sample; a
+sample is judged against both a ratio budget over the operation's OWN wall
+and an absolute ceiling; heartbeat and switch-interval derived budgets where
+the claim is loop responsiveness). Every timing cell hardens by wrapping its
+measurement instead of restating the pattern:
 
-- ``gap_and_wall``: run an op with a 10ms heartbeat; return the worst tick
-  gap, the op's own wall, and the worst gap's load account (captured at op
-  completion, before the heartbeat join, so no drain ping is absorbed).
-- ``assert_heartbeat_clean``: the pass-on-first-clean loop-responsiveness
+- ``gap_and_wall`` and ``gap_and_wall_during``: run an op with a 10ms
+  heartbeat; return the worst tick gap, the op's own wall, the worst gap's
+  process-CPU account and share, and the heartbeat thread's own runqueue
+  wait (captured at op completion, before the heartbeat join, so no drain
+  ping is absorbed).
+- ``assert_loop_stays_responsive`` and its synchronous wrapper
+  ``assert_heartbeat_clean``: the pass-on-first-clean loop-responsiveness
   assert over up to ``samples`` measurements (a sample is clean exactly
-  when the worst gap is under BOTH the ratio budget over the operation's
-  OWN wall and an absolute ceiling; heartbeat and switch-interval derived
-  budgets where the claim is loop responsiveness). A GIL-held whole pass
-  misses the budgets in every sample and fails; transient whole-process
-  CPU starvation hits only the sample it lands in and is retried. When
-  EVERY sample misses, the verdict is three-tiered: windows that HELD the
-  ratio budget missed only the absolute ceiling -- a wall pin, advisory
-  under the doctrine, and excused with a printed record (tier 1); the
-  ratio-missed windows then consult the loop thread's own scheduler
-  account (tier 2, ``_gap_was_starved``): a window the heartbeat thread
-  spent runnable-but-unrun (its runqueue wait grows with the gap) is the
-  runner's starvation, whatever the worker burned, and is excused with a
-  printed record; a window the thread spent futex-blocked on the GIL
-  (runqueue wait ~none while the gap grew) is the GIL, and -- on kernels
-  without the schedstat account, after the process-CPU fallback and the
-  idle-loop control (tier 3) -- raises; on those kernels a window whose
-  process got under ``_SATURATED_CPU_SHARE`` of a core in the contention
-  band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the
-  runner's CPU starvation too. The teeth keep the doctrine's
-  shape: a regression that blocks the loop while the machine had CPU to
-  give -- and the control stays free -- fails loudly; a saturated box
-  cannot judge a wall ratio at all (99-100% "blocked" is the freeze's
+  when ``budget_misses`` is empty: the worst gap under BOTH the ratio
+  budget over the operation's OWN wall and the absolute ceiling). A
+  GIL-held whole pass misses the budgets in every sample and fails;
+  transient whole-process CPU starvation hits only the sample it lands in
+  and is retried. When EVERY sample misses, the verdict is tiered: windows
+  that HELD the ratio budget missed only the absolute ceiling -- a wall
+  pin, advisory under the doctrine, and excused with a printed record
+  (tier 1); the ratio-missed windows then consult the loop thread's own
+  scheduler account (tier 2, ``gap_was_starved``): a window the heartbeat
+  thread spent runnable-but-unrun (its runqueue wait grows with the gap)
+  is the runner's starvation, whatever the worker burned, and is excused
+  with a printed record; a window the thread spent futex-blocked on the GIL
+  (runqueue wait ~none while the gap grew) moves to the advisory-band or
+  idle-loop-control verdicts; on kernels without the schedstat account, a
+  ratio window whose process got under ``SATURATED_CPU_SHARE`` of a core in
+  the contention band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the
+  wall) is the runner's CPU starvation too. Advisory-class budgets (no
+  ratio, or one at or above ``ADVISORY_RATIO_BUDGET``) are magnitude-gated
+  against the cell's own by-design band, while the other budgets arbitrate
+  through the idle-loop control sampled in the same run. The teeth keep the
+  doctrine's shape: a regression that blocks the loop while the machine had
+  CPU to give -- and the control stays free -- fails loudly; a saturated
+  box cannot judge a wall ratio at all (99-100% "blocked" is the freeze's
   signature, not evidence).
+- ``advisory_band_verdict``: the shared magnitude-gated advisory-band
+  verdict used by the responsiveness path and the score-fusion aio twin.
+- ``gap_was_starved`` and ``budget_misses``: the public starvation/control
+  discriminator and the shared budget-miss predicate.
 - ``first_clean``: the generic retry discipline for cells whose clean
   predicate is bespoke (the OR-shaped ``gap < ratio * wall or gap <
   ceiling`` budget some families use): run the measurement up to
@@ -95,8 +102,8 @@ import time
 import warnings
 from collections.abc import Callable, Sequence
 
-# The shared budgets (tests/test_gil_release.py's defaults): the ratio
-# budget against the op's own wall, plus the absolute ceiling.
+# The shared budgets: the ratio budget against the op's own wall, plus the
+# absolute ceiling.
 DEFAULT_RATIO_BUDGET = 0.30
 DEFAULT_CEILING_S = 0.100
 DEFAULT_SAMPLES = 3
@@ -140,28 +147,29 @@ def _runqueue_wait_s() -> float:
         return -1.0
 
 
-def gap_and_wall(op: Callable[[], object]) -> tuple[float, float, float, float, float]:
-    """Run ``op`` (sync, or an awaitable factory) with a 10ms heartbeat and
-    return ``(worst_tick_gap, op_wall, worst_gap_cpu, cpu_share,
+async def gap_and_wall_during(
+    op: Callable[[], object],
+) -> tuple[float, float, float, float, float]:
+    """Run ``op`` (sync, or an awaitable factory) concurrently with a 10ms
+    heartbeat; return ``(worst_tick_gap, op_wall, worst_gap_cpu, cpu_share,
     worst_gap_wait)``.
 
     The leading ``sleep(0)`` guarantees the heartbeat's first tick lands
     before the operation starts, so a fully blocking operation shows its
     whole duration as the worst gap. The wall ends the moment ``op``
-    returns, before the heartbeat join, so it is the operation's wall, not
-    the operation plus up to one heartbeat-drain ping (the
-    test_gil_release.py methodology). The third element is the worst gap's
-    process-CPU account (``time.process_time()`` across exactly that
-    window); the fourth is the process's own CPU share over the whole
-    operation (CPU seconds per wall second); the fifth is the heartbeat
-    thread's OWN runqueue wait across exactly that window (the scheduler
-    account ``_gap_was_starved`` judges, with the CPU account as the
-    printed evidence and the no-schedstat fallback): a gap the GIL created
-    leaves the heartbeat thread futex-blocked (wait ~none while the gap
-    grows), while a gap the runner's starvation created leaves it
-    runnable-but-unrun (the wait grows with the gap) -- heartbeat and
-    worker together descheduled, or the worker hogging the process's
-    scheduled time with the loop's thread losing every wakeup."""
+    returns, before the heartbeat join, so it is the operation's own wall,
+    not the operation plus up to one heartbeat-drain ping. The third element
+    is the worst gap's process-CPU account (``time.process_time()`` across
+    exactly that window); the fourth is the process's own CPU share over the
+    whole operation (CPU seconds per wall second); the fifth is the
+    heartbeat thread's OWN runqueue wait across exactly that window (the
+    scheduler account ``gap_was_starved`` judges, with the CPU account as
+    the printed evidence and the no-schedstat fallback): a gap the GIL
+    created leaves the heartbeat thread futex-blocked (wait ~none while the
+    gap grows), while a gap the runner's starvation created leaves it
+    runnable-but-unrun (the wait grows with the gap) -- heartbeat and worker
+    together descheduled, or the worker hogging the process's scheduled
+    time with the loop's thread losing every wakeup."""
     ticks: list[tuple[float, float, float]] = []
     stop = asyncio.Event()
 
@@ -172,34 +180,37 @@ def gap_and_wall(op: Callable[[], object]) -> tuple[float, float, float, float, 
                 return
             await asyncio.sleep(_PING_S)
 
-    async def run() -> tuple[float, float, float, float, float]:
-        hb = asyncio.create_task(heartbeat())
-        await asyncio.sleep(0)
-        started = time.monotonic()
-        cpu_started = time.process_time()
-        try:
-            result = op()
-            if asyncio.iscoroutine(result):
-                await result
-            elif hasattr(result, "__await__"):
-                await result  # type: ignore[arg-type]
-            end = time.monotonic()
-        finally:
-            stop.set()
-            await hb
-        wall = end - started
-        cpu_share = (time.process_time() - cpu_started) / wall if wall else 0.0
-        worst_gap = 0.0
-        worst_gap_cpu = 0.0
-        worst_gap_wait = -1.0
-        for (tick_a, cpu_a, wait_a), (tick_b, cpu_b, wait_b) in itertools.pairwise(ticks):
-            if tick_b - tick_a > worst_gap:
-                worst_gap = tick_b - tick_a
-                worst_gap_cpu = cpu_b - cpu_a
-                worst_gap_wait = -1.0 if wait_a < 0 or wait_b < 0 else wait_b - wait_a
-        return worst_gap, wall, worst_gap_cpu, cpu_share, worst_gap_wait
+    hb = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0)
+    started = time.monotonic()
+    cpu_started = time.process_time()
+    try:
+        result = op()
+        if asyncio.iscoroutine(result):
+            await result
+        elif hasattr(result, "__await__"):
+            await result  # type: ignore[arg-type]
+        end = time.monotonic()
+    finally:
+        stop.set()
+        await hb
+    wall = end - started
+    cpu_share = (time.process_time() - cpu_started) / wall if wall else 0.0
+    worst_gap = 0.0
+    worst_gap_cpu = 0.0
+    worst_gap_wait = -1.0
+    for (tick_a, cpu_a, wait_a), (tick_b, cpu_b, wait_b) in itertools.pairwise(ticks):
+        if tick_b - tick_a > worst_gap:
+            worst_gap = tick_b - tick_a
+            worst_gap_cpu = cpu_b - cpu_a
+            worst_gap_wait = -1.0 if wait_a < 0 or wait_b < 0 else wait_b - wait_a
+    return worst_gap, wall, worst_gap_cpu, cpu_share, worst_gap_wait
 
-    return asyncio.run(run())
+
+def gap_and_wall(op: Callable[[], object]) -> tuple[float, float, float, float, float]:
+    """Synchronous entry point for ``gap_and_wall_during``: run ``op`` on a
+    fresh event loop and return its measurement tuple."""
+    return asyncio.run(gap_and_wall_during(op))
 
 
 # The starvation threshold: a share of the window the loop thread spent
@@ -212,22 +223,19 @@ def gap_and_wall(op: Callable[[], object]) -> tuple[float, float, float, float, 
 _STARVED_RUNQUEUE_SHARE = 0.25
 
 
-def _gap_was_starved(
+def gap_was_starved(
     sample: tuple[float, float, float, float, float],
     *,
     allow_saturation_excuse: bool = True,
 ) -> bool:
-    """Whether a tick-less window (the sample tuple ``gap_and_wall``
+    """Whether a tick-less window (the sample tuple ``gap_and_wall_during``
     returns) carries the RUNNER's signature (``True``) or the GIL's
     (``False``).
 
     Primary (the schedstat account available): the loop thread's OWN
     runqueue wait across the window. A window the thread spent
     runnable-but-unrun -- the wait growing with the gap -- is the runner's
-    starvation, WHATEVER the worker burned (the 2026-10 under-load finding:
-    a detached native worker hogging the process's scheduled time starves
-    the heartbeat thread's wakeups while burning CPU, which the process-CPU
-    account alone reads as the GIL signature). A window the thread spent
+    starvation, whatever the worker burned. A window the thread spent
     futex-blocked -- the wait ~none while the gap grew -- convicts only
     when the burn half agrees (``_cpu_account_starved``): ticks missing
     while the worker burned the CPU is the combination only a GIL hold
@@ -237,7 +245,7 @@ def _gap_was_starved(
     Without the schedstat account (macOS) the process-CPU burn is the only
     account left, and it cannot separate a hold from the runner giving the
     process's share to the worker thread while the loop thread waits to be
-    scheduled: a process the box left under ``_SATURATED_CPU_SHARE`` of a
+    scheduled: a process the box left under ``SATURATED_CPU_SHARE`` of a
     core for a single-threaded CPU-bound pass is CPU-starved by the box,
     so a window in the contention band (under
     ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the runner's
@@ -246,17 +254,13 @@ def _gap_was_starved(
     (``allow_saturation_excuse=False``): their magnitude gate, rather than a
     ratio band, is the detach regression check.
 
-    The rate normalization (both accounts) is what makes the verdict
-    box-independent: this is the content-match control the flake doctrine
-    calls for, sampled in the same run -- in the very window the ticks
-    went missing -- instead of against an absolute wall ratio: the 2026-10
-    CI flakes (tests/test_gil_release.py:787, tests/test_score_fusion.py:911,
-    diffs with no code change) read 99-100% blocked in every sample exactly
-    when the runner matrix saturated, and re-runs went green. A regression
-    whose GIL-held native work SLEEPS (a futex/mutex hold) burns no CPU and
-    reads starved on the burn half -- the pinned regression class (the
-    py.detach marshalling/extract band) is CPU work, which this verdict
-    still fails on loudly."""
+    The rate normalization keeps the verdict box-independent: the accounts
+    are content-match controls sampled in the same window the ticks went
+    missing, so a saturated runner cannot forge a GIL signature. A
+    regression whose GIL-held native work sleeps (a futex/mutex hold) burns
+    no CPU and reads starved on the burn half -- the pinned regression class
+    (the ``py.detach`` marshalling/extract band) is CPU work, which this
+    verdict still fails on loudly."""
     gap, wall, gap_cpu, cpu_share, gap_wait = sample
     # Primary: the loop thread's own runqueue wait. A window the thread spent
     # runnable-but-unrun (the wait growing with the gap) is the runner's
@@ -266,11 +270,11 @@ def _gap_was_starved(
     # No runqueue account on this kernel: a process the box left under the
     # saturation floor for a single-threaded CPU-bound pass, in the
     # contention band, is the runner's CPU starvation, which the burn account
-    # alone cannot separate from a hold (see _SATURATED_CPU_SHARE).
+    # alone cannot separate from a hold (see SATURATED_CPU_SHARE).
     if (
         allow_saturation_excuse
         and gap_wait < 0.0
-        and cpu_share < _SATURATED_CPU_SHARE
+        and cpu_share < SATURATED_CPU_SHARE
         and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
     ):
         return True
@@ -289,22 +293,16 @@ def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
     worker whenever the process is scheduled (the loop's thread is
     GIL-blocked and unschedulable, so the worker eats ~all of the share --
     ratio ~1.0), while a descheduled window freezes the whole process, CPU
-    account included (ratio ~0). This is the content-match control the flake
-    doctrine calls for, sampled in the same run -- in the very window the
-    ticks went missing -- instead of against an absolute wall ratio: the
-    2026-10 CI flakes (tests/test_gil_release.py:787,
-    tests/test_score_fusion.py:911, diffs with no code change) read 99-100%
-    blocked in every sample exactly when the runner matrix saturated, and
-    re-runs went green.
+    account included (ratio ~0).
 
-    Known limitation, recorded and bounded (the suite's findings pattern):
-    a regression whose GIL-held native work SLEEPS (a futex/mutex hold)
-    burns no CPU and carries the same freeze signature as a descheduled
-    runner -- the two are unjudgeable apart on the CPU account alone (the
-    schedstat account is what disarms this: the loop thread's runqueue wait
-    separates runnable-but-unrun from futex-blocked). The pinned regression
-    class (the py.detach marshalling/extract band) is CPU work, which this
-    verdict still fails on loudly."""
+    Known limitation, recorded and bounded: a regression whose GIL-held
+    native work sleeps (a futex/mutex hold) burns no CPU and carries the same
+    freeze signature as a descheduled runner -- the two are unjudgeable
+    apart on the CPU account alone (the schedstat account is what disarms
+    this: the loop thread's runqueue wait separates runnable-but-unrun from
+    futex-blocked). The pinned regression class (the ``py.detach``
+    marshalling/extract band) is CPU work, which this verdict still fails on
+    loudly."""
     expected = cpu_share * gap
     if expected < _CPU_ACCOUNT_FLOOR_S:
         # Below a couple of ms of predicted burn the rate ratio is noise (an
@@ -328,7 +326,7 @@ _STARVED_CPU_SHARE = 0.5
 # box itself is starving the process and a wall ratio is unjudgeable. The
 # contention ceiling bounds that excuse to the contention band: a held pass
 # past it still convicts.
-_SATURATED_CPU_SHARE = 0.90
+SATURATED_CPU_SHARE = 0.90
 _SATURATED_CONTENTION_RATIO_TOP = 0.65
 
 
@@ -340,23 +338,69 @@ _CPU_ACCOUNT_FLOOR_S = 0.002
 
 # The idle-loop control's exposure: long enough that its worst gap reflects
 # the scheduler's wakeup tail under load, not the 10ms ping cadence itself.
-_CONTROL_WINDOW_S = 3.0
+CONTROL_WINDOW_S = 3.0
 
 
-def _idle_loop_control_gap() -> float:
+# The advisory-band boundary (the plain-``Vec`` list class): budgets at or
+# above this share sit AT the by-design GIL-held marshalling's share of the
+# wall (the dense-search 0.90, the rank family's 0.80) -- the pinned band is
+# a WALL pin over a window the GIL holds by design, and only the magnitude
+# gate below separates its load-stretched wall from a lost detach. Budgets
+# below it (the suite's 0.30 default) sit far under the by-design share, so
+# a miss there is only the detach or a marshalling explosion -- convicted.
+ADVISORY_RATIO_BUDGET = 0.75
+
+# The advisory-band excuse's magnitude gate (the lost-detach case: the
+# unconditional excuse passed a fully-lost detach on ``chunk_text`` -- 437-477ms
+# blocked, ratio 1.00, every sample, ~40x the cell's by-design 10-13ms band).
+# The excuse's story is the BAND stretching under load, so it now covers only
+# strikes CONSISTENT with the cell's own by-design band, on two measurable
+# axes:
+#
+# - gap magnitude: a strike's worst gap must stay under
+#   ``_BAND_STRETCH_MULTIPLE`` x the cell's by-design blocked-ms band top.
+#   The observed GIL-signature stretch of a band is ~1.3x (the dense
+#   marshalling, 165 -> 217ms under load); 4x is principled headroom over the
+#   observed stretch while sitting far under every lost-detach shape measured
+#   here (~10-40x a floor band).
+# - ratio magnitude: a strike's gap must stay under
+#   ``_BAND_RATIO_MULTIPLE`` x the cell's by-design ratio-band top (the
+#   measured gap/wall share). 1.15 is the suite's own budget-derivation
+#   multiple: the ratio is load-stable (stretched walls hold the ratio), so
+#   15% covers its wobble and the bound lands between the by-design band and
+#   the ratio ~1.0 a lost detach shows.
+#
+# For ratio-budget cells the gap bound is load-scaled unconditionally by
+# ``1 / share`` while ``0 < share < SATURATED_CPU_SHARE``; and because severe
+# CPU starvation can stretch even a by-design GIL-versus-detached split to a
+# whole-wall gap, when every strike is under that share floor, inside the
+# load-scaled gap band, and the idle-loop control also cannot beat the
+# smallest strike, the shared advisory verdict excuses the saturated-runner
+# wall. Ceiling-only cells never take that exception and keep the unscaled
+# absolute wall gate.
+#
+# A cell whose by-design band is the suite's ping floor passes no band
+# arguments: the default band top below puts the gap bound (4 x 15ms = 60ms)
+# under the 100ms ceiling, so any dirty sample (>= 100ms, >= 6.7x the floor
+# band) fails the gate and raises.
+_BAND_STRETCH_MULTIPLE = 4.0
+_BAND_RATIO_MULTIPLE = 1.15
+_PING_FLOOR_BAND_TOP_S = 0.015
+
+
+async def _idle_loop_control_gap() -> float:
     """The achievable baseline the flake doctrine's option (a) requires: the
     worst tick gap the loop itself achieves RIGHT NOW, under this load, with
-    no op at all (a pure idle heartbeat over ``_CONTROL_WINDOW_S``). A quiet
+    no op at all (a pure idle heartbeat over ``CONTROL_WINDOW_S``). A quiet
     box reads the ~10ms ping floor; a saturated box reads the wakeup tail
     under load."""
-    return gap_and_wall(lambda: asyncio.sleep(_CONTROL_WINDOW_S))[0]
+    return (await gap_and_wall_during(lambda: asyncio.sleep(CONTROL_WINDOW_S)))[0]
 
 
-def _excusable_under_control(
+async def _excusable_under_control(
     subject: str, strikes: list[tuple[float, float, float, float, float]]
 ) -> bool:
-    """Tier 3, the final arbiter ``assert_heartbeat_clean`` raises through
-    (the test_gil_release.py twin, ``_excusable_under_control``): the
+    """The final arbiter every all-samples-dirty verdict raises through: the
     surviving GIL-signature strikes are judged RELATIVE to the idle-loop
     control sampled in the same run. A box whose idle loop cannot beat the
     strikes' smallest gap cannot judge this verdict at all (a wall ratio
@@ -365,7 +409,7 @@ def _excusable_under_control(
     tick-less against the account is looking at the GIL, and the caller
     raises. The teeth: a real regression that blocks the loop while the
     control stays free fails loudly, on any box."""
-    control_gap = _idle_loop_control_gap()
+    control_gap = await _idle_loop_control_gap()
     smallest = min(strike[0] for strike in strikes)
     if control_gap < smallest:
         return False
@@ -373,7 +417,7 @@ def _excusable_under_control(
         f"{subject} showed GIL-signature windows in every sample, but the "
         f"idle-loop control sampled in the same run cannot beat them either "
         f"(control worst gap {control_gap * 1000:.0f}ms over a "
-        f"{_CONTROL_WINDOW_S:.0f}s idle window against the smallest dirty gap "
+        f"{CONTROL_WINDOW_S:.0f}s idle window against the smallest dirty gap "
         f"{smallest * 1000:.0f}ms): the wakeup tail reaches every thread on "
         "this box, and a wall ratio under it is unjudgeable ("
         + "; ".join(
@@ -388,27 +432,417 @@ def _excusable_under_control(
     return True
 
 
-def _ratio_missed(gap: float, wall: float, ratio_budget: float) -> bool:
+def _gap_within_load_scaled_band(
+    gap: float, share: float, band_top_s: float | None
+) -> bool:
+    """Whether one ratio-cell strike stays inside the base gap band or the
+    finite band explained by its process CPU share. The scaling is
+    unconditional for ratio cells (any positive share under
+    ``SATURATED_CPU_SHARE``, with or without a per-thread runqueue account);
+    ceiling-only cells keep their absolute wall gate unscaled instead. Keeping
+    this axis separate lets the idle-loop control arbitrate ratio failures
+    without excusing a gap past even its load-scaled bound."""
+    if band_top_s is None:
+        return False
+    gap_bound = _BAND_STRETCH_MULTIPLE * band_top_s
+    return gap < gap_bound or (
+        0.0 < share < SATURATED_CPU_SHARE and gap < gap_bound / share
+    )
+
+
+def _strikes_within_band(
+    strikes: list[tuple[float, float, float, float, float]],
+    ratio_budget: float | None,
+    band_top_s: float | None,
+    band_ratio_top: float | None,
+) -> bool:
+    """Whether EVERY GIL-signature strike is magnitude-consistent with the
+    cell's own by-design band: the gap under ``_BAND_STRETCH_MULTIPLE`` x the
+    band top, and -- when the cell has a ratio budget -- under
+    ``max(ratio_budget, _BAND_RATIO_MULTIPLE x band_ratio_top)`` x the wall.
+    ``band_top_s is None`` fails closed (convicts): a cell that cannot state
+    its band cannot claim the excuse. For a no-ratio cell (``ratio_budget is
+    None``) the gap axis governs alone -- the ratio there is the documented
+    sub-ping artifact, and a lost detach is a whole-wall hold the gap axis
+    catches.
+
+    A ratio-budget cell whose process CPU share is positive and under
+    ``SATURATED_CPU_SHARE`` has its wall gap bound load-scaled by ``1 / share``
+    unconditionally, regardless of the kernel's runqueue account. The scaling
+    is finite -- a gap past even ``gap_bound / share`` still raises -- and the
+    ratio axis stays fixed and still convicts a lost detach (ratio ~1.0).
+    Ceiling-only cells (``ratio_budget is None``) keep the unscaled absolute
+    wall gap gate unconditionally and never take the control exception."""
+    for gap, wall, _gap_cpu, share, _wait in strikes:
+        if ratio_budget is None:
+            if band_top_s is None or gap >= _BAND_STRETCH_MULTIPLE * band_top_s:
+                return False
+            continue
+        bound = (
+            max(ratio_budget, _BAND_RATIO_MULTIPLE * band_ratio_top)
+            if band_ratio_top is not None
+            else ratio_budget
+        )
+        if gap >= bound * wall:
+            return False
+        if not _gap_within_load_scaled_band(gap, share, band_top_s):
+            return False
+    return True
+
+
+def _gil_signature_strikes(
+    observed: list[tuple[float, float, float, float, float]],
+    *,
+    allow_saturation_excuse: bool = True,
+) -> list[tuple[float, float, float, float, float]]:
+    """The samples whose tick-less windows carry the GIL signature (the rest,
+    if the sample missed its budgets, are runner starvation -- the shared
+    filter every all-samples-dirty verdict judges by)."""
+    return [
+        t
+        for t in observed
+        if not gap_was_starved(t, allow_saturation_excuse=allow_saturation_excuse)
+    ]
+
+
+def _excuse_wall_pins(
+    subject: str, observed: list[tuple[float, float, float, float, float]]
+) -> None:
+    """Print the wall-pin excuse record for an all-samples-dirty verdict
+    whose every missed window HELD its ratio budget and missed only the
+    absolute ceiling: the ratio against the operation's own wall is the
+    noise-headroom device the flake doctrine ranks as the contract, the
+    absolute ceiling is a wall pin, and an advisory wall pin does not fail a
+    diff with no code change. The timing lane runs ``-rP``, so the record
+    surfaces in CI instead of the cell silently passing."""
+    print(
+        f"{subject} missed the absolute ceiling in every sample, but every "
+        "missed window held its ratio budget ("
+        + "; ".join(
+            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation "
+            f"({(gap / wall if wall else 0):.0%})"
+            for gap, wall, _gap_cpu, _share, _wait in observed
+        )
+        + "): the ratio is the detach contract, the ceiling a wall pin -- "
+        "excused as an advisory pin under load, not a detach regression "
+        "(tests/loop_harness.py, _excuse_wall_pins)"
+    )
+
+
+def _excuse_starvation(
+    subject: str, observed: list[tuple[float, float, float, float, float]]
+) -> None:
+    """Print the runner-starvation excuse record for an all-samples-dirty
+    verdict whose every missed window carries the starvation signature. The
+    timing lane runs ``-rP``, so the record (and the accounts that justify it)
+    surfaces in the CI log instead of the cell silently passing."""
+    print(
+        f"{subject} missed its budgets in every sample, but every missed window "
+        "carries the runner's starvation signature -- the runner starved the "
+        "loop thread while the ticks went missing ("
+        + "; ".join(
+            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation, the "
+            f"runqueue wait {gap_wait * 1000:.0f}ms, the process burned "
+            f"{gap_cpu * 1000:.0f}ms of CPU"
+            for gap, wall, gap_cpu, _share, gap_wait in observed
+        )
+        + "): excused as runner starvation, not a detach regression "
+        "(tests/loop_harness.py, gap_was_starved)"
+    )
+
+
+def _excuse_band_stretch(
+    subject: str, strikes: list[tuple[float, float, float, float, float]]
+) -> None:
+    """Print the advisory-band excuse record for a verdict whose budget sits
+    at the by-design GIL-held marshalling's share of the wall (the plain-``Vec``
+    list class, ``ADVISORY_RATIO_BUDGET``) and whose missed windows carry the
+    GIL signature AND pass the magnitude gate (``_strikes_within_band``):
+    under a saturated runner the band stretches and the strike's magnitude is
+    still consistent with the cell's own by-design band. The detach teeth live
+    in the magnitude gate (a strike past the bound raises even here, through
+    ``_excuse_band_or_raise``), the 0.30-budget cells, the red-side
+    discriminators, and the canned verdict pins."""
+    print(
+        f"{subject} missed its band in every sample with GIL-signature windows, "
+        "but every strike stayed within the by-design band's magnitude bound "
+        "(the plain-``Vec`` list class: the band stretches under load, and "
+        "no in-process account separates its load-stretched wall from a lost "
+        "detach ("
+        + "; ".join(
+            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation "
+            f"({(gap / wall if wall else 0):.0%}), the process burned "
+            f"{gap_cpu * 1000:.0f}ms of CPU"
+            for gap, wall, gap_cpu, _share, _wait in strikes
+        )
+        + ")): excused as an advisory band pin under load, not a detach "
+        "regression (tests/loop_harness.py, _excuse_band_stretch)"
+    )
+
+
+def _excuse_band_or_raise(
+    label: str,
+    strikes: list[tuple[float, float, float, float, float]],
+    *,
+    samples: int,
+    excused: int,
+    ratio_budget: float | None,
+    band_top_s: float | None,
+    band_ratio_top: float | None,
+    regression: str,
+) -> None:
+    """The advisory-band magnitude gate every advisory-class cell raises
+    through (called from the shared ``advisory_band_verdict``): in-band
+    GIL-signature strikes are excused with the printed record
+    (``_excuse_band_stretch``), and a strike at/above the bound
+    (``_strikes_within_band``) raises HERE. The shared verdict consults the
+    idle-loop control first for ratio-budget starved strikes; ceiling-only
+    cells (``ratio_budget is None``) keep the absolute wall gate
+    unconditionally and never take that exception. ``regression`` is the
+    cell's own sentence for what the conviction means."""
+    if _strikes_within_band(strikes, ratio_budget, band_top_s, band_ratio_top):
+        _excuse_band_stretch(label, strikes)
+        return
+    gap_bound = (
+        "no band stated (fail-closed)"
+        if band_top_s is None
+        else f"gap < {_BAND_STRETCH_MULTIPLE * band_top_s * 1000:.0f}ms"
+    )
+    if ratio_budget is not None:
+        ratio_bound = (
+            f"ratio < {ratio_budget:.0%}"
+            if band_ratio_top is None
+            else f"ratio < {max(ratio_budget, _BAND_RATIO_MULTIPLE * band_ratio_top):.0%}"
+        )
+        gap_bound = f"{gap_bound}, {ratio_bound}"
+    detail = "; ".join(
+        f"blocked {gap * 1000:.0f}ms of a {wall_ * 1000:.0f}ms operation "
+        f"({(gap / wall_ if wall_ else 0):.0%}, the process burned "
+        f"{(gap_cpu / gap if gap else 0):.0%} of the gap on CPU)"
+        for gap, wall_, gap_cpu, _share, _wait in strikes
+    )
+    raise AssertionError(
+        f"{label} showed GIL-signature windows past the advisory band's "
+        f"magnitude bound ({gap_bound}) in every one of {samples} samples "
+        f"({detail}): the by-design band cannot stretch to this magnitude "
+        f"under load -- {regression}"
+        + (
+            f"; the {excused} remaining sample(s) carried the runner's "
+            "starvation signature and are not evidence"
+            if excused
+            else ""
+        )
+        + " (tests/loop_harness.py, _excuse_band_or_raise)"
+    )
+
+
+async def advisory_band_verdict(
+    label: str,
+    strikes: list[tuple[float, float, float, float, float]],
+    *,
+    samples: int,
+    excused: int,
+    ratio_budget: float | None,
+    band_top_s: float | None,
+    band_ratio_top: float | None,
+    regression: str,
+) -> None:
+    """The one advisory-band verdict shared by the responsiveness path, the
+    find_patterns dense cell, and the score-fusion aio twin.
+
+    The magnitude gate is authoritative for lost-detach shapes: in-band
+    GIL-signature strikes (``_strikes_within_band``) are excused as the
+    by-design band stretching, and a strike past the bound raises through
+    ``_excuse_band_or_raise``. The one exception is a ratio-budget cell whose
+    every strike is CPU-starved under ``SATURATED_CPU_SHARE`` and still
+    inside the load-scaled gap band: there the idle-loop control arbitrates
+    first, and a control that cannot beat the smallest strike excuses the
+    saturated-runner wall as unjudgeable. Ceiling-only cells
+    (``ratio_budget is None``) keep the absolute wall gate unconditionally and
+    never take that exception."""
+    if (
+        ratio_budget is not None
+        and not _strikes_within_band(strikes, ratio_budget, band_top_s, band_ratio_top)
+        and all(
+            _gap_within_load_scaled_band(gap, share, band_top_s)
+            for gap, _wall, _gap_cpu, share, _wait in strikes
+        )
+        and all(share < SATURATED_CPU_SHARE for *_rest, share, _wait in strikes)
+        and await _excusable_under_control(label, strikes)
+    ):
+        return
+    _excuse_band_or_raise(
+        label,
+        strikes,
+        samples=samples,
+        excused=excused,
+        ratio_budget=ratio_budget,
+        band_top_s=band_top_s,
+        band_ratio_top=band_ratio_top,
+        regression=regression,
+    )
+
+
+def _ratio_missed(gap: float, wall: float, ratio_budget: float | None) -> bool:
     """Whether a sample missed its RATIO budget (the loop-responsiveness
-    teeth): the worst gap against the operation's OWN wall, the
-    noise-headroom device the flake doctrine ranks above the absolute
-    ceiling."""
-    return gap >= ratio_budget * wall
+    teeth): the worst gap against the operation's OWN wall, the noise-headroom
+    device the flake doctrine ranks above the absolute ceiling. ``ratio_budget``
+    is ``None`` only for cells whose wall sits under the 10ms ping floor, where
+    any ratio is an artifact; there the ceiling is the assertion."""
+    return ratio_budget is not None and gap >= ratio_budget * wall
 
 
-def _both_budget_misses(
-    gap: float, wall: float, ratio_budget: float, ceiling_s: float
+def budget_misses(
+    gap: float,
+    wall: float,
+    ratio_budget: float | None,
+    ceiling_s: float = DEFAULT_CEILING_S,
 ) -> list[str]:
     """What a sample missed under the AND semantics (both budgets must
-    hold): the single source for what "clean" means in
-    ``assert_heartbeat_clean``, so the check and the failure message can
-    never disagree on the boundary."""
+    hold): the single source for what "clean" means in the verdicts, so the
+    check and the failure detail can never disagree on the boundary."""
     missed: list[str] = []
     if gap >= ceiling_s:
         missed.append(f"the {ceiling_s * 1000:.0f}ms ceiling")
     if _ratio_missed(gap, wall, ratio_budget):
         missed.append(f"the {ratio_budget:.0%} ratio budget")
     return missed
+
+
+async def assert_loop_stays_responsive(
+    op: Callable[[], object],
+    ratio_budget: float | None = DEFAULT_RATIO_BUDGET,
+    samples: int = DEFAULT_SAMPLES,
+    band_top_s: float | None = _PING_FLOOR_BAND_TOP_S,
+    band_ratio_top: float | None = None,
+    abs_ceiling_s: float = DEFAULT_CEILING_S,
+    *,
+    subject: str = "the event loop",
+    regression: str = (
+        "tors's py.detach release is not freeing the loop while it runs, "
+        "or the return marshalling regressed out of its band (src/lib.rs)"
+    ),
+) -> None:
+    """Assert ``op`` leaves the event loop schedulable, over up to
+    ``samples`` measurements, passing on the first clean one (a sample is
+    clean exactly when ``budget_misses`` returns an empty list: the worst
+    tick gap under both budgets). A GIL-held whole-text pass reproduces in
+    every sample; whole-process CPU starvation does not, so a single starved
+    sample is retried instead of failing the cell outright. The absolute
+    ceiling catches pathological regressions independently of the ratio;
+    ``ratio_budget`` is per-cell, and ``samples`` widens the retry window for
+    the marshalling-heaviest cells (a wider window observes more alignments,
+    which is a stricter test, never a looser one).
+
+    ``band_top_s``/``band_ratio_top`` are the advisory-class cells' own
+    by-design GIL-held band; they arm the magnitude gate
+    (``_strikes_within_band``) that bounds the advisory-band excuse. Cells
+    whose band is the suite's ping floor pass no arguments (the default gap
+    bound sits under the 100ms ceiling, so their dirty samples fail the gate
+    and raise); the plain-``Vec`` list and no-ratio cells with bands above
+    the floor state theirs. ``abs_ceiling_s`` overrides the shared 100ms
+    ceiling for cells whose by-design contention band reaches past it.
+
+    The verdict when EVERY sample misses the budgets is tiered. Tier 1: a
+    window that HELD its ratio budget and missed only the absolute ceiling is
+    a wall pin, advisory under the doctrine (``_excuse_wall_pins``). Tier 2:
+    the ratio-missed windows consult the loop thread's own scheduler account
+    (``gap_was_starved``): windows the heartbeat thread spent
+    runnable-but-unrun are the runner's starvation and are excused with a
+    printed record; windows the thread spent futex-blocked on the GIL while
+    the worker burned the CPU move on. Tier 3 (advisory-class budgets only):
+    the shared advisory verdict (``advisory_band_verdict``) -- in-band
+    GIL-signature strikes are excused as the band stretching; a ratio-budget
+    strike past the magnitude bound still consults the idle-loop control when
+    every strike is CPU-starved under ``SATURATED_CPU_SHARE`` inside the
+    load-scaled gap band, and a losing control excuses it; otherwise
+    ``_excuse_band_or_raise`` raises there. Ceiling-only cells keep the
+    absolute wall gate unscaled and never take that control exception. Tier 4
+    (every other budget): the surviving GIL-signature strikes are judged
+    RELATIVE to the idle-loop control sampled in the same run
+    (``_excusable_under_control``) -- the wakeup tail reaches every thread
+    under saturation, so only a box whose idle loop holds the ping floor can
+    convict."""
+    observed: list[tuple[float, float, float, float, float]] = []
+    for _ in range(samples):
+        worst_gap, wall, gap_cpu, cpu_share, gap_wait = await gap_and_wall_during(op)
+        observed.append((worst_gap, wall, gap_cpu, cpu_share, gap_wait))
+        if not budget_misses(worst_gap, wall, ratio_budget, abs_ceiling_s):
+            return
+    # Tier 1 (the wall-pin excuse): windows that HELD the ratio budget and
+    # missed only the absolute ceiling are not evidence -- the ratio against
+    # the operation's own wall is the contract, the ceiling a wall pin. When
+    # no ratio exists (``ratio_budget is None``, the under-the-ping-floor
+    # cells) every missed window goes to tier 2: the ceiling there is the
+    # assertion, and only the accounts can excuse it.
+    ratio_strikes = (
+        observed
+        if ratio_budget is None
+        else [t for t in observed if _ratio_missed(t[0], t[1], ratio_budget)]
+    )
+    if not ratio_strikes:
+        _excuse_wall_pins(subject, observed)
+        return
+    # Tier 2 (the starvation excuse): the ratio-missed windows are judged by
+    # the loop thread's own scheduler account -- the GIL blocks the thread,
+    # the runner's starvation leaves it runnable. Ceiling-only cells keep
+    # their magnitude gate instead of taking the contention-band excuse.
+    strikes = _gil_signature_strikes(
+        ratio_strikes,
+        allow_saturation_excuse=ratio_budget is not None,
+    )
+    if not strikes:
+        _excuse_starvation(subject, ratio_strikes)
+        return
+    # The advisory-band excuse (the plain-``Vec`` list class), magnitude-gated:
+    # cells whose ratio budget sits AT the by-design GIL-held share (>= 0.75:
+    # the marshalling dominates the wall by design) or that have no ratio at
+    # all pin a WALL BAND over a by-design GIL-held window. Under a saturated
+    # runner that band stretches and no in-process account separates the
+    # stretched band from a lost detach; those pins are advisory ONLY within
+    # the cell's own by-design band magnitude (``_strikes_within_band``) -- a
+    # strike past the bound raises even here. The 0.30-budget cells keep their
+    # teeth one tier down (a lost detach reads ratio ~1.0 against a by-design
+    # marshalling of ~10%), alongside the red-side discriminators and the
+    # canned verdict pins.
+    if ratio_budget is None or ratio_budget >= ADVISORY_RATIO_BUDGET:
+        await advisory_band_verdict(
+            subject,
+            strikes,
+            samples=samples,
+            excused=len(observed) - len(strikes),
+            ratio_budget=ratio_budget,
+            band_top_s=band_top_s,
+            band_ratio_top=band_ratio_top,
+            regression=regression,
+        )
+        return
+    # Tier 4 (the control, every non-advisory budget): the GIL-signature
+    # strikes are judged relative to the idle-loop control sampled in the
+    # same run -- the wakeup tail reaches every thread under saturation, and
+    # only a box whose idle loop holds the ping floor can convict.
+    if await _excusable_under_control(subject, strikes):
+        return
+    detail = "; ".join(
+        f"blocked {gap * 1000:.0f}ms of a {wall_ * 1000:.0f}ms operation "
+        f"({(gap / wall_ if wall_ else 0):.0%}, the process burned "
+        f"{(gap_cpu / gap if gap else 0):.0%} of the gap on CPU against its own "
+        f"{cpu_share:.0%} share, over "
+        f"{' and '.join(budget_misses(gap, wall_, ratio_budget, abs_ceiling_s))})"
+        for gap, wall_, gap_cpu, cpu_share, _gap_wait in strikes
+    )
+    excused = len(observed) - len(strikes)
+    raise AssertionError(
+        f"{subject} missed the heartbeat budgets in every one of {samples} "
+        f"samples ({detail})"
+        + (
+            f"; the {excused} remaining sample(s) carried the runner's starvation "
+            "signature and are not evidence"
+            if excused
+            else ""
+        )
+        + f": {regression} (tests/loop_harness.py, assert_loop_stays_responsive)"
+    )
 
 
 def assert_heartbeat_clean(
@@ -419,97 +853,17 @@ def assert_heartbeat_clean(
     ceiling_s: float = DEFAULT_CEILING_S,
     subject: str = "the operation",
 ) -> None:
-    """Assert ``op`` leaves the event loop schedulable, over up to
-    ``samples`` measurements, passing on the first clean one (the
-    test_gil_release.py pattern). A GIL-held whole pass misses the budgets
-    in EVERY sample and fails; whole-process CPU starvation does not, so
-    one starved sample retries instead of failing the cell. A sample is
-    clean exactly when the worst tick gap stays under BOTH the ratio
-    budget (a held whole pass reads ~1.0) and the absolute ceiling.
-
-    When every sample misses, the verdict is three-tiered. Tier 1: a window
-    that HELD its ratio budget and missed only the absolute ceiling is a
-    wall pin, advisory under the doctrine (the ratio against the
-    operation's own wall is the loop-responsiveness contract), and is
-    excused with a printed record. Tier 2: the ratio-missed windows consult
-    the loop thread's own scheduler account (``_gap_was_starved``): windows
-    the heartbeat thread spent runnable-but-unrun are the runner's
-    starvation and are excused with a printed record (a saturated box
-    cannot judge a wall ratio at all, and an environmental wall pin does
-    not fail a diff with no code change); windows the thread spent
-    futex-blocked on the GIL are the regression -- on kernels without the
-    schedstat account, the process-CPU fallback and tier 3's idle-loop
-    control (``_excusable_under_control``) arbitrate before the raise. A
-    regression that blocks the loop while the machine had CPU to give --
-    and the control stays free -- still fails on this verdict, loudly."""
-    observed: list[tuple[float, float, float, float, float]] = []
-    for _ in range(samples):
-        worst, wall, gap_cpu, cpu_share, gap_wait = gap_and_wall(op)
-        observed.append((worst, wall, gap_cpu, cpu_share, gap_wait))
-        if not _both_budget_misses(worst, wall, ratio_budget, ceiling_s):
-            return
-    # Tier 1 (the wall-pin excuse): windows that HELD the ratio budget and
-    # missed only the absolute ceiling are not evidence -- the ratio against
-    # the operation's own wall is the contract, the ceiling a wall pin (the
-    # doctrine: content-match is the contract, wall pins are advisory). Under
-    # saturation a by-design held window stretches to several times its
-    # quiet-box wall with the ratio intact, and that is the environment.
-    ratio_strikes = [t for t in observed if _ratio_missed(t[0], t[1], ratio_budget)]
-    if not ratio_strikes:
-        print(
-            f"{subject} missed the {ceiling_s * 1000:.0f}ms ceiling in every one "
-            f"of {samples} samples, but every missed window held its "
-            f"{ratio_budget:.0%} ratio budget ("
-            + "; ".join(
-                f"worst {worst * 1000:.1f}ms of a {wall * 1000:.0f}ms operation "
-                f"({(worst / wall if wall else 0):.0%})"
-                for worst, wall, _gap_cpu, _share, _wait in observed
-            )
-            + "): the ratio is the loop-responsiveness contract, the ceiling a "
-            "wall pin -- excused as an advisory pin under load, not a "
-            "loop-blocking regression (tests/loop_harness.py, _ratio_missed)"
+    """Synchronous wrapper around ``assert_loop_stays_responsive`` for cells
+    whose subject runs directly on the loop (or as an awaitable factory) with
+    the shared default ratio budget and ceiling."""
+    asyncio.run(
+        assert_loop_stays_responsive(
+            op,
+            ratio_budget=ratio_budget,
+            samples=samples,
+            abs_ceiling_s=ceiling_s,
+            subject=subject,
         )
-        return
-    # Tier 2 (the starvation excuse): the ratio-missed windows are judged by
-    # the loop thread's own scheduler account (the process-CPU fallback when
-    # the kernel does not expose it) -- the GIL blocks the thread, the
-    # runner's starvation leaves it runnable.
-    strikes = [sample for sample in ratio_strikes if not _gap_was_starved(sample)]
-    if not strikes:
-        print(
-            f"{subject} missed the heartbeat budgets in every one of {samples} "
-            "samples, but every missed window carries the runner's starvation "
-            "signature -- the runner starved the loop thread while the ticks "
-            "went missing ("
-            + "; ".join(
-                f"worst {worst * 1000:.1f}ms of a {wall * 1000:.0f}ms operation, "
-                f"the runqueue wait {gap_wait * 1000:.0f}ms, the process burned "
-                f"{gap_cpu * 1000:.0f}ms of CPU"
-                for worst, wall, gap_cpu, _share, gap_wait in ratio_strikes
-            )
-            + "): excused as runner saturation, not a loop-blocking regression "
-            "(tests/loop_harness.py, _gap_was_starved)"
-        )
-        return
-    # Tier 3 (the control): the surviving GIL-signature strikes are judged
-    # relative to the idle-loop control sampled in the same run -- the
-    # wakeup tail reaches every thread under saturation, and only a box
-    # whose idle loop holds the ping floor can convict.
-    if _excusable_under_control(subject, strikes):
-        return
-    detail = "; ".join(
-        f"worst {worst * 1000:.1f}ms of a {wall * 1000:.0f}ms operation "
-        f"({(worst / wall if wall else 0):.0%}, the runqueue wait "
-        f"{gap_wait * 1000:.0f}ms, the process burned {gap_cpu * 1000:.0f}ms "
-        f"of CPU, over "
-        f"{' and '.join(_both_budget_misses(worst, wall, ratio_budget, ceiling_s))})"
-        for worst, wall, gap_cpu, _share, gap_wait in strikes
-    )
-    raise AssertionError(
-        f"{subject} missed the heartbeat budgets in every one of {samples} "
-        f"samples ({detail}): the py.detach release is not freeing the loop, "
-        "or the return marshalling regressed out of its band "
-        "(tests/test_gil_release.py)"
     )
 
 

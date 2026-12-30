@@ -2724,7 +2724,7 @@ class TestDocumentStructure:
         payload under the GIL, so the timed worker call collects each
         returned report and the ``entries_truncated`` check runs after
         ``asyncio.run(...)``."""
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         path = tmp_path / "structure_cells.xlsx"
         # 1 sheet header + 1 tab + 199,998 cells == MAX_STRUCTURE_ENTRIES (200,000).
@@ -2736,7 +2736,7 @@ class TestDocumentStructure:
             reports.append(document_structure(str(path)))
 
         asyncio.run(
-            _assert_loop_stays_responsive(
+            assert_loop_stays_responsive(
                 lambda: asyncio.to_thread(op),
             )
         )

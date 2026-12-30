@@ -365,7 +365,7 @@ def test_main_content_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     """The main-content filter, preflight, and article extraction run in the
     detached native pass, so a to_thread wrap keeps a 10ms heartbeat alive
     through a document-scale page."""
-    from test_gil_release import _assert_loop_stays_responsive
+    from loop_harness import assert_loop_stays_responsive
 
     paragraph = (
         "<p>The harbor ferry leaves the north pier every hour and returns with "
@@ -384,7 +384,7 @@ def test_main_content_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
             assert result.title == "Harbor Ferry Schedule"
             assert "harbor ferry leaves" in result.markdown
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 class TestMainContentSyncAsyncParity:

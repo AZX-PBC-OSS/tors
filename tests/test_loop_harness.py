@@ -3,10 +3,10 @@ discipline): every helper in tests/loop_harness.py must FAIL on a
 deliberately dirty op, so a future refactor of the harness cannot silently
 disarm the cells that lean on it.
 
-- ``assert_heartbeat_clean`` red side: a GIL-held whole-text C call
-  (``re.sub`` over a large string, the suite's documented red side) blocks
-  the loop for its whole duration, reads ratio ~1.0, and must fail the
-  assert in every sample.
+- ``assert_loop_stays_responsive`` / ``assert_heartbeat_clean`` red side:
+  a GIL-held whole-text C call (``re.sub`` over a large string, the suite's
+  documented red side) blocks the loop for its whole duration, reads ratio
+  ~1.0, and must fail the assert in every sample.
 - ``assert_bounded`` red side: a deliberately slow op (a sleep-injected
   call, the scratch-copy regression injection) blows the ceiling in every
   sample and must fail; the same op with the sleep removed passes, proving
@@ -17,12 +17,13 @@ disarm the cells that lean on it.
 - ``min_thread_cpu_ms``: descheduled wall time must not move the reading,
   while four times the on-CPU work must, so the primitive cannot silently
   degrade into a wall measurement.
-- The all-samples-dirty verdict's starvation discriminator
-  (``_gap_was_starved``, the 2026-10 CI flake class): a window the loop
+- The all-samples-dirty verdict's tiers: a window that held its ratio
+  budget and missed only the ceiling is a wall pin; a window the loop
   thread spent runnable-but-unrun (runner starvation) is excused; a window
-  it spent futex-blocked while the worker burned the CPU (the GIL) still
-  fails; the surviving GIL-signature windows are convicted only when the
-  idle-loop control (tier 3) stays free. All branches pinned below.
+  it spent futex-blocked while the worker burned the CPU (the GIL) is
+  convicted through the advisory-band magnitude gate or the idle-loop
+  control; ceiling-only cells disable the saturation excuse; all branches
+  are pinned below through the public verdict entry points.
 """
 
 from __future__ import annotations
@@ -38,11 +39,12 @@ import pytest
 import loop_harness
 import tors  # noqa: F401 -- the harness's subjects are tors ops in the real cells
 from loop_harness import (
-    _CONTROL_WINDOW_S,
+    CONTROL_WINDOW_S,
     assert_bounded,
     assert_grows_within,
     assert_growth_within,
     assert_heartbeat_clean,
+    assert_loop_stays_responsive,
     first_clean,
     first_clean_ratio,
     gap_and_wall,
@@ -69,9 +71,46 @@ class _FakeClock:
         return self.cpu
 
 
+class _CannedMeasurement:
+    """A canned measurement boundary: the first ``samples`` calls return the
+    subject's account tuple, and later calls are the idle-loop control's."""
+
+    def __init__(
+        self,
+        strike: tuple[float, float, float, float, float],
+        *,
+        samples: int,
+        control_gap: float,
+    ) -> None:
+        self.strike = strike
+        self.samples = samples
+        self.control_gap = control_gap
+        self.subject_calls = 0
+        self.control_calls = 0
+
+    async def __call__(self, op: Callable[[], object]) -> tuple[float, float, float, float, float]:
+        if self.subject_calls < self.samples:
+            self.subject_calls += 1
+            return self.strike
+        self.control_calls += 1
+        return (self.control_gap, CONTROL_WINDOW_S, 0.0, 0.0, 0.0)
+
+
+def _patch_canned_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+    strike: tuple[float, float, float, float, float],
+    *,
+    samples: int,
+    control_gap: float = 0.011,
+) -> _CannedMeasurement:
+    measurement = _CannedMeasurement(strike, samples=samples, control_gap=control_gap)
+    monkeypatch.setattr(loop_harness, "gap_and_wall_during", measurement)
+    return measurement
+
+
 @pytest.mark.timing
 def test_heartbeat_measurement_sees_a_gil_held_pass() -> None:
-    """Red side: a pure-Python CPU loop in a thread holds the GIL; the
+    """Red side: a whole-text C call in a thread holds the GIL; the
     heartbeat must see it (measured: worst gap ~= the whole wall, ratio
     ~1.0, every sample -- the loop thread cannot tick while the C call
     holds the GIL, a guarantee of Python's GIL semantics, not of load) --
@@ -218,12 +257,8 @@ def test_heartbeat_verdict_excuses_a_starved_block_and_keeps_the_gil_teeth() -> 
 
 
 def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeypatch) -> None:
-    """Tier 3's own pin (the x20-under-load finding: the heartbeat thread's
-    wakeup tail reaches every thread under saturation, so GIL-signature
-    windows -- ticks missing while the worker burns CPU -- are also produced
-    by plain scheduler starvation, including in the no-ratio cells): the
-    GIL-signature strikes are convicted only on a box whose idle-loop
-    control stays free.
+    """The idle-loop control's own pin: GIL-signature windows are convicted
+    only on a box whose idle-loop control stays free.
 
     green (the control loses): three GIL-signature windows (ratio ~1.0, burn
     at the process's own rate) whose idle-loop control cannot beat the
@@ -235,29 +270,19 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
     the ping floor -- the control stays free while the subject's windows
     went tick-less and CPU-burning, the combination only a GIL hold
     produces, and the verdict must fail loudly."""
-    calls: list[object] = []
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.5, 0.5, 0.45, 0.95, 0.0), samples=3, control_gap=0.6
+    )
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
+    assert measurement.subject_calls == 3
+    assert measurement.control_calls == 1
 
-    def fake_control_loses(op: Callable[[], object]) -> tuple[float, float, float, float, float]:
-        calls.append(op)
-        if len(calls) <= 3:
-            return (0.5, 0.5, 0.45, 0.95, 0.0)  # ratio ~1.0, burn at the process's own rate
-        return (0.6, _CONTROL_WINDOW_S, 0.0, 0.0, 0.0)  # the control: the idle loop can't tick
-
-    monkeypatch.setattr(loop_harness, "gap_and_wall", fake_control_loses)
-    assert_heartbeat_clean(lambda: None, samples=3)
-    assert len(calls) == 4, calls  # three subject samples + the one control window
-
-    calls.clear()
-
-    def fake_control_free(op: Callable[[], object]) -> tuple[float, float, float, float, float]:
-        calls.append(op)
-        if len(calls) <= 3:
-            return (0.5, 0.5, 0.45, 0.95, 0.0)
-        return (0.011, _CONTROL_WINDOW_S, 0.0, 0.0, 0.0)  # the control holds the ping floor
-
-    monkeypatch.setattr(loop_harness, "gap_and_wall", fake_control_free)
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.5, 0.5, 0.45, 0.95, 0.0), samples=3, control_gap=0.011
+    )
     with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
-        assert_heartbeat_clean(lambda: None, samples=3)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
+    assert measurement.control_calls == 1
 
 
 def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_the_teeth(
@@ -265,50 +290,236 @@ def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_t
 ) -> None:
     """The no-runqueue-account fallback's saturation floor: a GIL-signature
     window in the contention band (ratio 0.56) measured while the box left
-    the process under ``_SATURATED_CPU_SHARE`` of a core is excused as
+    the process under ``SATURATED_CPU_SHARE`` of a core is excused as
     runner CPU starvation; the same window with a full core still convicts
     against a free control; and a whole-wall hold (ratio 0.90) still
     convicts even on a saturated box."""
-    monkeypatch.setattr(
-        loop_harness,
-        "gap_and_wall",
-        lambda op: (0.058, 0.104, 0.020, 0.40, -1.0),
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.058, 0.104, 0.020, 0.40, -1.0), samples=2
     )
-    assert_heartbeat_clean(lambda: None, samples=2)
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+    assert measurement.control_calls == 0
 
-    monkeypatch.setattr(
-        loop_harness,
-        "gap_and_wall",
-        lambda op: (0.058, 0.104, 0.050, 0.95, -1.0),
-    )
-    monkeypatch.setattr(loop_harness, "_idle_loop_control_gap", lambda: 0.011)
-    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
-        assert_heartbeat_clean(lambda: None, samples=2)
-
-    monkeypatch.setattr(
-        loop_harness,
-        "gap_and_wall",
-        lambda op: (0.450, 0.500, 0.180, 0.40, -1.0),
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.058, 0.104, 0.050, 0.95, -1.0), samples=2
     )
     with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
-        assert_heartbeat_clean(lambda: None, samples=2)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+    assert measurement.control_calls == 1
+
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.450, 0.500, 0.180, 0.40, -1.0), samples=2
+    )
+    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+    assert measurement.control_calls == 1
 
 
-def test_ceiling_only_opt_out_keeps_runqueue_excuse_without_saturation_excuse() -> None:
+def test_ceiling_only_opt_out_keeps_runqueue_excuse_without_saturation_excuse(
+    monkeypatch,
+) -> None:
     """The shared starvation arbiter's ceiling-only policy: a no-schedstat
     window in the processor contention band is excused as runner CPU
-    starvation by default, but ceiling-only cells pass
-    ``allow_saturation_excuse=False`` because their magnitude gate, not a
-    ratio band, is the detach check. The loop thread's own runqueue account
-    still excuses a runnable-but-unrun window under that opt-out."""
-    saturation_window = (0.058, 0.104, 0.020, 0.40, -1.0)
-    assert loop_harness._gap_was_starved(saturation_window)
-    assert not loop_harness._gap_was_starved(
-        saturation_window, allow_saturation_excuse=False
+    starvation for a ratio cell, but ceiling-only cells disable that
+    saturation excuse because their magnitude gate, not a ratio band, is the
+    detach check. The loop thread's own runqueue account still excuses a
+    runnable-but-unrun window under that opt-out."""
+    saturation_window = (0.110, 0.190, 0.050, 0.40, -1.0)
+    measurement = _patch_canned_measurement(monkeypatch, saturation_window, samples=2)
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0), ratio_budget=0.50, samples=2
+        )
+    )
+    assert measurement.control_calls == 0
+
+    measurement = _patch_canned_measurement(monkeypatch, saturation_window, samples=2)
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0), ratio_budget=None, samples=2
+            )
+        )
+    assert measurement.control_calls == 0
+
+    runqueue_window = (0.110, 0.190, 0.010, 0.95, 0.045)
+    measurement = _patch_canned_measurement(monkeypatch, runqueue_window, samples=2)
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0), ratio_budget=None, samples=2
+        )
+    )
+    assert measurement.control_calls == 0
+
+
+def test_all_samples_dirty_verdict_excuses_wall_pins_and_starvation(monkeypatch) -> None:
+    """Tier 1 and tier 2 deterministic pins: a window that held its ratio
+    budget and missed only the ceiling is a wall pin, and a tick-less window
+    whose loop thread was runqueue-starved or whose process burned no CPU
+    carries the runner's signature. Both are excused without consulting the
+    idle-loop control."""
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.12, 2.0, 0.01, 0.01, 0.0), samples=2
+    )
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+    assert measurement.control_calls == 0
+
+    for strike in (
+        (0.5, 0.5, 0.05, 0.95, 0.3),
+        (0.5, 0.5, 0.0, 0.0, 0.0),
+    ):
+        measurement = _patch_canned_measurement(monkeypatch, strike, samples=2)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+        assert measurement.control_calls == 0
+
+
+def test_ceiling_only_cells_keep_their_magnitude_gate_on_saturated_hosts(
+    monkeypatch,
+) -> None:
+    """A ceiling-only cell must not turn a partial GIL hold into runner
+    starvation merely because the host is saturated: its magnitude gate is
+    the detach check, so the contention-band excuse belongs to ratio cells."""
+    for control_gap in (0.011, 0.50):
+        measurement = _patch_canned_measurement(
+            monkeypatch,
+            (0.110, 0.190, 0.050, 0.40, -1.0),
+            samples=2,
+            control_gap=control_gap,
+        )
+        with pytest.raises(AssertionError, match="magnitude bound"):
+            asyncio.run(
+                assert_loop_stays_responsive(
+                    lambda: asyncio.sleep(0), ratio_budget=None, samples=2
+                )
+            )
+        assert measurement.control_calls == 0
+
+
+def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
+    monkeypatch,
+) -> None:
+    """The advisory-band magnitude gate's own pin, with canned samples: an
+    unconditional verdict would excuse GIL-signature strikes in advisory
+    cells, so a fully-lost detach on a ceiling-only member
+    (``chunk_text``, 437-477ms blocked, ratio 1.00, every sample, ~40x the
+    cell's 10-13ms band) passed. The gate closes it; these canned samples
+    pin both directions without re-measuring.
+
+    red (the lost-detach shape): a no-ratio cell whose by-design band is the
+    13.1ms floor: whole-wall GIL-signature strikes sit ~33x past the 4x-band
+    gap bound and must raise, budget level notwithstanding.
+
+    green (the stretched band): a no-ratio cell with a big by-design band
+    (50ms): a 150ms GIL-signature strike is 3x the band, inside the 4x
+    bound, so the advisory excuse applies.
+
+    red (the ratio axis): a 0.90-budget plain-``Vec`` list cell (band ratio
+    0.80, gap top 174.7ms): a strike at ratio 0.95 is past max(0.90, 1.15 x
+    0.80) = 0.92 and raises even though its gap is inside the gap bound.
+
+    green (the ratio axis, in-band): the same dense-class cell with the
+    strike at ratio 0.915, inside the (0.90, 0.92) window the bound keeps
+    open, is excused as the band stretching."""
+
+    def set_case(
+        strike: tuple[float, float, float, float, float], *, control_gap: float = 0.011
+    ) -> _CannedMeasurement:
+        return _patch_canned_measurement(
+            monkeypatch, strike, samples=3, control_gap=control_gap
+        )
+
+    set_case((0.437, 0.45, 0.43, 0.95, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0), ratio_budget=None, band_top_s=0.0131
+            )
+        )
+
+    set_case((0.150, 0.40, 0.13, 0.90, 0.0))
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0), ratio_budget=None, band_top_s=0.050
+        )
     )
 
-    runqueue_window = (0.058, 0.104, 0.010, 0.95, 0.040)
-    assert loop_harness._gap_was_starved(runqueue_window, allow_saturation_excuse=False)
+    set_case((0.190, 0.20, 0.18, 0.95, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.90,
+                band_top_s=0.1747,
+                band_ratio_top=0.80,
+            )
+        )
+
+    set_case((0.183, 0.20, 0.17, 0.95, 0.0))
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.90,
+            band_top_s=0.1747,
+            band_ratio_top=0.80,
+        )
+    )
+
+    measurement = set_case((0.4036, 0.4911, 0.0427, 0.145, -1.0))
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.80,
+            band_top_s=0.0284,
+            band_ratio_top=0.74,
+        )
+    )
+    assert measurement.control_calls == 0
+
+    measurement = set_case((0.4036, 0.4911, 0.35, 0.85, -1.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+    assert measurement.control_calls == 0
+
+    set_case((0.4036, 0.4911, 0.42, 0.95, -1.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+
+    measurement = set_case((0.484, 0.4911, 0.071, 0.145, -1.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+    assert measurement.control_calls == 1
+
+    measurement = set_case((0.484, 0.4911, 0.071, 0.145, -1.0), control_gap=0.50)
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.80,
+            band_top_s=0.0284,
+            band_ratio_top=0.74,
+        )
+    )
+    assert measurement.control_calls == 1
 
 
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:

@@ -26,7 +26,7 @@ inside a binary blob. The corpus document (``documents.generate_pdf()``) adds
 a FlateDecode + WinAnsi non-ASCII case the hand-built fixtures don't cover.
 
 GIL band (measured on the dev box, ambient load noted per cell,
-the corrected ``_gap_and_wall_during`` harness, 5 samples):
+the corrected ``gap_and_wall_during`` harness, 5 samples):
 
 - ``pdf_extract`` over a ~470KB single-page document (6,000 lines): walls
   130-160ms, worst gaps 10.7-13.9ms (ratio 0.07-0.10): the 10ms ping floor
@@ -54,7 +54,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from test_gil_release import _assert_loop_stays_responsive
 
 from documents import (
     PDF_TEXT,
@@ -109,6 +108,7 @@ from documents import (
     pdf_wrapped_table_page_text,
     script_letters,
 )
+from loop_harness import assert_loop_stays_responsive
 from tors.documents import (
     page_geometry,
     page_layout,
@@ -653,7 +653,7 @@ class TestPdfPageMarkdown:
 
         path = _write(tmp_path, "big.pdf", _big_pdf(6000))
         asyncio.run(
-            _assert_loop_stays_responsive(lambda: asyncio.to_thread(pdf_page_markdown, path))
+            assert_loop_stays_responsive(lambda: asyncio.to_thread(pdf_page_markdown, path))
         )
 
 
@@ -827,7 +827,7 @@ class TestPdfPageText:
         import asyncio
 
         path = _write(tmp_path, "big.pdf", _big_pdf(6000))
-        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(pdf_page_text, path)))
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(pdf_page_text, path)))
 
 
 def _two_column_visual_text() -> str:
@@ -1650,7 +1650,7 @@ def test_pdf_extract_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
         pdf_extract(path)
 
     asyncio.run(
-        _assert_loop_stays_responsive(lambda: asyncio.to_thread(op)),
+        assert_loop_stays_responsive(lambda: asyncio.to_thread(op)),
     )
 
 

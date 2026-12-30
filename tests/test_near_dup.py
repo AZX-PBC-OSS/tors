@@ -1842,7 +1842,7 @@ class TestGilHeartbeat:
     def test_aio_dedup_near_dup_keeps_the_loop_responsive(self) -> None:
         corpus = [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(8_000)]
 
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         async def run() -> None:
             # The shared verdict machinery, not a bare ratio band: the pass
@@ -1851,7 +1851,7 @@ class TestGilHeartbeat:
             # (measured 2929ms of 3166ms here, once), which the machinery's
             # runqueue-wait account separates from a lost detach — the bare
             # band this replaced convicted that starvation as a regression.
-            await _assert_loop_stays_responsive(
+            await assert_loop_stays_responsive(
                 lambda: tors.aio.dedup_near_dup(corpus, threshold=0.9, method="simhash")
             )
 
@@ -1865,13 +1865,13 @@ class TestGilHeartbeat:
         text_a = ("the quarterly oil sample interval for field outages " * 32_000).strip()
         text_b = text_a.replace("quarterly", "QUARTERLY", 1)
 
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         async def run() -> None:
             # Same machinery port as the dedup cell above: the starvation
             # excuse is the point — a shingle pass is GIL-free, and a loaded
             # runner's scheduling of the heartbeat thread is not evidence.
-            await _assert_loop_stays_responsive(
+            await assert_loop_stays_responsive(
                 lambda: tors.aio.shingle_jaccard(text_a, text_b)
             )
 
@@ -1911,7 +1911,7 @@ class TestGilHeartbeat:
             # loaded CI runners, an 11ms gap against a 19ms wall on the dev
             # box, the process burning 2x the gap on the detached cores).
             # A saturated box cannot judge a loop-latency pin (the machinery
-            # says so itself: test_gil_release's control arbitration), and
+            # says so itself: loop_harness's control arbitration), and
             # no wall-ratio band separates starvation from a lost detach
             # here — a lost detach's longest stall (~the largest op's wall)
             # lands inside the starved band. The detach contract for these
