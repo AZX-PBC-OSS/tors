@@ -8985,8 +8985,10 @@ a hard mismatch of unit cost `1.0`.
   `token_threshold=1.0`.
 - Transient per-call memory holds `O(m + n)` interned token IDs, the `O(m)`
   rolling DP columns, and when `token_threshold < 1.0`, one prepared pattern per
-  unique query token, the optional up-to-256 KiB flat pair table, and a lazy
-  per-column `Vec<char>` only when a query token exceeds 64 characters.
+  unique query token (its characters plus, for the 1..=64-character Myers range,
+  a 128-entry `u64` ASCII lookup table of about 1 KiB or a sparse non-ASCII
+  fallback), the optional up-to-256 KiB flat pair table, and a lazy per-column
+  `Vec<char>` only when a query token exceeds 64 characters.
 - `include_ops=True` adds a bounded global traceback over the selected span
   (whose length is at most `2 * m - 1`, independent of `n`). If the traceback
   would require more than `4,194,304` cells (4 MiB), the call refuses before

@@ -3,8 +3,8 @@
 Every measurement below names its workload, and derived memory envelopes name
 their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
 `tests/grounding_alloc_scaling.rs`, `tests/gfm_strip_alloc_scaling.rs`,
-`tests/chunk_truncate_alloc_scaling.rs`, `tests/redaction_alloc_scaling.rs`,
-`tests/scrub_folded_scaling.rs`,
+`tests/chunk_truncate_alloc_scaling.rs`, `tests/text_utils_alloc_scaling.rs`,
+`tests/redaction_alloc_scaling.rs`, `tests/scrub_folded_scaling.rs`,
 `tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
 `tests/test_performance.py`, `tests/test_scaling_pins.py`,
 `tests/test_scrub_folded_scaling.py`, and the bench scripts in `tools/`
@@ -152,9 +152,11 @@ algorithmic properties rather than wall-clock measurements:
 - Transient per-call memory holds the `O(m + n)` interned token id vectors
   (`usize` per token), the `O(m)` rolling DP columns, and when
   `token_threshold < 1.0`, one deduplicated `PreparedPattern` per unique query
-  token, the optional up-to-256 KiB flat pair table, and a lazy per-column
-  `Vec<char>` (4 bytes per character) only when a query token exceeds 64
-  characters and enters banded DP.
+  token (its characters plus, for the 1..=64-character Myers range, a
+  128-entry `u64` ASCII lookup table of about 1 KiB or a sparse non-ASCII
+  fallback), the optional up-to-256 KiB flat pair table, and a lazy
+  per-column `Vec<char>` (4 bytes per character) only when a query token
+  exceeds 64 characters and enters banded DP.
 - The opt-in Stage 2 traceback is bounded by `MAX_TRACE_CELLS = 4_194_304` cells
   (4 MiB) for the selected span. That span is at most `2m - 1` tokens, so the
   matrix grows with query length only, never haystack length; a request above
