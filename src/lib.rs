@@ -660,6 +660,7 @@
     feature = "search",
     feature = "normalize",
     feature = "chunk",
+    feature = "fuzzy",
     feature = "json",
     feature = "retrieval"
 ))]

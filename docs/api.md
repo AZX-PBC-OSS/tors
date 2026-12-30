@@ -8048,15 +8048,19 @@ def truncate_to_bounds(
 Truncates `text` to at most `max_chars` codepoints, releasing the GIL across
 the native work, cutting at the last word (default), sentence
 (`boundary="sentence"`), or extended grapheme-cluster (`boundary="grapheme"`)
-boundary at or before `max_chars`. `"grapheme"` and `"word"` stop once the
-budget is exceeded (`O(max_chars)` prefix work on `"grapheme"` and pure-ASCII
-`"word"`); `"sentence"` skips segmentation on terminator-free ASCII prefixes
-and otherwise delegates to `unicode-segmentation`'s forward UAX #29 sentence
-iterator stopping past `max_chars` (linear on normal prose, though a
-terminator-bearing prefix or sentence extending past the limit can scan
-further, inheriting upstream SB8's quadratic scan on pathological long
-space/close runs after `.` / `ATerm`). The result never exceeds `max_chars`
-codepoints:
+boundary at or before `max_chars`. `"grapheme"`, `"word"`, and `"sentence"`
+stop once the budget is exceeded (`O(max_chars)` prefix work on `"grapheme"`
+and pure-ASCII `"word"`). `"word"` reads at most two non-WB4 codepoints of
+right context, so an Extend/Format/ZWJ run at the cut can extend that
+lookahead. `"sentence"` skips segmentation on terminator-free
+ASCII prefixes and otherwise segments a bounded slice ending at the first
+character past the last in-budget cluster boundary, so an unterminated tail
+is not scanned to find the first segment end (within that slice it still
+inherits upstream SB8's quadratic scan on pathological long space/close runs
+after `.` / `ATerm`); only SB8's right-context check after an `ATerm` can look
+past the slice, stopping at the first lowercase or blocker character (a long
+run of SB8-neutral characters there is still scanned). The result never
+exceeds `max_chars` codepoints:
 
 - **`"word"` and `"sentence"`** compose `word_bounds`/`sentence_bounds` (the
   crate's own UAX #29 segmentation) so `text[:max_chars]` never cuts a word or
@@ -8129,12 +8133,17 @@ sequences, and regional-indicator flag pairs stay whole or are dropped. Cluster
 safety covers the kept prefix in the original text; `ellipsis` is appended byte
 for byte without normalization or re-segmentation, so a bare combining mark or
 ZWJ can join the final kept cluster rather than standing alone. The caller owns
-the marker's shape. `"grapheme"` and pure-ASCII `"word"` stop
-once the byte budget is exceeded; `"sentence"` skips segmentation on
-terminator-free ASCII prefixes and otherwise delegates to
-`unicode-segmentation`'s forward UAX #29 sentence iterator (linear on normal
-prose, inheriting upstream SB8's quadratic scan on pathological long
-space/close runs after `.` / `ATerm`).
+the marker's shape. `"grapheme"`, `"word"`, and `"sentence"` stop once the
+byte budget is exceeded (`O(budget)` prefix work on `"grapheme"` and
+pure-ASCII `"word"`). `"word"` reads at most two non-WB4 codepoints of right
+context, so an Extend/Format/ZWJ run at the cut can extend that lookahead.
+`"sentence"` skips segmentation on terminator-free ASCII
+prefixes and otherwise segments a bounded slice ending at the first character
+past the last in-budget cluster boundary (within that slice it still inherits
+upstream SB8's quadratic scan on pathological long space/close runs after
+`.` / `ATerm`); only SB8's right-context check after an `ATerm` can look past
+the slice, stopping at the first lowercase or blocker character (a long run of
+SB8-neutral characters there is still scanned).
 
 `tors.truncate_to_bytes(s, n, boundary, ellipsis) is s` exactly when
 `utf8_byte_len(s) <= n` (the `Cow` identity convention: zero allocation, zero
@@ -8310,8 +8319,9 @@ discretionary escape hatch `diff_opcodes`'s `deadline_ms` already has, checked a
 diff, coarse and refinement alike: `TimeoutError`
 on expiry naming the elapsed cost and the deadline, a positive-finite-or-`None`
 precondition validated before any work runs. Even a single very large window's own
-Myers search is itself deadline-bounded (`similar`'s `capture_diff_slices_deadline`),
-so one pathological window cannot blow through the budget uninterrupted between checks.
+Myers search is itself deadline-bounded (the op-vector-free counting spine over
+`similar`'s `diff_slices_deadline`), so one pathological window cannot blow through
+the budget uninterrupted between checks.
 
 An empty `claim` is vacuously grounded in anything on both paths. `threshold` must be
 in `[0.0, 1.0]`.
@@ -8723,11 +8733,11 @@ builder, releasing the GIL roughly every 7 ms on large reports.
 **Async**: `await tors.aio.grounding_report(...)` runs this under
 `asyncio.to_thread` (see [Async use](async.md)). The report's cost is
 linear in (sentences x sources) highlight passes (each bounded by the
-family's query cap and the 400-char budget, the source re-tokenized per
-pair), milliseconds at page scale and hundreds of milliseconds at
-document scale, so the hop is noise on document-scale inputs; a
-one-sentence text is a microsecond pass, prefer the sync spelling
-there.
+family's query cap and the 400-char budget; each source is prepared and
+tokenized once per report and reused across pairs), milliseconds at page
+scale and hundreds of milliseconds at document scale, so the hop is noise
+on document-scale inputs; a one-sentence text is a microsecond pass,
+prefer the sync spelling there.
 
 ## `tors.similarity_ratio` / `tors.get_close_matches`
 
@@ -8976,8 +8986,10 @@ a hard mismatch of unit cost `1.0`.
   `token_threshold=1.0`.
 - Transient per-call memory holds `O(m + n)` interned token IDs, the `O(m)`
   rolling DP columns, and when `token_threshold < 1.0`, one prepared pattern per
-  unique query token, the optional up-to-256 KiB flat pair table, and a lazy
-  per-column `Vec<char>` only when a query token exceeds 64 characters.
+  unique query token (its characters plus, for the 1..=64-character Myers range,
+  a 128-entry `u64` ASCII lookup table of about 1 KiB or a sparse non-ASCII
+  fallback), the optional up-to-256 KiB flat pair table, and a lazy per-column
+  `Vec<char>` only when a query token exceeds 64 characters.
 - `include_ops=True` adds a bounded global traceback over the selected span
   (whose length is at most `2 * m - 1`, independent of `n`). If the traceback
   would require more than `4,194,304` cells (4 MiB), the call refuses before

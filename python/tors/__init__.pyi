@@ -2286,11 +2286,17 @@ def truncate_to_bounds(
 # ellipsis is appended byte for byte without normalization or re-segmentation,
 # so a bare combining mark or ZWJ can join the final kept cluster rather than
 # standing alone. The caller owns the marker's shape.
-# "grapheme" and pure-ASCII "word" stop once the byte budget is exceeded;
-# "sentence" skips segmentation on terminator-free ASCII prefixes and
-# otherwise delegates to unicode-segmentation's forward UAX #29 sentence
-# iterator (linear on normal prose, inheriting upstream SB8's quadratic scan
-# on pathological long space/close runs after "." / ATerm).
+# "grapheme", "word", and "sentence" stop once the byte budget is exceeded
+# (O(budget) prefix work on "grapheme" and pure-ASCII "word"). "word" reads
+# at most two non-WB4 codepoints of right context, so an Extend/Format/ZWJ run
+# at the cut can extend that lookahead. "sentence"
+# skips segmentation on terminator-free ASCII prefixes and otherwise segments
+# a bounded slice ending at the first character past the last in-budget
+# cluster boundary (within that slice it still inherits upstream SB8's
+# quadratic scan on pathological long space/close runs after "." / ATerm);
+# only SB8's right-context check after an ATerm can look past the slice,
+# stopping at the first lowercase or blocker character (a long run of
+# SB8-neutral characters there is still scanned).
 # tors.truncate_to_bytes(s, n, boundary, ellipsis) is s exactly when
 # utf8_byte_len(s) <= n, so the identity fast path does not trigger on
 # non-ASCII text whose UTF-8 encoding exceeds n even when its codepoint count

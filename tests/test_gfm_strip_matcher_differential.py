@@ -516,11 +516,18 @@ n = int(sys.argv[1])
 line = "".join(("`" * k + "x") for k in range(1, n))
 expected = line + "\n"
 html = b"<html><body><p>" + line.encode() + b"</p></body></html>"
-t0 = time.perf_counter()
-_fmt, text = to_text(data=html, format="html")
-elapsed = time.perf_counter() - t0
-assert text == expected, f"the strip changed bytes: got {text[:60]!r}"
-print(f"n={n} elapsed={elapsed:.4f}s outlen={len(text)}")
+# Min-of-5 batches in one warm child: batching gives the smallest sizes
+# enough work per draw, while the fastest batch approximates uncontended
+# cost. Nine-decimal output keeps sub-millisecond per-call costs intact.
+best = float("inf")
+for _ in range(5):
+    t0 = time.perf_counter()
+    for _ in range(64):
+        _fmt, text = to_text(data=html, format="html")
+        assert text == expected, f"the strip changed bytes: got {text[:60]!r}"
+    elapsed = (time.perf_counter() - t0) / 64
+    best = min(best, elapsed)
+print(f"n={n} elapsed={best:.9f}s outlen={len(text)}")
 """
 
 

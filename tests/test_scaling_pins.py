@@ -4268,6 +4268,118 @@ class TestGroundingBatchScaling:
             unit="ms CPU",
         )
 
+    @pytest.mark.timing
+    def test_capped_text_tokenization_does_not_walk_the_unread_tail(self) -> None:
+        """A non-matching query makes `highlight` tokenize the text at the
+        16,384-token cap and return before lazy sentence segmentation, so
+        this cell times tokenization alone. The small fixture is ~2x the cap
+        and the large one ~64x (a 32x input span): capped work is constant,
+        measured 0.92-1.05x over ten pairs. A regression that keeps walking
+        the unread tail while suppressing emission and folding scales with
+        the input: the capped pass's common tokenize/fold cost shrinks the
+        observed ratio below the raw 32x span, to ~12.7-13.2x (Latin) and
+        ~24.9-26.2x (CJK). The 3.0x gate keeps ~3x headroom over the measured
+        band and stays far below those lost-cap ratios; caller thread CPU
+        and `first_clean_ratio` keep the ratio load-robust."""
+        max_text_tokens = 16_384
+        gate = 3.0
+        fixtures = []
+        for label, unit in (("latin", "word "), ("cjk", "日本語 ")):
+            small = unit * (2 * max_text_tokens + 7)
+            large = unit * (64 * max_text_tokens + 7)
+            for text in (small, large):
+                out = tors.highlight("needle", text, max_snippets=1, max_chars=400)
+                assert out == {"snippets": [], "score": 0.0}, f"{label}: fixture must not match"
+            fixtures.append((small, large))
+
+        def measure() -> list[float]:
+            cpus: list[float] = []
+            for small, large in fixtures:
+                cpus.extend(
+                    min_thread_cpu_pair_ms(
+                        lambda text=small: tors.highlight(
+                            "needle", text, max_snippets=1, max_chars=400
+                        ),
+                        lambda text=large: tors.highlight(
+                            "needle", text, max_snippets=1, max_chars=400
+                        ),
+                    )
+                )
+            return cpus
+
+        def check(cpus: Sequence[float]) -> None:
+            small, large = cpus
+            assert large < gate * small, (
+                f"capped text tokenization scanned the unread tail: "
+                f"{small:.3f}ms -> {large:.3f}ms CPU "
+                f"({large / small:.2f}x, allowed {gate:.1f}x)"
+            )
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the capped grounding text tokenizer",
+            unit="ms CPU",
+        )
+
+    @pytest.mark.timing
+    def test_capped_query_tokenization_does_not_walk_the_unread_tail(self) -> None:
+        """The query cap is independent of the text cap: small (~2x) and
+        large (~64x) over-cap Latin and CJK queries score the same tiny text
+        through `ground_sentences`, so the text side is constant and caller
+        thread CPU times query tokenization. Capped work is constant, measured
+        0.92-1.05x over ten pairs. A regression that keeps walking the unread
+        query tail while suppressing emission and folding scales with the
+        query: the common capped tokenize/fold cost shrinks the observed ratio
+        below the raw 32x span, to ~12.0-13.1x (Latin) and ~23.3-23.5x (CJK).
+        The 3.0x gate keeps ~3x headroom over the measured band and stays far
+        below those lost-cap ratios; caller thread CPU and `first_clean_ratio`
+        keep the ratio load-robust."""
+        max_query_tokens = 128
+        gate = 3.0
+        fixtures = []
+        for label, unit, text in (
+            ("latin", "alpha ", "alpha alpha"),
+            ("cjk", "日本語 ", "日本語"),
+        ):
+            small = unit * (2 * max_query_tokens + 3)
+            large = unit * (64 * max_query_tokens + 3)
+            small_out = tors.ground_sentences(text, small)
+            large_out = tors.ground_sentences(text, large)
+            assert small_out == large_out, f"{label}: capped query output changed"
+            assert small_out["sentences"] and small_out["score"] > 0.0, (
+                f"{label}: fixture must score"
+            )
+            fixtures.append((text, small, large))
+
+        def measure() -> list[float]:
+            cpus: list[float] = []
+            for text, small, large in fixtures:
+                cpus.extend(
+                    min_thread_cpu_pair_ms(
+                        lambda query=small, text=text: tors.ground_sentences(text, query),
+                        lambda query=large, text=text: tors.ground_sentences(text, query),
+                    )
+                )
+            return cpus
+
+        def check(cpus: Sequence[float]) -> None:
+            small, large = cpus
+            assert large < gate * small, (
+                f"capped query tokenization scanned the unread tail: "
+                f"{small:.3f}ms -> {large:.3f}ms CPU "
+                f"({large / small:.2f}x, allowed {gate:.1f}x)"
+            )
+
+        first_clean_ratio(
+            measure,
+            check,
+            samples=3,
+            label="the capped grounding query tokenizer",
+            unit="ms CPU",
+        )
+
 
 # --- dedup_near_dup: the documented pair-sweep cost class -------------------------
 #
@@ -5288,6 +5400,82 @@ class TestFoldScaling:
 
 
 class TestTruncatePrefixScaling:
+    @pytest.mark.timing
+    def test_non_ascii_word_tail_stays_outside_a_small_prefix_budget(self) -> None:
+        """A long non-ASCII word must not make word segmentation scan the tail."""
+        small_text = "é" * 4096
+        large_text = "é" * (4 * _MIB)
+
+        for text in (small_text, large_text):
+            assert tors.truncate_to_bounds(text, 64, "word") == "é" * 64
+            assert tors.truncate_to_bytes(text, 128, "word") == "é" * 64
+
+        def measure() -> tuple[float, float]:
+            return min_thread_cpu_pair_ms(
+                lambda: tors.truncate_to_bounds(small_text, 64, "word"),
+                lambda: tors.truncate_to_bounds(large_text, 64, "word"),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large < 8 * small, (
+                f"small-budget word truncation scanned the non-ASCII tail: "
+                f"{small:.3f}ms -> {large:.3f}ms CPU"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the non-ASCII word prefix bound")
+
+    @pytest.mark.timing
+    def test_non_aterm_sentence_break_does_not_trigger_sb8_tail_lookahead(self) -> None:
+        """An STerm break is final without SB8 right-context resolution,
+        even when an unterminated neutral tail extends beyond the budget."""
+        small_text = "a!" + "#" * 4094
+        large_text = "a!" + "#" * (4 * _MIB - 2)
+
+        for text in (small_text, large_text):
+            assert tors.truncate_to_bounds(text, 64, "sentence") == "a!"
+            assert tors.truncate_to_bytes(text, 64, "sentence") == "a!"
+
+        def measure() -> tuple[float, float]:
+            return min_thread_cpu_pair_ms(
+                lambda: tors.truncate_to_bounds(small_text, 64, "sentence"),
+                lambda: tors.truncate_to_bounds(large_text, 64, "sentence"),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large < 8 * small, (
+                f"STerm truncation scanned SB8-neutral tail: {small:.3f}ms -> {large:.3f}ms CPU"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the STerm prefix bound")
+
+    @pytest.mark.timing
+    def test_unterminated_sentence_tail_stays_outside_a_small_prefix_budget(self) -> None:
+        """A terminator inside a tiny budget must not make sentence segmentation
+        scan an unterminated multi-megabyte tail before reporting the first segment."""
+        small_text = "a." + "b" * 4094
+        large_text = "a." + "b" * (4 * _MIB - 2)
+
+        for text in (small_text, large_text):
+            assert tors.truncate_to_bounds(text, 2, "sentence") == "a."
+            assert tors.truncate_to_bytes(text, 2, "sentence") == "a."
+
+        def measure() -> tuple[float, float]:
+            return min_thread_cpu_pair_ms(
+                lambda: tors.truncate_to_bounds(small_text, 2, "sentence"),
+                lambda: tors.truncate_to_bounds(large_text, 2, "sentence"),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
+            assert large < 8 * small, (
+                f"small-budget sentence truncation scanned the tail: "
+                f"{small:.3f}ms -> {large:.3f}ms CPU"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the sentence prefix bound")
+
     @pytest.mark.timing
     def test_zero_prefix_budget_avoids_proportional_word_segmentation(self) -> None:
         """A zero total budget and an exact-fit marker both leave no prefix

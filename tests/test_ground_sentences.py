@@ -42,7 +42,7 @@ from hypothesis import strategies as st
 from test_gil_release import _assert_loop_stays_responsive, _gap_and_wall_during
 
 import tors
-from loop_harness import _gap_was_starved, assert_bounded, first_clean
+from loop_harness import _gap_was_starved, assert_bounded, first_clean, min_thread_cpu_ms
 from tors import ground_sentences, sentence_bounds
 
 # Arbitrary Unicode for the offset round-trip property: the property must
@@ -623,22 +623,64 @@ class TestGilRelease:
 
     @pytest.mark.timing
     @pytest.mark.parametrize(
-        ("units", "ratio_budget"),
+        ("units", "calls", "ratio_budget"),
         [
-            # ~1 MiB (~40-45ms wall): the 10ms heartbeat cadence plus the
-            # O(24k) dict marshalling residue structurally reads ~28-35% of
-            # the wall (same 0.60 sub-50ms-wall budget precedent as
-            # test_finalize prose-12MiB and test_scrub_pii 12MiB in
-            # tests/test_gil_release.py); a lost detach holds ~100% and
-            # still fails loudly, and the 100ms ceiling holds ~6x over it.
-            (24_000, 0.60),
-            (96_000, 0.30),  # ~4 MiB (~158ms wall; 12-19% measured)
-            (212_000, 0.30),  # ~9.5 MiB (~348ms wall; 12-13% measured)
+            # ~1 MiB (four back-to-back calls, ~50ms wall): after the
+            # grounding fast paths a single 24k call is ~12-24ms, below the
+            # 10ms heartbeat cadence's resolving power (the cadence floor
+            # alone reads ~60-110% of that wall, so the cell can no longer
+            # discriminate a lost detach under load). Four back-to-back
+            # calls restore ~50ms wall; the capped measured ratio is ~0.25
+            # against this 0.60 budget (~2.4x headroom), and the measured
+            # lost-detach mutation reads ~0.71-0.74, well above the budget
+            # and clear of the ~0.25 capped band.
+            (24_000, 4, 0.60),
+            # ~4 MiB (~50-60ms wall after the grounding fast paths): the
+            # native pass shrank ~3x while the O(96k) dict marshalling
+            # residue stayed put, so the residue is now structurally ~half
+            # the call (measured GIL-signature ratios 0.38-0.53; the loaded
+            # windows that read higher carry the runner's starvation
+            # signature, gap CPU near zero, and are not evidence). 0.70
+            # sits ~1.3x above the worst measured ratio and ~30% below the
+            # ~1.0 a detach regression shows (the same derivation shape as
+            # _CONTENT_HASH_RATIO_BUDGET in tests/test_gil_release.py); a
+            # lost detach still fails loudly on the ratio axis.
+            (96_000, 1, 0.70),
+            # ~9.5 MiB (~100-130ms wall after the grounding fast paths): the
+            # same residue economics as the 96k cell -- the native pass
+            # shrank ~3x while the O(212k) dict marshalling stayed ~30-45ms,
+            # so the residue is structurally ~25-42% of the call (measured
+            # GIL-signature ratios 0.25-0.42, gap CPU at the process's own
+            # share). 0.60 sits ~1.4x above the worst measured ratio and
+            # ~40% below the ~1.0 a detach regression shows; it stays under
+            # _ADVISORY_RATIO_BUDGET so the control arbitration keeps its
+            # teeth.
+            (212_000, 1, 0.60),
         ],
         ids=["24000", "96000", "212000"],
     )
-    def test_ground_sentences_heartbeat_at_hostile_sizes(self, units, ratio_budget):
+    def test_ground_sentences_heartbeat_at_hostile_sizes(
+        self, units, calls, ratio_budget
+    ):
+        """The detach claim at hostile sentence counts: the heartbeat sees
+        the call's O(sentences) marshalling residue, and a lost detach fails
+        loudly.
+
+        The 24k cell runs four back-to-back calls in its worker because a
+        single ~1 MiB call is now ~12-24ms after the grounding fast paths,
+        below the 10ms heartbeat cadence's resolving power: the cadence
+        floor alone reads ~60-110% of that wall and cannot discriminate a
+        lost detach under load. Four calls restore ~50ms wall, where the
+        capped ratio measures ~0.25 against the 0.60 budget: the budget
+        sits ~2.4x above the capped band, while the measured lost-detach
+        mutation reads ~0.71-0.74 and fails well above it.
+        """
         big = _unit(units)
+
+        def run_calls() -> None:
+            for _ in range(calls):
+                tors.ground_sentences(big, "torque spec")
+
         # Detached pass + documented O(sentences) marshalling residue: the
         # shared verdict machinery (this file's local fork retired — it was
         # the machinery MINUS the tier-1/2/3 excuses, so a starvation
@@ -648,7 +690,7 @@ class TestGilRelease:
         # printed record; a lost detach fails through every tier.
         asyncio.run(
             _assert_loop_stays_responsive(
-                lambda: asyncio.to_thread(tors.ground_sentences, big, "torque spec"),
+                lambda: asyncio.to_thread(run_calls),
                 ratio_budget=ratio_budget,
             )
         )
@@ -706,24 +748,24 @@ class TestGilRelease:
         first_clean(measure, check, samples=3, label="the coverage held-time flatness pair")
 
     @pytest.mark.timing
-    def test_tiny_text_huge_query_heartbeat(self):
+    def test_huge_query_costs_what_a_tiny_query_costs(self):
+        # The former heartbeat cell asserted a 10 MiB query would not hold
+        # the GIL. The query tokenization cap (MAX_QUERY_TOKENS) removed
+        # the hazard outright: segmentation stops at 128 tokens, the call
+        # walls at microseconds, and no heartbeat ratio is judgeable at
+        # that wall. The pin is the cap's observable effect end to end: a
+        # ~10 MiB query costs what a one-word query costs. Before the cap
+        # stopped early, the huge query paid a full 10 MiB segmentation
+        # pass, thousands of times the tiny query's thread CPU.
         huge_query = "torque spec " * 900_000  # ~10 MiB query, tiny text
 
-        def measure() -> tuple[float, float]:
-            return asyncio.run(
-                _gap_and_wall(
-                    lambda: asyncio.to_thread(tors.ground_sentences, "tiny text here.", huge_query)
-                )
-            )
-
-        def check(measured: tuple[float, float]) -> None:
-            worst, wall = measured
-            assert worst < 0.25 and worst < 0.5 * wall, measured
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean over the heartbeat budgets; one starved
-        # sample retries, a held pass dirties every sample.
-        first_clean(measure, check, samples=3, label="the tiny-text huge-query heartbeat")
+        huge_ms = min_thread_cpu_ms(
+            tors.ground_sentences, "tiny text here.", huge_query, samples=5
+        )
+        tiny_ms = min_thread_cpu_ms(
+            tors.ground_sentences, "tiny text here.", "torque spec", samples=5
+        )
+        assert huge_ms < 100.0 * tiny_ms, (tiny_ms, huge_ms)
 
 
 # ---------------------------------------------------------------------------

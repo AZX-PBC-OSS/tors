@@ -60,8 +60,10 @@
 //! is deterministic and prefers the shortest span at equal cost. The DP state
 //! is O(m), independent of the haystack length. Transient per-call memory
 //! additionally holds the interned id vectors (one `usize` per token), and
-//! when `token_threshold < 1.0`, one prepared pattern per unique query token,
-//! an optional flat per-call pair table (up to 65,536 `u32` entries / 256 KiB)
+//! when `token_threshold < 1.0`, one prepared pattern per unique query token
+//! (its characters plus, for the 1..=64-character Myers range, a 128-entry
+//! ASCII `u64` lookup table or a sparse non-ASCII fallback), an optional flat
+//! per-call pair table (up to 65,536 `u32` entries / 256 KiB)
 //! when tokens repeat, and a lazy per-column `Vec<char>` (4 bytes per
 //! character) only when a query token exceeds 64 characters and enters banded
 //! DP.

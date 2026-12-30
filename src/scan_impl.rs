@@ -53,7 +53,7 @@
 //! both internal and both unfactorable into this shape:
 //! `json_repair::parser`'s `skip_to_character` is char-unit and
 //! cursor-relative (and telemetry-coupled, via `note_scan_distance`), and
-//! `gfm_strip_impl`'s `find_unescaped_bracket_close` walks a char slice
+//! `gfm_strip_impl`'s `match_delimiters_into` walks a char slice
 //! against a precomputed escaped-at table. A fresh byte-level core over
 //! arbitrary (haystack, needle) pairs is smaller than an abstraction that
 //! would span those two, and it serves the general case.

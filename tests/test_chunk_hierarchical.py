@@ -636,7 +636,7 @@ class TestGraphemeSafety:
         # content, so correctness wins over the budget: the whole cluster
         # comes back as one oversized chunk rather than being split; the
         # same documented exception chunk_text's own hard-cut fallback has
-        # (both share grapheme_safe_hard_cut).
+        # (both share GraphemeIndex::hard_cut).
         chunks = chunk_hierarchical("0ำ", 1)
         assert chunks == [(0, 2)]
 
@@ -665,7 +665,7 @@ _TEXT = st.text(
 @settings(max_examples=200)
 def test_no_chunk_exceeds_max_chars_default_hierarchy(text: str, max_chars: int) -> None:
     # The one documented exception (shared with chunk_text via the same
-    # grapheme_safe_hard_cut): a single grapheme cluster wider than the
+    # grapheme-safe hard-cut rule): a single grapheme cluster wider than the
     # whole remaining budget is kept whole rather than split, so that one
     # chunk is allowed past max_chars. A chunk exceeding the budget is only
     # valid when it is exactly one grapheme cluster.

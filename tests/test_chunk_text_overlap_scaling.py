@@ -8,11 +8,10 @@ The shape that went quadratic: on ``"\\n" * n`` every newline is its own
 word segment, so the snap target ``chunk_end - overlap`` lands one
 codepoint past the current window's start and ``start`` advances one
 cluster per iteration, ~n windows. Each window's cut ends on a
-trailing-whitespace run the trim then walked back cluster by cluster
-(the ``trimmed_end`` walk in ``src/chunk_impl.rs``), O(the run behind the
-window) per window: O(n^2) overall. The trim is now a precomputed
-per-cluster prefix lookup (``grapheme_boundary_whitespace``'s
-``last_non_ws_end``, one O(1) lookup per cut), so the whole call is the
+trailing-whitespace run the trim then walked back cluster by cluster,
+O(the run behind the window) per window: O(n^2) overall. The trim is now
+a streaming scan (``TrimTracker`` in ``src/chunk_impl.rs``) advancing once
+over monotonically non-decreasing raw cuts, so the whole call is the
 segmentation walk plus O(n log n) window arithmetic, the same class the
 zero-overlap partition already pays.
 
@@ -230,7 +229,7 @@ def test_whitespace_run_overlap_windows_are_exact_at_pin_size() -> None:
     enough to read whole, the overlap-heavy whitespace run is the full
     ladder of m+1 windows, (i, i + m) for every i, with the final window
     running to the text's end. The trim rewrite is output-identical to the
-    walk-back it replaced (pinned exhaustively Rust-side, prefix against
+    walk-back it replaced (pinned exhaustively Rust-side, tracker against
     walk-back over every span); this anchors the same guarantee at the
     Python boundary, on the exact shape the scaling cells time."""
     n, m = 40, 20

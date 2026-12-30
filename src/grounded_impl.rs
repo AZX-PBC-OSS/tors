@@ -54,8 +54,9 @@
 //! whole scan on top of that, the same discretionary escape hatch
 //! `diff_opcodes` already has for adversarial input: checked after every
 //! window diff, coarse and refinement alike (a window's own Myers search
-//! is itself deadline-bounded via `similar`'s `capture_diff_slices_deadline`,
-//! so even one huge window cannot blow through the budget uninterrupted).
+//! is itself deadline-bounded through `diff_impl`'s op-vector-free counting
+//! spine over `similar`'s `diff_slices_deadline`, so even one huge window
+//! cannot blow through the budget uninterrupted).
 //! An exact-containment floor runs first: when `source` contains `claim`
 //! answer is `true` before any windowing or deadline setup, so a claim
 //! present verbatim is always grounded regardless of window alignment or
@@ -171,9 +172,9 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use memchr::memmem;
-use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 
 use crate::deadline_impl::{budget_from_ms, elapsed_exceeds};
+use crate::diff_impl::matched_chars_slices;
 
 /// Refinement candidates: the highest-scoring coarse windows that the
 /// refinement pass may re-scan. Constant, so the refinement's worst-case
@@ -226,25 +227,21 @@ pub fn is_grounded_exact(claim: &str, source: &str) -> bool {
 /// `M`: the total matched-char length across every `Equal` op of a diff of
 /// two char slices, `similar`'s Myers engine under `deadline` (an absolute
 /// instant, `None` = unbounded for this window: the caller still enforces
-/// the overall budget between windows). `M` is always VALID — the equal ops
-/// spell a common subsequence, so `M <= LCS(a, b)` — and it is MAXIMAL
-/// (`M == LCS(a, b)` exactly, the minimal-edit-script consequence) whenever
-/// the bounded search completes; on hard inputs past the heuristic's limits
-/// (large, low-anchor-density slices) the bounded middle-snake search can
-/// accept a good non-minimal split and undercount, so `M` can come out
-/// below the true LCS. See `src/diff_impl.rs`'s module docs for exactly
-/// what the engine does and does not guarantee — every consumer of this
-/// number (the `similarity_ratio` scalar, the fuzzy ground verdict) is
-/// documented and tested against that bounded contract, not against
-/// exact-LCS maximality.
+/// the overall budget between windows). The count rides `diff_impl`'s shared
+/// op-vector-free `CountEqualHook` / `diff_slices_deadline` spine rather
+/// than materializing a `Vec<DiffOp>` per window. `M` is always VALID: the
+/// equal ops spell a common subsequence, so `M <= LCS(a, b)`; and it is
+/// MAXIMAL (`M == LCS(a, b)` exactly, the minimal-edit-script consequence)
+/// whenever the bounded search completes; on hard inputs past the
+/// heuristic's limits (large, low-anchor-density slices) the bounded
+/// middle-snake search can accept a good non-minimal split and undercount,
+/// so `M` can come out below the true LCS. See `src/diff_impl.rs`'s module
+/// docs for exactly what the engine does and does not guarantee: every
+/// consumer of this number (the `similarity_ratio` scalar, the fuzzy ground
+/// verdict) is documented and tested against that bounded contract, not
+/// against exact-LCS maximality.
 fn matched_len(a: &[char], b: &[char], deadline: Option<Instant>) -> usize {
-    capture_diff_slices_deadline(Algorithm::Myers, a, b, deadline)
-        .into_iter()
-        .map(|op| match op {
-            DiffOp::Equal { len, .. } => len,
-            _ => 0,
-        })
-        .sum()
+    matched_chars_slices(a, b, deadline)
 }
 
 /// The difflib `2*M/T` ratio (`T` = the combined length of both slices)
@@ -599,32 +596,47 @@ pub fn grounding_coverage(source: &str, text: &str) -> f64 {
     }
     let s_norms = crate::grounding_impl::normalized_tokens(source);
     let t_norms = crate::grounding_impl::normalized_tokens(text);
-    if s_norms.is_empty() || t_norms.is_empty() {
+    grounding_coverage_from_norms(&s_norms, &t_norms)
+}
+
+/// The coverage core over already-prepared token norms: `source_norms` is the
+/// coverage target (the stream whose length normalizes the recall),
+/// `text_norms` the candidate stream. `pub(crate)` so the grounding report
+/// reuses its prepared source streams instead of re-tokenizing newline-joined
+/// sources and the whole text. Accepts any `AsRef<str>` norm slice so both
+/// owned `String` streams and borrowed `&str` views feed the same interning
+/// and DP path.
+///
+/// Intern both streams into one shared vocabulary of u32 ids: the DP's
+/// per-cell compare becomes a machine-word compare (the two-document worst
+/// case is ~10^8 cells; a String compare per cell would roughly double it).
+/// Equal normalized forms get equal ids, the fold/NFC equivalence the
+/// tokenizer defines. A nested fn, not a closure, so the key lifetime unifies
+/// across the two calls (the map borrows from BOTH norm streams, each
+/// outliving it).
+pub(crate) fn grounding_coverage_from_norms<S: AsRef<str>, T: AsRef<str>>(
+    source_norms: &[S],
+    text_norms: &[T],
+) -> f64 {
+    if source_norms.is_empty() || text_norms.is_empty() {
         return 0.0;
     }
-    // Intern both streams into one shared vocabulary of u32 ids: the DP's
-    // per-cell compare becomes a machine-word compare (the two-document
-    // worst case is ~10^8 cells; a String compare per cell would roughly
-    // double it). Equal normalized forms get equal ids, the fold/NFC
-    // equivalence the tokenizer defines. A nested fn, not a closure, so
-    // the key lifetime unifies across the two calls (the map borrows from
-    // BOTH norm streams, each outliving it).
-    fn intern<'a>(
+    fn intern<'a, N: AsRef<str>>(
         vocab: &mut std::collections::HashMap<&'a str, u32>,
-        norms: &'a [String],
+        norms: &'a [N],
     ) -> Vec<u32> {
         norms
             .iter()
             .map(|n| {
                 let next = vocab.len() as u32;
-                *vocab.entry(n.as_str()).or_insert(next)
+                *vocab.entry(n.as_ref()).or_insert(next)
             })
             .collect()
     }
     let mut vocab: std::collections::HashMap<&str, u32> =
-        std::collections::HashMap::with_capacity(s_norms.len() + t_norms.len());
-    let s_ids = intern(&mut vocab, &s_norms);
-    let t_ids = intern(&mut vocab, &t_norms);
+        std::collections::HashMap::with_capacity(source_norms.len() + text_norms.len());
+    let s_ids = intern(&mut vocab, source_norms);
+    let t_ids = intern(&mut vocab, text_norms);
     // The rows iterate the SHORTER stream and the fill's width is the
     // LONGER one: the four reused row buffers are then O(max(|S|, |T|))
     // (≤ ~512 KiB at the 16384-token cap) beside the min-sized shaping
@@ -1387,6 +1399,60 @@ mod tests {
         };
         assert_eq!(is_grounded_fuzzy(claim, &build(63), 0.85, None), Ok(true));
         assert_eq!(is_grounded_fuzzy(claim, &build(64), 0.85, None), Ok(false));
+    }
+
+    #[test]
+    fn matched_len_matches_the_capture_equal_sum_across_inputs_and_deadlines() {
+        // The op-vector-free counting spine must match the capture spelling's
+        // equal-op sum exactly, on ASCII, Unicode, identical/empty, and
+        // non-minimal shapes, with no deadline, a generous deadline, and an
+        // already-expired deadline (similar's approximation fallback).
+        fn capture_m(a: &[char], b: &[char], deadline: Option<Instant>) -> usize {
+            similar::capture_diff_slices_deadline(similar::Algorithm::Myers, a, b, deadline)
+                .into_iter()
+                .map(|op| match op {
+                    similar::DiffOp::Equal { len, .. } => len,
+                    _ => 0,
+                })
+                .sum()
+        }
+        let pairs = [
+            ("", ""),
+            ("abc", "abc"),
+            ("the quick brown fox", "the quick brawn fox"),
+            ("café über naïve", "cafe uber naive"),
+            ("日本語のテキスト", "日本語のテキスト"),
+            ("x ¸.À y", "x ¸.À z"),
+            ("abababababab", "babababababa"),
+            ("ppp", "pwpp"),
+        ];
+        let now = Instant::now();
+        let generous = now
+            .checked_add(std::time::Duration::from_secs(60))
+            .expect("an instant 60s ahead is representable");
+        let expired = now
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("an instant a second ago is representable");
+        for (a, b) in pairs {
+            let a_chars: Vec<char> = a.chars().collect();
+            let b_chars: Vec<char> = b.chars().collect();
+            for deadline in [None, Some(generous), Some(expired)] {
+                assert_eq!(
+                    matched_len(&a_chars, &b_chars, deadline),
+                    capture_m(&a_chars, &b_chars, deadline),
+                    "a={a:?} b={b:?} deadline={deadline:?}"
+                );
+            }
+        }
+        let hard: Vec<char> = "abc".repeat(2_000).chars().collect();
+        let permuted: Vec<char> = hard.iter().rev().copied().collect();
+        for deadline in [None, Some(generous), Some(expired)] {
+            assert_eq!(
+                matched_len(&hard, &permuted, deadline),
+                capture_m(&hard, &permuted, deadline),
+                "hard pair deadline={deadline:?}"
+            );
+        }
     }
 
     // --- grounding_coverage: the recall twin's unit pins ----------------

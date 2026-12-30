@@ -50,9 +50,9 @@ transitively pulls regex); `random` enables
 rand/rand_chacha/rand_core/uuid; `hashing` enables hmac/md-5/sha1/sha2/const-hex/
 rs_merkle; `json` enables jsonschema/serde_json/jiff/regex/ryu-js/sha2/const-hex/
 memchr and depends on `fuzzy`; `diff` enables memchr/similar; `grounding` enables
-similar/memchr/unicode-normalization/unicode-segmentation; `normalize` enables
-memchr/sha2/const-hex and depends on `fold`; `chunk` enables fastcdc/memchr/
-unicode-segmentation; `retrieval` enables rust-stemmers/twox-hash/
+similar/memchr/unicode-normalization/unicode-segmentation and depends on `diff`;
+`normalize` enables memchr/sha2/const-hex and depends on `fold`; `chunk` enables
+fastcdc/memchr/unicode-segmentation; `retrieval` enables rust-stemmers/twox-hash/
 unicode-normalization/unicode-segmentation; `chunk-quality` depends on
 `grounding` and `retrieval`; `python` enables pyo3; and `documents` enables the
 four third-party format engines plus the main-content extractor `legible`, the

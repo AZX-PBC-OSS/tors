@@ -1133,9 +1133,9 @@ pub enum OverlapBoundary {
 /// raw cut) that has an in-budget candidate, falling back to progressively
 /// finer levels only when a coarser one has none over the current window.
 /// The one exception, the same rule `crate::chunk_impl::chunk_text`
-/// applies via its own `grapheme_safe_hard_cut` (replicated here against
-/// the `GraphemeIndex` bitmap and differential-pinned against the
-/// original in the tests): a single grapheme cluster wider than the
+/// applies through the shared `GraphemeIndex::hard_cut` rule (the same one
+/// `chunk_impl` uses, differential-pinned in the tests against the test-only
+/// Vec-grid oracle): a single grapheme cluster wider than the
 /// whole remaining budget (e.g. an oversized ZWJ emoji chain) is kept
 /// whole rather than split, so that one chunk can exceed `max_chars`:
 /// this never affects ordinary text (no cluster is more than a handful of
@@ -1569,12 +1569,11 @@ mod tests {
     // The differential oracle below is a straightforward reference
     // implementation, which is why the tests module re-imports the three
     // spellings the production code no longer uses: the `Vec<char>` collect's
-    // total, the `grapheme_boundary_chars` + `HashSet<usize>` filter, and
-    // `grapheme_safe_hard_cut` over the usize grid.
+    // total, the `grapheme_boundary_chars` + `HashSet<usize>` filter, and the
+    // Vec-grid hard-cut oracle.
     use std::collections::HashSet;
 
-    use crate::chunk_impl::grapheme_safe_hard_cut;
-    use crate::truncate_impl::grapheme_boundary_chars;
+    use crate::truncate_impl::{grapheme_boundary_chars, grapheme_safe_hard_cut};
 
     /// The tests module's grapheme-default spelling: the historical
     /// four-argument shape with `overlap_boundary = Grapheme` (the shadowing
@@ -1738,7 +1737,7 @@ mod tests {
     /// Straightforward reference implementation kept as the differential
     /// oracle for the bitmap/lazy production code: whole-text `Vec<char>`
     /// collect, unconditional `grapheme_boundary_chars` + `HashSet<usize>`
-    /// filter over every level, `grapheme_safe_hard_cut` over the usize grid,
+    /// filter over every level, the Vec-grid hard-cut oracle,
     /// and `partition_point` overlap snap, compared against production over
     /// a corpus × budget × overlap × hierarchy sweep below. Both sides mirror
     /// the same semantics in lockstep: the decline-the-snap lookahead in the
@@ -4177,7 +4176,7 @@ mod tests {
     #[test]
     fn a_single_cluster_wider_than_the_budget_is_kept_whole_rather_than_split() {
         // The same pathological case chunk_text documents via the shared
-        // grapheme_safe_hard_cut: the entire input is one grapheme cluster
+        // hard-cut rule: the entire input is one grapheme cluster
         // (2 codepoints) but max_chars=1 can't fit it. Correctness wins
         // over the budget: the whole cluster comes back as one (oversized)
         // chunk rather than splitting it.

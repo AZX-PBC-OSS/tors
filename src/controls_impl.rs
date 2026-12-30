@@ -651,6 +651,24 @@ mod tests {
     }
 
     #[test]
+    fn nonprintable_drops_exactly_the_non_printable_ascii_scalars() {
+        for cp in 0u8..=0x7f {
+            let c = char::from(cp);
+            let text = c.to_string();
+            let expected = if matches!(c, ' '..='~') {
+                text
+            } else {
+                " ".to_string()
+            };
+            assert_eq!(
+                owned_nonprintable(&c.to_string()),
+                expected,
+                "{c:?} U+{cp:04X}"
+            );
+        }
+    }
+
+    #[test]
     fn nonprintable_identity_is_borrowed_when_all_printable() {
         let text = "plain printable text \u{1f600}";
         assert!(matches!(

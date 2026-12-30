@@ -415,7 +415,12 @@ pub(crate) fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-#[cfg(any(feature = "chunk", feature = "chunk-quality"))]
+#[cfg(any(
+    feature = "chunk",
+    feature = "chunk-quality",
+    feature = "fuzzy",
+    feature = "json"
+))]
 #[inline]
 pub(crate) fn count_utf8_chars(text: &str) -> usize {
     text.as_bytes()
@@ -431,7 +436,12 @@ pub(crate) fn count_utf8_chars(text: &str) -> usize {
 /// (`0b10xxxxxx`), so counting non-continuation bytes is counting
 /// codepoints. The allocation-free spelling of `text.chars().count()`'s
 /// answer used by the chunkers and their grapheme indices.
-#[cfg(any(feature = "chunk", feature = "chunk-quality"))]
+#[cfg(any(
+    feature = "chunk",
+    feature = "chunk-quality",
+    feature = "fuzzy",
+    feature = "json"
+))]
 pub(crate) fn char_count(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
