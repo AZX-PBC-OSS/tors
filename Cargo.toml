@@ -639,8 +639,8 @@ strsim = "0.11.1"
 # /O and /U values the parser must authenticate against. `md-5` is also a
 # normal dependency (the `hash_impl` surface, behind `hashing`, which `full`
 # includes), but the documents test lane runs without `full`, so the oracle is
-# declared as what
-# it is here rather than inflating the `documents` library graph with it.
+# declared as what it is here rather than inflating the `documents` library
+# graph with it.
 md-5 = { version = "0.11", default-features = false }
 # The random bench's uuid4 comparator only: `Uuid::new_v4()` (the crate's
 # own getrandom-per-call rng path — verified in its source; the
@@ -665,9 +665,8 @@ serde_json = "1.0.157"
 # The document_images bench's data-URL fixture encoder: already locked as the
 # optional `base64` dependency owned by `encoding` (part of `full`), but the
 # documents-only bench compiles without `full`, so this host-only dev edge
-# reuses the same locked
-# crate instead of hand-rolling an encoder in the bench fixtures. `--locked`
-# resolves the same existing package.
+# reuses the same locked crate instead of hand-rolling an encoder in the bench
+# fixtures. `--locked` resolves the same existing package.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The model-free redaction property suite (`tests/scrub_properties.rs`):
 # `default-features = false, features = ["std"]` keeps the host-only edge off
