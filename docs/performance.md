@@ -619,8 +619,21 @@ sits at the ~1 ms thread-hop boundary, which is why `tors.aio.highlight`
 exists.
 
 `tests/grounding_alloc_scaling.rs` pins the bounded-work guarantees with
-thread-local allocation accounting: tokenization stops segmenting and folding
-at `MAX_TEXT_TOKENS` and `MAX_QUERY_TOKENS` for Latin and CJK inputs, fuzzy
+thread-local allocation accounting: tokenization makes no further allocations
+past `MAX_TEXT_TOKENS` and `MAX_QUERY_TOKENS` for Latin and CJK inputs, fuzzy
 window matching does not materialize a `DiffOp` vector per window, and the
 grounding report's optional query path reuses the prepared text and sentence
 spans without a second tokenization.
+
+The allocation ledger cannot distinguish stopping from scanning a tail that
+produces no tokens: tokenization yields borrowed slices and the per-segment
+scans allocate nothing, so a regression that keeps walking the unread tail
+while suppressing emission and folding would keep the same allocation counts.
+Complementary thread-CPU scaling cells in `tests/test_scaling_pins.py` cover
+that gap. For both Latin and CJK they compare inputs at roughly 2x and 64x
+`MAX_TEXT_TOKENS` (through a non-matching `highlight`, before lazy sentence
+segmentation) and queries at roughly 2x and 64x `MAX_QUERY_TOKENS` (through
+`ground_sentences`), with a 3.0x gate: capped work measures 0.92-1.05x across
+ten pairs, while walking the unread tail measures ~12-13x for Latin and
+~23-26x for CJK. `tests/test_ground_sentences.py` also pins a ~10 MiB Latin
+query against a tiny query through `ground_sentences`.
