@@ -38,7 +38,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean_ratio, gap_and_wall_during, min_wall_pair_ms
+from loop_harness import (
+    assert_linear_growth,
+    first_clean_ratio,
+    gap_and_wall_during,
+    min_thread_cpu_pair_ms,
+)
 from tors import mrr, ndcg_at_k, precision_at_k, rank_fuse, recall_at_k
 
 # Ids: arbitrary hashable text, CJK/emoji included (the fusion and the
@@ -1456,15 +1461,15 @@ def _assert_hostile_id_walk_within_bound(dict_ms: float, tors_ms: float) -> None
 
 def _hostile_id_pair(n: int) -> tuple[float, float]:
     """tors's walk and the interpreter's own dict over the same n hostile ids,
-    both measured over the SAME wall (the cheaper dict side repeated to
-    tors's span). A separately measured pair is duration-asymmetric: a
-    co-tenant stall on tors's longer draws read 8.35x (253.8ms vs the dict's
-    clean 30.4ms), against the steady ~2.0x band this shape holds when both
-    sides carry the same exposure (measured quiet: 7.0ms -> 14.0ms at n=600,
-    28.3ms -> 55.9ms at n=1200)."""
+    both measured over the same calling-thread CPU span (the cheaper dict
+    side repeated to tors's span). A separately measured pair is
+    duration-asymmetric: a co-tenant stall on tors's longer draws read 8.35x
+    (253.8ms vs the dict's clean 30.4ms), against the steady ~2.0x band this
+    shape holds when both sides carry the same exposure (measured quiet:
+    7.0ms -> 14.0ms at n=600, 28.3ms -> 55.9ms at n=1200)."""
     ids = [_Collide(i) for i in range(n)]
     rows = [[collide] for collide in ids]
-    return min_wall_pair_ms(
+    return min_thread_cpu_pair_ms(
         lambda: dict.fromkeys(ids),
         lambda: rank_fuse(rows),
     )
@@ -1487,9 +1492,9 @@ class TestPerfCliffs:
         # pressure) the 400k-list build read 121ms against its clean ~52ms
         # while the 100k build did not move -- a 12x "superlinear" reading
         # with no code change (the input-building seam
-        # ``tests/test_scaling_pins.py::_assert_linear_sweep`` documents). Load
-        # robustness (tests/loop_harness.py): equal-span sides plus
-        # ``first_clean_ratio`` over up to 3 windows.
+        # ``loop_harness.assert_linear_sweep`` documents). Load
+        # robustness (tests/loop_harness.py): equal-span thread-CPU sides
+        # plus ``first_clean_ratio`` over up to 3 windows.
         builders = (
             lambda n: [[f"d{i}"] for i in range(n)],
             lambda n: [[f"d{i}" for i in range(n)]],
@@ -1498,22 +1503,24 @@ class TestPerfCliffs:
         corpora = {n: [build(n) for build in builders] for n in (100_000, 400_000)}
 
         def measure() -> list[float]:
-            walls: list[float] = []
+            cpus: list[float] = []
             for small, large in zip(
                 corpora[100_000], corpora[400_000], strict=True
             ):
-                small_ms, large_ms = min_wall_pair_ms(
+                small_ms, large_ms = min_thread_cpu_pair_ms(
                     lambda small=small: rank_fuse(small),
                     lambda large=large: rank_fuse(large),
                 )
-                walls.extend([small_ms, large_ms])
-            return walls
+                cpus.extend([small_ms, large_ms])
+            return cpus
 
-        def check(walls: list[float]) -> None:
-            small, large = walls
-            assert large < 9.0 * small, (
-                f"{large:.2f}ms for 4x {small:.2f}ms ({large / small:.2f}x): "
-                "superlinear in the shape's axis"
+        def check(cpus: list[float]) -> None:
+            assert_linear_growth(
+                cpus[0],
+                cpus[1],
+                4,
+                3.0,
+                "the many-tiny-lists scaling pin",
             )
 
         first_clean_ratio(measure, check, samples=3, label="the many-tiny-lists scaling pin")
@@ -1986,6 +1993,9 @@ class TestAioContention:
 
             probe = asyncio.create_task(heartbeat())
             await asyncio.sleep(0)
+            # Loop responsiveness is a real-time concurrency property: the
+            # heartbeat runs while wall time passes, so this window stays on
+            # the wall clock rather than CPU time.
             started = time.monotonic()
             try:
                 results = await asyncio.gather(*[tors.aio.rank_fuse(lists) for _ in range(8)])

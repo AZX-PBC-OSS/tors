@@ -63,7 +63,7 @@ the contract is proven the ``find_patterns`` way: (a) structural validity
 over arbitrary generated inputs (a returned offset really holds the needle,
 behind an even run), (b) a brute-force pure-Python backward parity walk (the
 shared oracle, ``reference_find_unescaped`` in tests/reference.py — which is
-also the manual loop the wall cells race) over hypothesis-driven
+also the manual loop the CPU cells race) over hypothesis-driven
 backslash-dense alphabets and arbitrary bytes, and (c) golden rows with exact
 expected offsets, hand-computed, oracle-cross-checked so a wrong pin fails
 loudly instead of laundering itself into the suite.
@@ -83,13 +83,12 @@ core alone is the ``unescaped_scan`` group in ``benches/search.rs``.
 from __future__ import annotations
 
 import itertools
-import time
-from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from loop_harness import min_thread_cpu_ms
 from reference import (
     UNESCAPED_NEEDLE,
     corpus_utf8,
@@ -527,7 +526,7 @@ def test_every_needle_over_a_tiny_alphabet_matches_the_reference() -> None:
             )
 
 
-# --- Wall cells ----------------------------------------------------------------------
+# --- CPU cells ------------------------------------------------------------------------
 #
 # No stdlib spelling of the parity question exists (the gap is the feature),
 # so the racers are the two expressions a caller writes today, both
@@ -538,19 +537,6 @@ def test_every_needle_over_a_tiny_alphabet_matches_the_reference() -> None:
 # (``reference_find_unescaped``: find + count-backslashes-per-hit, the exact
 # hand-rolled algorithm this surface lifts out of one consumer's private
 # module). Ceiling ratios against the floor, win margins against the loop.
-
-
-def _min_wall_ms(op: Callable[[], object], samples: int = 3, warmup: int = 1) -> float:
-    """Min-of-``samples`` wall after ``warmup`` runs (the suite's shared
-    methodology)."""
-    for _ in range(warmup):
-        op()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.perf_counter()
-        op()
-        best = min(best, time.perf_counter() - started)
-    return best * 1000.0
 
 
 # The no-match cell's ceiling vs the bare prefilter: the measured direction
@@ -584,17 +570,17 @@ def test_no_match_scan_stays_within_the_bare_prefilter_band_at_12mib() -> None:
     (40ms)."""
     data = corpus_utf8("prose", 12 * _MIB)
     needle = UNESCAPED_NEEDLE
-    tors_ms = _min_wall_ms(lambda: find_unescaped(data, needle))
-    prefilter_ms = _min_wall_ms(lambda: needle in data)
+    tors_ms = min_thread_cpu_ms(lambda: find_unescaped(data, needle))
+    prefilter_ms = min_thread_cpu_ms(lambda: needle in data)
     assert tors_ms < _SCAN_VS_PREFILTER_CEILING * prefilter_ms, (
-        f"12 MiB no-match scan: tors {tors_ms:.1f}ms against an "
+        f"12 MiB no-match scan: tors {tors_ms:.1f}ms of CPU against an "
         f"{prefilter_ms:.1f}ms bare prefilter ({tors_ms / prefilter_ms:.0f}x); "
         "the scan left the substring-search class it shares with `in`"
     )
     assert tors_ms < _SCAN_12MIB_CEILING_MS, (
-        f"12 MiB no-match scan: tors took {tors_ms:.1f}ms, over the absolute "
-        f"band (ceiling {_SCAN_12MIB_CEILING_MS:.0f}ms); the scan regressed "
-        "out of its measured class"
+        f"12 MiB no-match scan: tors took {tors_ms:.1f}ms of CPU, over the "
+        f"absolute band (ceiling {_SCAN_12MIB_CEILING_MS:.0f}ms); the scan "
+        "regressed out of its measured class"
     )
 
 
@@ -629,17 +615,17 @@ def test_false_positive_scan_beats_the_manual_parity_loop_at_12mib() -> None:
     cost."""
     data = unescaped_false_positive(12 * _MIB)
     needle = UNESCAPED_NEEDLE
-    tors_ms = _min_wall_ms(lambda: find_unescaped(data, needle))
-    loop_ms = _min_wall_ms(lambda: reference_find_unescaped(data, needle))
+    tors_ms = min_thread_cpu_ms(lambda: find_unescaped(data, needle))
+    loop_ms = min_thread_cpu_ms(lambda: reference_find_unescaped(data, needle))
     assert tors_ms < _LOOP_WIN_MARGIN * loop_ms, (
-        f"12 MiB false-positive scan: tors {tors_ms:.1f}ms vs the manual "
+        f"12 MiB false-positive scan: tors {tors_ms:.1f}ms of CPU vs the manual "
         f"parity loop's {loop_ms:.1f}ms (ratio {tors_ms / loop_ms:.2f}): the "
         "native scan lost more than the tolerance margin to the hand-rolled "
         "expression it exists to replace"
     )
     assert tors_ms < _DENSE_12MIB_CEILING_MS, (
-        f"12 MiB false-positive scan: tors took {tors_ms:.1f}ms, over the "
-        f"absolute band (ceiling {_DENSE_12MIB_CEILING_MS:.0f}ms, ~5.7x "
-        "above the measured wall); the scan regressed out of its measured "
+        f"12 MiB false-positive scan: tors took {tors_ms:.1f}ms of CPU, over "
+        f"the absolute band (ceiling {_DENSE_12MIB_CEILING_MS:.0f}ms, ~5.7x "
+        "above the measured CPU); the scan regressed out of its measured "
         "class"
     )

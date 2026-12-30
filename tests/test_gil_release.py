@@ -4335,7 +4335,7 @@ def test_urllib_quote_and_unquote_red_sides_measured_value_parity_and_recorded()
 
 # The bulk wall race's tolerance margin: tors's measured wall (~65ms)
 # against difflib's (~3.4s) is a ratio of ~0.02, so 0.25 leaves >10x
-# headroom; the _DIFF_WALL_MARGIN precedent (the assertion pins the
+# headroom; the _DIFF_CPU_MARGIN precedent (the assertion pins the
 # quadratic-vs-native relationship, not a close race).
 _GCM_WALL_MARGIN = 0.25
 

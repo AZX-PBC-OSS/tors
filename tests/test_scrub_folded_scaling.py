@@ -7,38 +7,27 @@ thread's CPU time over the ``200 / 400 / 800 / 1600 / 3200`` repeat ladder (or
 the matching shape ladder), repeating the shorter side to match the longer
 side's CPU span so shared frequency/jitter effects inflate both sides together
 (``loop_harness.min_thread_cpu_pair_ms``), and judges each doubling through
-``loop_harness.first_clean_ratio`` against a ``<= 3.0x`` per-doubling linear
-bound. Every cell carries the ``timing`` marker so the dedicated CI lane runs
-it without exposing the fast matrix legs to load-sensitive ratios.
+``loop_harness.first_clean_ratio`` and ``loop_harness.assert_linear_growth``
+against a 3.0x per-doubling linear bound. Every cell carries the ``timing``
+marker so the dedicated CI lane runs it without exposing the fast matrix legs
+to load-sensitive ratios.
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Sequence
 
 import pytest
 
 import tors
-from loop_harness import first_clean_ratio, min_thread_cpu_pair_ms
+from loop_harness import (
+    LINEAR_GATE_PER_DOUBLING,
+    assert_linear_growth,
+    first_clean_ratio,
+    min_thread_cpu_pair_ms,
+)
 
-LINEAR_GATE_PER_DOUBLING = 3.0
 REPEAT_LADDER = (200, 400, 800, 1_600, 3_200)
-
-
-def _assert_linear_per_doubling(
-    small_ms: float,
-    large_ms: float,
-    factor: int,
-    gate: float,
-    label: str,
-) -> None:
-    allowed = gate ** math.log2(factor)
-    assert large_ms <= allowed * small_ms, (
-        f"{label}: cost grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a "
-        f"{factor}x input ({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x "
-        f"at {gate:.1f}x per doubling): the path grew superlinear in the input"
-    )
 
 
 def _assert_thread_cpu_ladder(
@@ -66,7 +55,7 @@ def _assert_thread_cpu_ladder(
         return readings
 
     def check(pair: Sequence[float]) -> None:
-        _assert_linear_per_doubling(
+        assert_linear_growth(
             pair[0],
             pair[1],
             2,

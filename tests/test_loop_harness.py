@@ -44,6 +44,7 @@ from loop_harness import (
     assert_grows_within,
     assert_growth_within,
     assert_heartbeat_clean,
+    assert_linear_growth,
     assert_loop_stays_responsive,
     first_clean,
     first_clean_ratio,
@@ -60,15 +61,16 @@ class _FakeClock:
     advance ``now``, so the timing arithmetic is verified without sleeps or
     runner load."""
 
-    def __init__(self) -> None:
+    def __init__(self, slowdown: float = 1.0) -> None:
         self.now = 0.0
         self.cpu = 0.0
+        self.slowdown = slowdown
 
     def monotonic(self) -> float:
-        return self.now
+        return self.now * self.slowdown
 
     def thread_time(self) -> float:
-        return self.cpu
+        return self.cpu * self.slowdown
 
 
 class _CannedMeasurement:
@@ -94,6 +96,54 @@ class _CannedMeasurement:
             return self.strike
         self.control_calls += 1
         return (self.control_gap, CONTROL_WINDOW_S, 0.0, 0.0, 0.0)
+
+
+def _span_ops(
+    clock: _FakeClock,
+    *,
+    field: str,
+    first_cost: float,
+    second_cost: float,
+    wall_drift: tuple[float, float] = (0.0, 0.0),
+) -> tuple[Callable[[], None], Callable[[], None], list[tuple[str, float]]]:
+    """Two ops that advance ``field`` by fixed costs and record the measured
+    span of each call as ``(side, span)``."""
+    events: list[tuple[str, float]] = []
+
+    def make(side: str, cost: float, drift: float) -> Callable[[], None]:
+        def op() -> None:
+            start = getattr(clock, field)
+            setattr(clock, field, start + cost)
+            clock.now += drift
+            events.append((side, getattr(clock, field) - start))
+
+        return op
+
+    first_drift, second_drift = wall_drift
+    return (
+        make("small", first_cost, first_drift),
+        make("large", second_cost, second_drift),
+        events,
+    )
+
+
+def _assert_pair_blocks_cover_equal_spans(events: list[tuple[str, float]]) -> None:
+    """Group calls into contiguous same-side blocks and compare the final two.
+
+    Each caller draws one reported sample, so those blocks are the measured
+    pair. Warmup and calibration blocks cannot satisfy the equal-span contract.
+    """
+    blocks: list[tuple[str, float]] = []
+    for side, span in events:
+        if blocks and blocks[-1][0] == side:
+            blocks[-1] = (side, blocks[-1][1] + span)
+        else:
+            blocks.append((side, span))
+    (left_side, left_span), (right_side, right_span) = blocks[-2:]
+    assert left_side != right_side
+    assert left_span == pytest.approx(right_span), (
+        f"the measured pair did not cover equal spans on both sides: {blocks}"
+    )
 
 
 def _patch_canned_measurement(
@@ -556,14 +606,11 @@ def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
     passes a 6x gate, and a 10x pair fails with its label."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
 
     def small() -> None:
-        calls["small"] += 1
         clock.cpu += 0.001
 
     def linear_large() -> None:
-        calls["large"] += 1
         clock.cpu += 0.004
 
     assert_grows_within(
@@ -574,8 +621,23 @@ def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
         claim="the shape regressed",
         samples=2,
     )
-    # Warmup plus calibration draw per side, then 2 samples x 4 repeats of small.
-    assert calls == {"small": 11, "large": 5}
+    # A shared slowdown inflates both sides proportionally: the per-call
+    # readings scale together and the same linear ratio still passes.
+    clock.cpu = 0.0
+    clock.slowdown = 3.0
+    assert_grows_within(
+        small,
+        linear_large,
+        allowed=6.0,
+        label="the shared-slowdown linear shape",
+        claim="the shape regressed",
+        samples=2,
+    )
+    assert min_thread_cpu_pair_ms(small, linear_large, samples=2) == pytest.approx(
+        (3.0, 12.0)
+    )
+    clock.cpu = 0.0
+    clock.slowdown = 1.0
 
     def superlinear_large() -> None:
         clock.cpu += 0.010
@@ -602,6 +664,17 @@ def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
             label="the measured pair",
             claim="the shape regressed",
         )
+
+
+def test_linear_growth_gate_convicts_a_quadratic_ratio() -> None:
+    """The shared per-doubling gate allows 3x per doubling: a 4x span's 16x
+    quadratic ratio raises with the cell label and the factor's own
+    allowance."""
+    with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms") as raised:
+        assert_linear_growth(
+            1.0, 16.0, 4, 3.0, "the quadratic growth pin"
+        )
+    assert "allowed 9.0x" in str(raised.value)
 
 
 def test_the_thread_cpu_measurement_stops_the_clock_before_tearing_the_result_down(
@@ -695,107 +768,77 @@ def test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_slee
 
 def test_pair_wall_repeats_the_short_side_to_the_long_side_span(monkeypatch) -> None:
     """The equal-span contract, pinned on a doubled clock (the harness's
-    measurement boundary): the short side runs ``long/short`` times per
-    sample and the returned small wall is its per-call average, so a
-    caller's growth ratio is the ops' cost ratio rather than the repeat
-    count times it — and an equal-span pair cannot be skewed by the two
-    sides covering different walls."""
+    measurement boundary): the shorter side's contiguous sample block covers
+    the longer side's measured span, and the returned small wall is its
+    per-call average, so a caller's growth ratio is the ops' cost ratio
+    rather than the repeat count times it."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
+    small, large, events = _span_ops(
+        clock, field="now", first_cost=0.002, second_cost=0.008
+    )
 
-    def small() -> None:
-        calls["small"] += 1
-        clock.now += 0.002
-
-    def large() -> None:
-        calls["large"] += 1
-        clock.now += 0.008
-
-    small_ms, large_ms = min_wall_pair_ms(small, large, samples=2)
+    small_ms, large_ms = min_wall_pair_ms(small, large, samples=1)
 
     assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
-    # One warmup draw + two calibration draws per side, then 2 samples x 4 repeats.
-    assert calls["small"] == 11, calls["small"]
-    assert calls["large"] == 5, calls["large"]
+    _assert_pair_blocks_cover_equal_spans(events)
 
 
 def test_pair_wall_repeats_the_second_side_when_it_is_shorter(monkeypatch) -> None:
     """Equal-span measurement does not depend on argument order: when the
-    second operation is faster, it is the one repeated to the first one's
-    span, while both returned walls remain per-call costs."""
+    second operation is faster, its measured block matches the first op's
+    span while both returned walls remain per-call costs."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
+    small, large, events = _span_ops(
+        clock, field="now", first_cost=0.008, second_cost=0.002
+    )
 
-    def small() -> None:
-        calls["small"] += 1
-        clock.now += 0.008
-
-    def large() -> None:
-        calls["large"] += 1
-        clock.now += 0.002
-
-    small_ms, large_ms = min_wall_pair_ms(small, large, samples=2)
+    small_ms, large_ms = min_wall_pair_ms(small, large, samples=1)
 
     assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
-    assert calls["small"] == 5, calls["small"]
-    # One warmup draw + two calibration draws, then 2 samples x 4 repeats.
-    assert calls["large"] == 11, calls["large"]
+    _assert_pair_blocks_cover_equal_spans(events)
 
 
 def test_thread_cpu_pair_repeats_the_short_side_to_the_long_side_span(
     monkeypatch,
 ) -> None:
     """The equal-span thread-CPU contract, pinned on a doubled clock: the
-    short side runs ``long/short`` times per sample and the returned small
-    reading is its per-call average, while wall-clock descheduling does not
-    move either reading."""
+    shorter side's sample block covers the longer side's CPU span and the
+    returned small reading is its per-call average, while wall-clock
+    descheduling does not move either reading."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
+    small, large, events = _span_ops(
+        clock,
+        field="cpu",
+        first_cost=0.002,
+        second_cost=0.008,
+        wall_drift=(0.05, 0.01),
+    )
 
-    def small() -> None:
-        calls["small"] += 1
-        clock.cpu += 0.002
-        clock.now += 0.05
-
-    def large() -> None:
-        calls["large"] += 1
-        clock.cpu += 0.008
-        clock.now += 0.01
-
-    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=2)
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=1)
 
     assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
-    # One warmup draw + two calibration draws per side, then 2 samples x 4 repeats.
-    assert calls["small"] == 11, calls["small"]
-    assert calls["large"] == 5, calls["large"]
+    _assert_pair_blocks_cover_equal_spans(events)
 
 
 def test_thread_cpu_pair_repeats_the_second_side_when_it_is_shorter(
     monkeypatch,
 ) -> None:
     """Equal-span thread-CPU measurement is argument-order independent: the
-    faster second operation is repeated while both returned values remain
-    per-call costs."""
+    faster second operation's block covers the first op's span while both
+    returned values remain per-call costs."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
+    small, large, events = _span_ops(
+        clock, field="cpu", first_cost=0.008, second_cost=0.002
+    )
 
-    def small() -> None:
-        calls["small"] += 1
-        clock.cpu += 0.008
-
-    def large() -> None:
-        calls["large"] += 1
-        clock.cpu += 0.002
-
-    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=2)
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=1)
 
     assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
-    assert calls["small"] == 5, calls["small"]
-    assert calls["large"] == 11, calls["large"]
+    _assert_pair_blocks_cover_equal_spans(events)
 
 
 def test_ratio_cell_keeps_its_teeth_on_a_stable_dirty_measurement() -> None:
@@ -896,5 +939,5 @@ def test_ratio_cell_excuses_a_measurement_the_runner_cannot_judge(recwarn) -> No
 
     messages = [str(warning.message) for warning in recwarn]
     assert len(messages) == 1, messages
-    assert "cannot judge a wall ratio" in messages[0]
+    assert "cannot judge a timing ratio" in messages[0]
     assert "4.3x on side 0 (3.0-13.0us)" in messages[0]

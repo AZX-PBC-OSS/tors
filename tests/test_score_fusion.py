@@ -45,7 +45,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 import math
-import time
 
 import pytest
 from hypothesis import given, settings
@@ -1003,13 +1002,3 @@ class TestScoreFuseAioContention:
                 assert got == tors.score_fuse(lists, method=method), method
 
         asyncio.run(run())
-
-
-def _min_wall_ms(fn, samples: int = 5) -> float:
-    fn()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        fn()
-        best = min(best, time.monotonic() - started)
-    return best * 1e3

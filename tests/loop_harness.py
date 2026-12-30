@@ -50,7 +50,7 @@ measurement instead of restating the pattern:
   ceiling`` budget some families use): run the measurement up to
   ``samples`` times, return on the first run whose ``check`` passes, raise
   with every run's detail otherwise.
-- ``first_clean_ratio``: ``first_clean`` for wall-ratio cells that return
+- ``first_clean_ratio``: ``first_clean`` for timing-ratio cells that return
   one or more flat ``(small, large)`` pairs, judging each pair
   independently and excusing only pairs whose own draws swing past the
   judgeable spread across samples.
@@ -76,6 +76,11 @@ measurement instead of restating the pattern:
   gate: an already-measured calling-thread CPU pair, or the same pair
   measured with ``min_thread_cpu_pair_ms``, must keep the large side under
   ``allowed`` times the small side.
+- ``assert_linear_growth``, ``assert_grows_linearly``,
+  ``assert_process_cpu_grows_linearly``, and ``assert_linear_sweep``: the
+  shared per-doubling linear gates for already-measured pairs, equal-span
+  calling-thread CPU pairs, process-CPU pairs (worker-thread work), and
+  multi-point size sweeps.
 - ``assert_bounded``: the load-robust replacement for the single-shot
   absolute-wall assert (``start = ...; op(); assert elapsed < X``): run
   ``call`` up to ``samples`` times and pass on the first sample whose wall
@@ -94,6 +99,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import math
 import numbers
 import subprocess
 import sys
@@ -107,6 +113,8 @@ from collections.abc import Callable, Sequence
 DEFAULT_RATIO_BUDGET = 0.30
 DEFAULT_CEILING_S = 0.100
 DEFAULT_SAMPLES = 3
+LINEAR_GATE_PER_DOUBLING = 3.0
+_MIB = 1024 * 1024
 
 _PING_S = 0.01
 
@@ -895,7 +903,7 @@ def first_clean[T](
     )
 
 
-# The same-measurement spread above which a wall ratio cannot be judged: a
+# The same-measurement spread above which a timing ratio cannot be judged: a
 # process whose own repeated draws of ONE side disagree by this factor is in
 # a different cost state (the regex engine's lazy DFA falling back, a
 # fragmented heap, a cache-regime shift), and the ratio then compares two
@@ -914,7 +922,7 @@ def first_clean_ratio(
     label: str = "the ratio cell",
     unit: str = "ms",
 ) -> None:
-    """``first_clean`` for wall-ratio cells, with the doctrine's
+    """``first_clean`` for timing-ratio cells, with the doctrine's
     unjudgeable-runner verdict. ``measure`` returns one or more flat
     ``(small, large)`` pairs and ``check`` judges each pair independently;
     a sample is clean only when every pair passes.
@@ -960,7 +968,7 @@ def first_clean_ratio(
     }
     if unstable and not stable_dirty_pairs:
         warnings.warn(
-            f"{label}: excused under a runner that cannot judge a wall ratio -- "
+            f"{label}: excused under a runner that cannot judge a timing ratio -- "
             f"every one of {samples} samples missed the gate, but the measurement's "
             "own draws disagree by "
             + ", ".join(
@@ -1143,6 +1151,47 @@ def assert_grows_within(
     )
 
 
+def assert_linear_growth(
+    small_ms: float,
+    large_ms: float,
+    factor: float,
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+    label: str = "the linear growth gate",
+) -> None:
+    """Assert an already-measured CPU pair stays under ``gate`` per
+    doubling of the input: ``factor`` is the large/small size ratio, so a
+    4x span allows ``gate ** 2``. The single per-doubling message every
+    linear-growth cell shares."""
+    allowed = gate ** math.log2(factor)
+    assert large_ms < allowed * small_ms, (
+        f"{label}: cost grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a "
+        f"{factor:g}x input ({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x "
+        f"at {gate:.1f}x per doubling): the path grew superlinear in the input"
+    )
+
+
+def assert_grows_linearly(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    factor: float,
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+    label: str = "the linear growth cell",
+) -> None:
+    """Measure an equal-span calling-thread CPU pair with
+    ``min_thread_cpu_pair_ms`` and judge it through
+    ``assert_linear_growth`` on the first clean window over up to three
+    (``first_clean_ratio``)."""
+
+    def measure() -> tuple[float, float]:
+        return min_thread_cpu_pair_ms(small, large)
+
+    def check(cpus: Sequence[float]) -> None:
+        assert_linear_growth(cpus[0], cpus[1], factor, gate, label)
+
+    first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
+
+
 def min_process_cpu_ms(
     fn: Callable[..., object], *args: object, samples: int = 3, warmup: int = 1
 ) -> float:
@@ -1172,6 +1221,61 @@ def _min_process_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
         fn()
         best = min(best, time.process_time() - started)
     return best
+
+
+def assert_process_cpu_grows_linearly(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    factor: float,
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+    label: str = "the process CPU growth cell",
+) -> None:
+    """Measure both sides with ``min_process_cpu_ms`` (worker-thread
+    inclusive) and judge them through ``assert_linear_growth`` on the first
+    clean window over up to three (``first_clean_ratio``)."""
+
+    def measure() -> list[float]:
+        return [min_process_cpu_ms(small), min_process_cpu_ms(large)]
+
+    def check(cpus: Sequence[float]) -> None:
+        assert_linear_growth(cpus[0], cpus[1], factor, gate, label)
+
+    first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
+
+
+def assert_linear_sweep[T](
+    build: Callable[[int], T],
+    call: Callable[[T], object],
+    *,
+    sizes: Sequence[float] = (1, 2, 4, 8),
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+    label: str = "the linear size sweep",
+) -> None:
+    """Assert ``call`` stays linear across a size sweep (sizes in MiB).
+
+    Every input is built ONCE, OUTSIDE the timer: a corpus build is a
+    Python allocation, so timing it would add a per-byte constant to both
+    sides of every ratio and dilute the growth signal. Each adjacent pair
+    keeps its own equal-span calling-thread CPU measurement
+    (``min_thread_cpu_pair_ms``), and every pair must hold the per-doubling
+    gate on the first clean window over up to three (``first_clean_ratio``)."""
+    texts = [build(int(mib * _MIB)) for mib in sizes]
+
+    def measure() -> list[float]:
+        cpus: list[float] = []
+        for small_text, large_text in zip(texts, texts[1:], strict=False):
+            small_ms, large_ms = min_thread_cpu_pair_ms(
+                lambda text=small_text: call(text),
+                lambda text=large_text: call(text),
+            )
+            cpus.extend([small_ms, large_ms])
+        return cpus
+
+    def check(cpus: Sequence[float]) -> None:
+        assert_linear_growth(cpus[0], cpus[1], 2, gate, label)
+
+    first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
 
 
 def _min_wall_seconds(fn: Callable[[], object], samples: int) -> float:
