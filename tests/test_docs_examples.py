@@ -350,6 +350,25 @@ def test_print_with_multiple_values_checks_documented_output() -> None:
         execute_block(mismatching, {})
 
 
+def test_inline_print_output_is_checked() -> None:
+    matching = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='print("actual")  # actual',
+    )
+    mismatching = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='print("actual")  # expected',
+    )
+
+    assert execute_block(matching, {}) == 1
+    with pytest.raises(AssertionError, match="printed output mismatch"):
+        execute_block(mismatching, {})
+
+
 def test_output_comments_inside_example_functions_are_checked() -> None:
     matching = DocBlock(
         source="example.md",
@@ -386,6 +405,62 @@ def test_inline_output_edit_fails() -> None:
     assert execute_block(matching, {}) == 1
     with pytest.raises(AssertionError, match="output mismatch"):
         execute_block(mismatching, {})
+
+
+def test_numeric_output_type_edit_fails() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code="answer = 1.0\n# 1",
+    )
+
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(block, {})
+
+    negative = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code="answer = -1.0\n# -1",
+    )
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(negative, {})
+
+    from decimal import Decimal
+
+    other_numeric_type = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = Decimal("1")\n# 1',
+    )
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(other_numeric_type, {"Decimal": Decimal})
+
+
+def test_bytes_output_type_edit_fails() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code="answer = bytearray(b'payload')\n# b'payload'",
+    )
+
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(block, {})
+
+
+def test_augmented_assignment_output_is_checked() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code="count = 1\ncount += 1\n# 1",
+    )
+
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(block, {})
 
 
 def test_chained_assignment_output_is_checked() -> None:

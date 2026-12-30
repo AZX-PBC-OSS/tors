@@ -2115,4 +2115,3 @@ if TYPE_CHECKING:
     _ = tors.documents.document_images(data=_neg_page, include_bytes="yes")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.document_images(data=_neg_page, max_images="5")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.document_images(data=_neg_page, max_total_bytes="5")  # pyright: ignore[reportArgumentType]
-

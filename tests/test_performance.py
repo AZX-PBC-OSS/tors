@@ -493,8 +493,8 @@ def test_digest_cpu_time_vs_hashlib_is_measured_not_asserted(
     OpenSSL engines (hardware SHA extensions) win or tie at every size
     where the engine dominates the call. Measured (min-of-3 calling-thread
     CPU after warmup, prose corpus bytes; absolute figures move with the
-    box, the band — sha256 ~1.1-1.2x, sha1 ~1.06-1.11, md5/sha512 dead
-    heats — is the load-stable statement, not any single pair):
+    box, the band (sha256 ~1.1-1.2x, sha1 ~1.06-1.11, md5/sha512 dead
+    heats) is the load-stable statement, not any single pair):
 
         algorithm   size    tors        hashlib     tors/hashlib
         md5         1 KiB   ~0.001ms    ~0.001ms    0.88

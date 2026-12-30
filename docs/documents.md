@@ -562,7 +562,7 @@ across all sibling surfaces (`pdf_security` still reports locked encrypted
 documents without traversing their encrypted page trees). All detected
 over-depth, over-ceiling, and malformed-tree shapes raise the
 malformed-document `ValueError` on every entry point. The real cap belongs
-upstream (issue `yfedoseev/pdf_oxide#1474`, fixed in published 0.3.82);
+upstream (fixed in `pdf_oxide` 0.3.82);
 the in-repo layers stay as defense-in-depth after the dependency moves off
 0.3.78, and see `SECURITY.md` for coordination status and isolation guidance
 when parsing untrusted PDFs.

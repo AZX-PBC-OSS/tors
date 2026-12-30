@@ -27981,7 +27981,7 @@ mod tests {
     }
 
     #[test]
-    fn prose_tail_rejection_stays_consistent_across_probe_scopes() {
+    fn prose_tail_rejection_stays_consistent_across_candidate_scopes() {
         let text = "!! Bearer tok12345678";
         let anchors = PreservedAnchors::default();
         let mut memo = AnchorScanMemo::default();
@@ -28578,7 +28578,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_two_hop_failures_answer_the_same_as_fresh_probes() {
+    fn repeated_two_hop_failures_answer_the_same_as_fresh_candidates() {
         let text = "access_token=t;refresh_token=u secret";
         let first = classify_anchor_at(text, 0).expect("first OAuth anchor");
         let anchors = PreservedAnchors {

@@ -681,7 +681,7 @@ a clean input the fold does mutate pays both scans. It answers `true` for any
 rule that fires, even one whose replacement reproduces the match, and takes
 `mode`, `maxChars` and `foldFullstop` exactly as `scrubFolded` does. Both take
 the seven modes the redactor's `FoldMode` advertises, not `compact_alnum`;
-absent means `"ascii_printable"` (note that JS folded scans default to
+absent means `"ascii_printable"` (JS folded scans default to
 `"ascii_printable"`, whereas Python's folded scans default to
 `"nfkc_invisible"`, so pass `mode` explicitly when porting code between
 surfaces). The shared lane, allowlist, and validator semantics are documented

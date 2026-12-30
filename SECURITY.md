@@ -234,8 +234,8 @@ When reporting, include:
    compressed shape the raw scan cannot see, measured still SIGSEGV-ing
    pre-fix), and the pass itself on a 256 MiB-stack thread with panic
    containment, so every probed shape surfaces as the catchable
-   malformed-document `ValueError`. Upstream issue
-   `yfedoseev/pdf_oxide#1474` is fixed in published 0.3.82. The in-repo
+   malformed-document `ValueError`. The upstream malformed-document
+   `ValueError` is fixed in `pdf_oxide` 0.3.82. The in-repo
    layers stay as defense-in-depth after the dependency moves off 0.3.78.
    One residual remains
    inherent to linear pre-scans: a document crafted with malformed stream

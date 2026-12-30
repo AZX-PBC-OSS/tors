@@ -19758,7 +19758,7 @@ mod tests {
     }
 
     #[test]
-    fn short_delimited_memos_stay_exact_across_probe_orders() {
+    fn short_delimited_memos_stay_exact_across_candidate_orders() {
         for (text, seg) in short_delimited_cases() {
             let charsets = [delimited_charset(&seg)];
             for (order, probes) in probe_orders(text.len()) {
@@ -19775,7 +19775,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_budget_memos_stay_exact_across_adversarial_probe_orders() {
+    fn zero_budget_memos_stay_exact_across_adversarial_candidate_orders() {
         for (text, seg) in short_delimited_cases() {
             let charsets = [delimited_charset(&seg)];
             for (order, probes) in probe_orders(text.len()) {

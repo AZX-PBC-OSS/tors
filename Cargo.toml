@@ -363,7 +363,7 @@ cfb = { version = "0.14", optional = true }
 # (`src/zip_audit.rs`). MIT OR Apache-2.0, MSRV 1.63; already locked via flate2's tree.
 crc32fast = { version = "1.5", optional = true }
 # Unicode General_Category lookup for per-page PDF word-shape analysis
-# (`src/pdf_page_analysis_impl.rs` `is_in_word_mark_or_joiner`): admits
+# (`src/pdf_page_analysis_impl/mod.rs` `is_in_word_mark_or_joiner`): admits
 # nonspacing and spacing combining marks (`Mn`/`Mc`) across all six
 # supported scripts (Latin combining diacritics, Devanagari virāma/nukta,
 # Arabic harakat, Hebrew niqqud) without hand-rolled codepoint tables.

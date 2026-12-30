@@ -240,7 +240,7 @@ def _parse_value_prefix(text: str) -> tuple[str, ast.expr] | None:
     candidates.extend(
         index
         for index, char in enumerate(text)
-        if char in " \n\t:;,(-—" and index > 0
+        if char in " \n\t:;,(-\u2014" and index > 0
     )
     seen: set[str] = set()
     for end in sorted(candidates, reverse=True):
@@ -346,7 +346,9 @@ def _parse_inline(text: str, line_number: int) -> Expectation | None:
         return None
     source, node = parsed
     remainder = stripped[len(source) :].lstrip()
-    if remainder and not remainder.startswith((":", ";", ",", "(", "--", "—", "->")):
+    if remainder and not remainder.startswith(
+        (":", ";", ",", "(", "--", "\u2014", "->")
+    ):
         return None
     return ValueExpectation(line=line_number, source=source, node=node, raw_text=text)
 
@@ -441,7 +443,7 @@ def _eval_expected(node: ast.expr, environment: Mapping[str, Any]) -> tuple[bool
         expression = ast.Expression(body=node)
         ast.fix_missing_locations(expression)
         return True, eval(compile(expression, "<docs-expected>", "eval"), dict(environment))
-    except Exception:  # noqa: BLE001  # expected-expression probing falls back to repr
+    except Exception:  # noqa: BLE001  # expected-expression evaluation falls back to repr
         return False, None
 
 
@@ -483,12 +485,14 @@ def _node_matches(
             return _pattern_match(expected, actual)
         if isinstance(expected, bool) or isinstance(actual, bool):
             return type(actual) is type(expected) and actual == expected
-        if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
-            return actual == expected
+        if isinstance(expected, bytes) or isinstance(actual, bytes):
+            return type(actual) is type(expected) and actual == expected
+        if isinstance(expected, (int, float)) or isinstance(actual, (int, float)):
+            return type(actual) is type(expected) and actual == expected
         return bool(actual == expected)
     if isinstance(node, ast.UnaryOp):
         ok, expected = _eval_expected(node, environment)
-        return ok and actual == expected
+        return ok and type(actual) is type(expected) and actual == expected
     if isinstance(node, ast.Tuple):
         return isinstance(actual, tuple) and _sequence_matches(
             list(node.elts), actual, environment, expected_source
@@ -734,7 +738,7 @@ def _expression_source(block: DocBlock, node: ast.AST) -> str:
 
 
 def _displayable_statement(stmt: ast.stmt) -> bool:
-    return isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign))
+    return isinstance(stmt, (ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign))
 
 
 def _target_expression(target: ast.expr) -> ast.expr:
@@ -791,6 +795,14 @@ class _BlockTransformer:
                 return expected
         inline = self.inline_comments.get(end)
         if inline is not None:
+            if is_print:
+                raw_text = _strip_comment(inline.text).strip()
+                if raw_text:
+                    return PrintExpectation(
+                        line=end,
+                        text=raw_text,
+                        raw_text=raw_text,
+                    )
             return _parse_inline(inline.text, end)
         return None
 
@@ -895,8 +907,8 @@ class _BlockTransformer:
                     stmt,
                 )
             ]
-        if isinstance(stmt, ast.Assign):
-            target = stmt.targets[0]
+        if isinstance(stmt, (ast.Assign, ast.AugAssign)):
+            target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
             actual = _target_expression(target)
             check = self._call(
                 "__docs_check_value__", [actual, check_index], stmt
