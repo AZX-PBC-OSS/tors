@@ -37,15 +37,13 @@ from __future__ import annotations
 import asyncio
 import os
 import random
-import subprocess
-import sys
 import warnings
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded, assert_heartbeat_clean
+from loop_harness import assert_bounded, assert_heartbeat_clean, run_in_fresh_interpreter
 from reference import (
     CROSS_UCD_MINHASH_CASES,
     reference_minhash_tokens,
@@ -457,22 +455,8 @@ class TestBoundaryWalks:
     Honest inputs answer exactly as before; a lying size changes nothing;
     past the batch bound the refusal is a catchable ``ValueError``."""
 
-    @staticmethod
-    def _run_in_fresh_interpreter(source: str) -> str:
-        """Run a hostile-input case in a fresh interpreter, so a
-        regression to ``PanicException`` fails this cell instead of taking
-        the runner down."""
-        done = subprocess.run(
-            [sys.executable, "-c", "import tors\n" + source],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
     def test_a_token_len_that_lies_huge_is_never_a_panic(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class LyingList(list):\n"
             "    def __len__(self): return 2**62\n"
@@ -490,7 +474,7 @@ class TestBoundaryWalks:
         assert out.strip() == "OK"
 
     def test_a_token_walk_past_the_batch_bound_is_a_catchable_value_error(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -512,7 +496,7 @@ class TestBoundaryWalks:
         # The items view is iterated directly instead of through the
         # materializing PyMapping API, so an endless mapping is refused
         # while it is being pulled, not after CPython has built every pair.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Mapping\n"
             "class Endless(Mapping):\n"
             "    def __getitem__(self, key): return 1.0\n"
@@ -583,7 +567,7 @@ class TestBoundaryWalks:
         # `minhash_weighted_jaccard` reads its rows through the same
         # bounded walk as the binary estimator: an endless `Sequence` in
         # either argument aborts catchably instead of holding the GIL.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -602,7 +586,7 @@ class TestBoundaryWalks:
         assert out.strip() == "OK"
 
     def test_an_endless_weighted_sig_b_walk_is_a_catchable_value_error(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -621,7 +605,7 @@ class TestBoundaryWalks:
         assert out.strip() == "OK"
 
     def test_a_weighted_signature_len_that_lies_huge_estimates_the_same(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class LyingList(list):\n"
             "    def __len__(self): return 2**62\n"

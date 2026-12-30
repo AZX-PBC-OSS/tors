@@ -51,7 +51,7 @@ DRIFT_PYO3 = "0.0.0" if PYO3_VERSION != "0.0.0" else "0.0.1"
 
 
 def _version_workspace(tmp_path: Path) -> Path:
-    for relative in ("Makefile", *VERSION_INPUTS):
+    for relative in ("Makefile", "tools/check_cargo_graphs.sh", *VERSION_INPUTS):
         destination = tmp_path / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / relative, destination)
@@ -572,6 +572,98 @@ def test_make_cargo_deny_failure_stops_the_target(
         assert len(deny_calls) == 1, (
             f"make {target} must stop at the first failing cargo deny pass: {deny_calls}"
         )
+
+
+def test_make_lint_feature_boundary_rejects_forbidden_crate(tmp_path: Path) -> None:
+    """A forbidden crate in a feature tree must fail `make lint` itself.
+
+    The checked-in feature-graph script uses explicit `if ... exit 1` checks:
+    a negated pipeline under `set -e` is ignored, so the target would continue
+    past the failed check and could exit zero after running later commands.
+    """
+    workspace = _version_workspace(tmp_path / "workspace")
+    for source in (REPO / "src").rglob("*.rs"):
+        destination = workspace / source.relative_to(REPO)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text("", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "bash", "sed", "grep", "head"):
+        target_tool = shutil.which(name)
+        assert target_tool is not None, f"required tool {name!r} is not on PATH"
+        (bin_dir / name).symlink_to(target_tool)
+    (bin_dir / "python3").symlink_to(sys.executable)
+
+    after_log = tmp_path / "after-gate.log"
+    for name in ("uv", "uvx"):
+        tool = bin_dir / name
+        tool.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s %s\\n\' "${0##*/}" "$*" >> "$TORS_TEST_AFTER_GATE_LOG"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        '  metadata) printf \'{"packages":[{"version":"%s"}]}\\n\' "$TORS_TEST_VERSION" ;;\n'
+        "  deny) exit 0 ;;\n"
+        "  tree)\n"
+        "    case \"$*\" in\n"
+        "      *tors-wasm/Cargo.toml*) printf 'unicode-normalization v0.1.25\\n' ;;\n"
+        "      *--features\\ fold\\ *) "
+        "printf 'unicode-normalization v0.1.25\\nmemchr v2.8.3\\n' ;;\n"
+        "      *--features\\ encoding\\ *) printf 'encoding_rs v0.8.44\\n' ;;\n"
+        "      *--features\\ search\\ *) printf 'aho-corasick v1.1.5\\n' ;;\n"
+        "      *--features\\ regex\\ *) printf 'regex v1.12.2\\n' ;;\n"
+        "      *--features\\ phonetic\\ *) printf 'rphonetic v4.0.0\\nregex v1.12.2\\n' ;;\n"
+        "      *--features\\ random\\ *) printf 'rand v0.10.5\\n' ;;\n"
+        "      *--features\\ hashing\\ *) printf 'rs_merkle v1.5.0\\n' ;;\n"
+        "      *--features\\ json\\ *) printf 'jsonschema v0.65.0\\nregex v1.12.2\\n' ;;\n"
+        "      *--features\\ diff\\ *) printf 'similar v3.2.1\\n' ;;\n"
+        "      *--features\\ grounding\\ *) printf 'unicode-normalization v0.1.25\\n' ;;\n"
+        "      *--features\\ normalize\\ *) printf 'unicode-normalization v0.1.25\\n' ;;\n"
+        "      *--features\\ chunk\\ *) printf 'fastcdc v5.0.0\\n' ;;\n"
+        "      *--features\\ chunk-quality\\ *) printf 'twox-hash v2.1.5\\n' ;;\n"
+        "      *--features\\ retrieval\\ *) printf 'rust-stemmers v1.2.0\\n' ;;\n"
+        "      *) printf 'memchr v2.8.3\\n' ;;\n"
+        "    esac ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+
+    env = os.environ.copy()
+    for name in ("RUSTC_WRAPPER", "SCCACHE_CACHE_SIZE", "CARGO_INCREMENTAL"):
+        env.pop(name, None)
+    env["PATH"] = str(bin_dir)
+    env["TORS_TEST_VERSION"] = BASE_VERSION
+    env["TORS_TEST_AFTER_GATE_LOG"] = str(after_log)
+
+    done = subprocess.run(
+        [shutil.which("make") or "make", "--no-print-directory", "lint"],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    later = after_log.read_text(encoding="utf-8") if after_log.exists() else ""
+    assert done.returncode != 0, (
+        "make lint accepted a forbidden memchr in the standalone fold graph; "
+        f"later commands ran:\n{later}"
+    )
+    no_later_output = after_log.read_text(encoding="utf-8") if after_log.exists() else ""
+    assert not no_later_output, (
+        f"make lint ran later commands after the feature graph failed:\n{no_later_output}"
+    )
 
 
 def test_cargo_deny_contract_allows_pass_flag_and_category_reordering() -> None:

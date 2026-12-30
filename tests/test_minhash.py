@@ -28,8 +28,6 @@ from __future__ import annotations
 import asyncio
 import os
 import random
-import subprocess
-import sys
 import warnings
 from itertools import product
 
@@ -39,7 +37,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import assert_bounded, assert_heartbeat_clean
+from loop_harness import assert_bounded, assert_heartbeat_clean, run_in_fresh_interpreter
 from reference import (
     _MINHASH_EMPTY,
     CROSS_UCD_MINHASH_CASES,
@@ -729,19 +727,8 @@ class TestBoundaryWalks:
     fresh interpreter (the ``tests/test_weighted_minhash.py`` pattern),
     so a regression fails this cell instead of taking the runner down."""
 
-    @staticmethod
-    def _run_in_fresh_interpreter(source: str) -> str:
-        done = subprocess.run(
-            [sys.executable, "-c", "import tors\n" + source],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
     def test_an_endless_sig_a_walk_is_a_catchable_value_error(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -760,7 +747,7 @@ class TestBoundaryWalks:
         assert out.strip() == "OK"
 
     def test_an_endless_sig_b_walk_is_a_catchable_value_error(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -779,7 +766,7 @@ class TestBoundaryWalks:
         assert out.strip() == "OK"
 
     def test_a_len_that_lies_huge_estimates_exactly_as_the_honest_list(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class LyingList(list):\n"
             "    def __len__(self): return 2**62\n"

@@ -38,7 +38,7 @@ from hypothesis import strategies as st
 
 import tors
 import tors.aio
-from loop_harness import assert_bounded
+from loop_harness import assert_bounded, run_in_fresh_interpreter
 from reference import (
     _WHITESPACE,
     CROSS_UCD_CASEFOLD_PAIRS,
@@ -1580,20 +1580,6 @@ class TestBoundarySequenceWalk:
     answer exactly as before, and a subclass walk past the shared batch
     bound is a catchable ``ValueError``."""
 
-    @staticmethod
-    def _run_in_fresh_interpreter(source: str) -> str:
-        """Run a hostile-input case in a fresh interpreter: a regression to
-        ``PanicException`` there fails this cell instead of taking the
-        runner down."""
-        done = subprocess.run(
-            [sys.executable, "-c", "import tors\n" + source],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
     _LYING_SEQUENCES = (
         "from collections.abc import Sequence\n"
         "class LyingList(list):\n"
@@ -1608,7 +1594,7 @@ class TestBoundarySequenceWalk:
     def test_a_len_that_lies_huge_is_never_a_panic(self) -> None:
         # Both lying spellings yield the honest two-item dedup, so the walk
         # took its items from iteration and never from the reported size.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             self._LYING_SEQUENCES
             + "expected = {'kept': [0], 'dropped': [1], 'groups': [[0, 1]]}\n"
             "assert tors.dedup_near_dup(LyingList(['alpha beta gamma'] * 2)) == expected\n"
@@ -1621,7 +1607,7 @@ class TestBoundarySequenceWalk:
         # An endless ``__iter__`` would otherwise hold the GIL growing the
         # handle vector forever; the cap refuses it with the batch walks'
         # generic ValueError (no cap value leaked).
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"

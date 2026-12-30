@@ -403,10 +403,11 @@ pub(crate) fn is_py_whitespace(c: char) -> bool {
 #[cfg(feature = "redaction")]
 pub(crate) use is_py_whitespace as is_python_space;
 
-/// A byte of the scheme grammar `[a-zA-Z0-9+.-]` (the same grammar the
-/// autolink parser in `gfm_strip_impl` uses and the `url` rule's scanner
-/// reads, so one spelling of the class serves all three; ASCII, so a byte
-/// check is a char check here).
+/// A byte of the scheme grammar `[a-zA-Z0-9+.-]`, shared by the `url` rule's
+/// scanner in `scrub_impl` and the URL scanner in `url_scan_impl` (ASCII, so
+/// a byte check is a char check here). `gfm_strip_impl`'s autolink parser
+/// spells the same class inline because that module compiles under the
+/// `documents` feature without `redaction`.
 #[cfg(feature = "redaction")]
 pub(crate) fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')

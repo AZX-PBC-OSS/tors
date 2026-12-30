@@ -88,6 +88,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import numbers
+import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -100,6 +102,25 @@ DEFAULT_CEILING_S = 0.100
 DEFAULT_SAMPLES = 3
 
 _PING_S = 0.01
+
+
+def run_in_fresh_interpreter(source: str) -> str:
+    """Run a hostile-input ``source`` snippet in a fresh interpreter.
+
+    The snippet is prefixed with ``import tors`` and must print ``OK`` (or its
+    own marker) on success; a non-zero exit fails this cell with the child's
+    tail instead of letting a regression (for example a Rust panic) take the
+    runner down. Shared by the LSH/MinHash/near-duplicate boundary-walk cells
+    so their timeout and error reporting cannot drift.
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", "import tors\n" + source],
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+    )
+    assert done.returncode == 0, done.stderr[-800:]
+    return done.stdout
 
 
 def _runqueue_wait_s() -> float:

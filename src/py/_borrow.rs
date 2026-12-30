@@ -475,7 +475,11 @@ pub(crate) fn bounded_str_list_capped(
 /// call site's label for the walked argument in every message
 /// (`signatures`, `signatures[3]`, `sig_a`), `element_kind` the noun for
 /// what its elements must be (`ints`, `int sequences`), so every refusal
-/// reads exactly as each surface's pre-consolidation message.
+/// reads exactly as each surface's pre-consolidation message. The cap check
+/// runs after `push` on each yielded item, so per-item extraction and
+/// validation errors keep their precedence and a refusing walk processes
+/// one item past `max_items` (the bounded overshoot) before returning the
+/// error.
 pub(crate) fn bounded_sequence_walk(
     obj: &Bound<'_, PyAny>,
     subject: &str,
@@ -587,17 +591,21 @@ fn u64_row_element_error(item: &Bound<'_, PyAny>, subject: &str) -> PyErr {
 }
 
 /// The 2D grid bound for `lsh_candidates`' signature batch: the total u64
-/// rows the whole extraction may pull across every signature. The
-/// per-walk caps ([`MAX_BATCH_ITEMS`] signatures, [`MAX_BATCH_ITEMS`] rows
-/// per signature) bound each dimension alone; a hostile 2D `Sequence` (an
-/// endless outer yielding endless inners) would otherwise still grow the
-/// batch without limit inside their product, so the whole batch's row
-/// pull is bounded too. 2^26 rows is a 512 MiB u64 ceiling, above the
-/// documented honest scale (tens of thousands of signatures at the
-/// `num_perm <= 1024` ceiling `minhash_signature` enforces is under 2^26
-/// rows) by design margin, so a legitimate call is never near it; the
-/// refusal is [`too_many_items_err`]'s, the same generic backstop shape
-/// as every other cap.
+/// rows the whole extraction may pull across every signature. The outer
+/// walk caps the signature count at [`MAX_BATCH_ITEMS`] and each inner row
+/// walk at the signature's declared shape length or the remaining batch
+/// budget plus one row (so an over-budget finite signature reaches the
+/// aggregate guard); those per-walk caps bound each dimension alone, while
+/// a hostile 2D `Sequence` (an endless outer yielding endless inners)
+/// would otherwise still grow the batch without limit inside their
+/// product, so the whole batch's row pull is bounded too. 2^26 rows is a
+/// 512 MiB u64 ceiling, above the documented honest scale (tens of
+/// thousands of signatures at the `num_perm <= 1024` ceiling
+/// `minhash_signature` enforces is under 2^26 rows) by design margin, so a
+/// legitimate call is never near it; the refusal is
+/// [`too_many_items_err`]'s, the same generic backstop shape as every
+/// other cap. The check-after-push discipline and the one-row guard margin
+/// bound the transient peak to `MAX_BATCH_ROWS + 2` rows.
 pub(crate) const MAX_BATCH_ROWS: usize = 1 << 26;
 
 /// The data-scale span cap shared by `chunk_quality`'s `chunks=` walk and

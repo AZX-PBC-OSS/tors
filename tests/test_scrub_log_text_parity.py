@@ -868,6 +868,22 @@ def _selection_has_changed_non_strict_auth_lane(
     )
 
 
+def _selection_enters_multi_round_changed_non_strict_auth_lane(
+    rules: str | collections.abc.Sequence[str] | None,
+) -> bool:
+    """Whether a selection may take the multi-round changed non-strict
+    auth-lane fallback exemption.
+
+    Strict-inclusive selections (including ``LOG_RULES_ALL``) never do: strict
+    subsumes the non-strict lane, so a mismatch there must stay an exact
+    differential failure through the multi-round fallback."""
+    selected = _normalized_rules(rules)
+    return (
+        "auth_headers_strict" not in selected
+        and _selection_has_changed_non_strict_auth_lane(selected)
+    )
+
+
 _PREVIEW_LIMIT = 160  # chars of each value a failure message may quote
 
 
@@ -3664,7 +3680,7 @@ class TestHypothesisDifferential:
                 )
                 if got != reference_output and not changed_lane:
                     changed_lane = (
-                        _selection_has_changed_non_strict_auth_lane(None)
+                        _selection_enters_multi_round_changed_non_strict_auth_lane(None)
                         and _public_chain_has_new_non_strict_auth_behavior(text, None)
                     )
                 if changed_lane:
@@ -3693,7 +3709,7 @@ class TestHypothesisDifferential:
             )
             if got != reference_output and not changed_lane:
                 changed_lane = (
-                    _selection_has_changed_non_strict_auth_lane(selected)
+                    _selection_enters_multi_round_changed_non_strict_auth_lane(selected)
                     and _public_chain_has_new_non_strict_auth_behavior(text, selected)
                 )
             # The changed non-strict lane intentionally differs from the legacy
@@ -3714,6 +3730,37 @@ class TestHypothesisDifferential:
             assert tors.scrub_log_text(got, selected) == got, (
                 f"rules={rules} text={_preview_text(text)!r} got={_preview_text(got)!r}"
             )
+
+    def test_strict_inclusive_selections_never_take_the_multi_round_exemption(
+        self,
+    ) -> None:
+        # Strict subsumes the non-strict auth lane, so no strict-inclusive
+        # selection may arm the multi-round fallback that LOG_RULES_ALL reaches
+        # on this probe.
+        text = "X-Authorization: CustomScheme Bearer  CustomScheme k1, k2"
+        for rules in (
+            ("auth_headers", "auth_headers_strict"),
+            ("auth_headers_extended", "auth_headers_strict"),
+            ("auth_headers", "auth_headers_strict", "cookie_headers"),
+            tuple(LOG_RULES_ALL),
+            "all",
+        ):
+            selected = _normalized_rules(rules)
+            assert "auth_headers_strict" in selected, rules
+            assert not _selection_enters_multi_round_changed_non_strict_auth_lane(
+                selected
+            ), rules
+        for rules in (tuple(LOG_RULES_ALL), "all"):
+            selected = _normalized_rules(rules)
+            assert _public_chain_has_new_non_strict_auth_behavior(text, selected), rules
+            fallback_changed_lane = (
+                _selection_enters_multi_round_changed_non_strict_auth_lane(selected)
+                and _public_chain_has_new_non_strict_auth_behavior(text, selected)
+            )
+            assert not fallback_changed_lane, rules
+        assert _selection_enters_multi_round_changed_non_strict_auth_lane(
+            ("auth_headers",)
+        )
 
     def test_unknown_scheme_monotonic_across_non_strict_and_strict_lanes(self) -> None:
         for text, want in (

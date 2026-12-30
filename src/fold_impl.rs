@@ -154,13 +154,14 @@
 //!
 //! # Feature gating
 //!
-//! The table-only modes ride on the `redaction` feature (the lean WASM-safe
-//! graph) and on standalone `fold` when its NFKC flag is off: they are pure
-//! table lookups with no dependency of their own, which is what lets a lean
-//! WASM-safe `redaction,utf16` build ship them without pulling
-//! `unicode-normalization`. The NFKC modes need the UCD normalization tables
-//! and are therefore behind the `fold` feature flag, which carries that
-//! dependency.
+//! The table-only modes are pure table lookups with no dependency of their
+//! own, which is what lets a lean WASM-safe `redaction,utf16` build ship them
+//! without pulling `unicode-normalization`; `redaction` without `fold` is the
+//! table-only configuration. The NFKC modes need the UCD normalization tables
+//! and are therefore gated behind the `fold` feature, which carries that
+//! dependency. A standalone `fold` build always compiles NFKC in: `fold` has
+//! no separate table-only flag, and `lib.rs` enables this module for either
+//! `redaction` or `fold`.
 
 use std::borrow::Cow;
 

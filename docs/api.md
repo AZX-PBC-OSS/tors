@@ -335,7 +335,10 @@ overflow_replacement: str | None = None
 ```
 
 - `max_input_chars=None` (the default) is unbounded, exactly the call made
-  without it: every existing caller keeps its result byte for byte.
+  without it: every existing caller keeps its result byte for byte. A set cap
+  is an integer in `0..=u32::MAX` (`4294967295`); negative, past-`u32::MAX`,
+  and `bool` values are refused with `ValueError` carrying
+  `.kind == "refused"` (a non-int such as `float` or `str` is `TypeError`).
 - The cap counts **Unicode scalar values** (a lone surrogate and an astral
   scalar each count one), is inclusive, and is read from the `str`'s own
   character count *before* the text crosses into the engine, so an oversized
@@ -3437,7 +3440,8 @@ therefore aborts at the cap, not at the bomb's full size. The cap counts the
 final output, after the optional stages: `compact_alnum` can bring an
 over-long input under it, and `casefold` can push a short one over it.
 `max_chars` accepts `None` or an `__index__` int-like, rejects `bool` with
-`TypeError`, and raises `ValueError` for negative or out-of-range values.
+`TypeError`, and raises `ValueError` for negative or above-`u32::MAX` values
+(the shared binding-parser ceiling `0..=u32::MAX`, `.kind == "refused"`).
 
 The fold's own argument and output refusals carry the shared `.kind` attribute
 on `ValueError` (wrong Python argument types remain `TypeError`):
@@ -6139,6 +6143,10 @@ at most 16 segments per rule including nested `repeat` items (and at most 16 `re
 at most 32 separator bytes, at most 128 allowlist entries per field,
 non-empty ASCII custom charset strings, and
 non-empty names, prefixes, phrases, keys, literal entries, and allowlist entries. Every
+integer limit and spec numeric field is parsed through the shared
+binding-parser ceiling `0..=u32::MAX` (`4294967295`): negative or
+above-`u32::MAX` values are refused with `ValueError`, before any narrower
+semantic cap (such as `max_rounds`' `1..=32`) applies. Every
 str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
@@ -11486,9 +11494,9 @@ Both signatures must be equal-length and non-empty, else `ValueError`
 naming the lengths; row elements ride the strict int convention
 `lsh_candidates` spells (negative: `ValueError`, past `2**64 - 1`:
 `OverflowError`, non-int including `bool`: `TypeError`). Both row walks
-are bounded the same way and never trust a reported `__len__`: a
-`Sequence` yielding past the batch bound raises a catchable
-`ValueError`. The estimator
+are bounded at the shared 1,000,000-row batch bound and never trust a
+reported `__len__`: a `Sequence` yielding past the batch bound raises a
+catchable `ValueError`. The estimator
 reads the rows it is given: signatures from different engines,
 parameters, or seeds mixed in a call are a caller error nothing can
 detect (the rows are opaque), so the engine-compatibility contract in
@@ -11588,18 +11596,25 @@ by growth-ratio cells in `tests/test_scaling_pins.py`, the memory class
 by a VmHWM guard in `tests/test_lsh.py`, and the pass is benchmarked in
 `benches/lsh.rs`.
 
-**Bounds.** `bands` and `rows` must each be at least 1 and every
-signature's length exactly `bands * rows`, each a `ValueError` naming
-the contract before any work runs; the two shape parameters ride the
-`__index__` protocol (int-likes work, `bool` rejected). Signature
-elements are STRICT, the bytes-element surfaces' convention: exact
-non-negative ints within `2**64 - 1` (a negative: `ValueError`, past the
-range: `OverflowError`, a non-int including `bool`: `TypeError`; no
-per-element `__index__` dispatch, so numpy int-likes convert first). The
-`signatures` walk is bounded and never trusts a reported `__len__`: an
-outer or inner `Sequence` yielding past the shared batch bound aborts
-the call with a catchable `ValueError`, the same backstop the other
-batch walks carry.
+**Bounds.** `bands` and `rows` must each be at least 1, their product
+must fit `u32` (at most `2**32 - 1`, else `ValueError` naming the
+product), and every signature's length exactly `bands * rows`, each a
+`ValueError` naming the contract before any work runs; the two shape
+parameters ride the `__index__` protocol (int-likes work, `bool`
+rejected). Signature elements are STRICT, the bytes-element surfaces'
+convention: exact non-negative ints within `2**64 - 1` (a negative:
+`ValueError`, past the range: `OverflowError`, a non-int including
+`bool`: `TypeError`; no per-element `__index__` dispatch, so numpy
+int-likes convert first). The `signatures` walk is bounded and never
+trusts a reported `__len__`: at most 1,000,000 signatures, each signature
+at most its declared `bands * rows` rows, and at most 67,108,864 rows
+(`2**26`) across the whole batch; an empty `signatures` list still
+accepts any valid shape. An outer or inner `Sequence` yielding past its
+bound aborts the call with a catchable `ValueError`, the same backstop
+the other batch walks carry. The backstop checks its cap after processing
+each yielded item (per-item errors keep precedence) and admits one row
+past the remaining budget to the aggregate guard, so the transient
+extraction peak is bounded by 67,108,864 + 2 rows.
 
 GIL: the `signatures` walk (one int extraction per element, the standard
 `O(n · num_perm)` arg-walk class) and the bounds validation under the
@@ -11800,9 +11815,9 @@ an ICWS signature; the rows are opaque, so signatures mixed across
 engines at coincident lengths are the documented undetectable caller
 error). The result is in [0.0, 1.0] and estimates
 `sum_k min(w_a, w_b) / sum_k max(w_a, w_b)` over the two token
-multisets. The row walks are bounded and never trust a reported
-`__len__`: a `Sequence` yielding past the batch bound raises a
-catchable `ValueError`. O(len(sig_a) / 2) integer comparisons: no detach, no `aio`
+multisets. The row walks are bounded at the shared 1,000,000-row
+batch bound and never trust a reported `__len__`: a `Sequence` yielding
+past the batch bound raises a catchable `ValueError`. O(len(sig_a) / 2) integer comparisons: no detach, no `aio`
 twin (the `lsh_probability` stay-sync class).
 
 ```python

@@ -39,6 +39,7 @@ from hypothesis import strategies as st
 
 import tors
 import tors.aio
+from loop_harness import run_in_fresh_interpreter
 
 # The independent oracle's band-key hash: the INDEPENDENT xxhash package
 # over the length-prefixed little-endian frame (LE64 row count, then LE64
@@ -507,19 +508,8 @@ class TestBoundaryWalks:
     ``tests/test_weighted_minhash.py`` pattern), so a regression fails
     this cell instead of taking the runner down."""
 
-    @staticmethod
-    def _run_in_fresh_interpreter(source: str) -> str:
-        done = subprocess.run(
-            [sys.executable, "-c", "import tors\n" + source],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
     def test_an_endless_outer_signatures_walk_is_a_catchable_value_error(self) -> None:
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class EndlessSigs(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -541,7 +531,7 @@ class TestBoundaryWalks:
         # The endless sequence sits INSIDE the outer list: the inner row
         # walk is bounded on its own, and the refusal names the signature
         # whose rows never ended.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -559,12 +549,21 @@ class TestBoundaryWalks:
         )
         assert out.strip() == "OK"
 
+    def test_a_finite_signature_just_above_one_million_rows_is_accepted(self) -> None:
+        # The inner row walk is bounded by the signature's declared shape
+        # length and the aggregate 2^26-row budget -- not the generic
+        # 1,000,000-item cap -- so a finite validator-approved shape just
+        # above one million rows bands instead of being refused as
+        # "unbounded".
+        rows = 1_000_001
+        assert tors.lsh_candidates([[1] * rows], bands=1, rows=rows) == {"pairs": []}
+
     def test_a_len_that_lies_huge_answers_exactly_as_the_honest_list(self) -> None:
         # The walk never reads `__len__` to reserve or to abort: outer
         # and inner lying sequences (exact-list subclass and
         # `__getitem__`-driven `Sequence`) band exactly like the honest
         # lists they mirror.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class LyingList(list):\n"
             "    def __len__(self): return 2**62\n"

@@ -54,17 +54,19 @@ windows are gated on MAGNITUDE against the cell's own by-design band
 under load, so a strike past the bound raises even in an advisory cell: a
 lost detach is a whole-wall hold, a multiple of the band no environment has
 ever produced (the lost-detach case: 437-477ms blocked on ``chunk_text``,
-~40x its 10-13ms band, ratio 1.00 in every sample). The one exception is a
-process starved under ``_SATURATED_CPU_SHARE`` by the box (measured 404ms of
-a 491ms weighted rank_fuse op at 14.5% share): there the wall gap bound is
-load-scaled by ``1 / share`` (the wall stretch a starved share explains)
-while the ratio axis stays fixed, and when every strike saw that starvation
-even the ratio-failing window consults the idle-loop control before the
-magnitude gate can convict. Ceiling-only cells never take that exception.
-Tier 4 (every other budget): the surviving GIL-signature windows are judged
-RELATIVE to an
-idle-loop control sampled in the same run (``_excusable_under_control``) --
-only a box whose idle loop holds the ping floor can convict. Everything is
+~40x its 10-13ms band, ratio 1.00 in every sample). For ratio-budget cells
+the gap bound is load-scaled unconditionally by ``1 / share`` whenever the
+process CPU share is positive and under ``_SATURATED_CPU_SHARE`` (the wall
+stretch a starved share explains), while the ratio axis stays fixed; when
+every strike saw that CPU starvation inside the load-scaled gap band even a
+ratio-failing window consults the idle-loop control before the magnitude
+gate convicts, and a control that cannot beat the smallest strike excuses
+the saturated-runner wall. Ceiling-only cells keep the absolute wall gate
+unscaled unconditionally and never take that control exception. Tier 4
+(every other budget): the surviving GIL-signature windows are judged
+RELATIVE to an idle-loop control sampled in the same run
+(``_excusable_under_control``) -- only a box whose idle loop holds the ping
+floor can convict. Everything is
 rate-normalized against the process's own share and the thread's own
 runqueue, so it holds under load: the accounts move only when the load
 itself, not the code under test, is the cause.
@@ -655,7 +657,8 @@ _B64_RATIO_BUDGET = 0.80
 # gap axis; max(0.80, 1.15 x ratio top) = 0.80 binding on the ratio axis
 # at 32/96 MiB (the 12 MiB leg is ceiling-only, gap-axis only). A
 # GIL-signature strike at/above the bound raises even in these advisory
-# cells; the observed bands sit far under it.
+# cells unless the shared CPU-starvation control exception applies on a
+# ratio leg; the observed bands sit far under it.
 _B64_BAND_GAP_TOP_S = {
     12 * _MIB: 0.0112,
     32 * _MIB: 0.0293,
@@ -694,10 +697,11 @@ _RANK_FUSE_RATIO_BUDGET = 0.80
 # (~0.74 x its 85-230ms walls) as the band top, ratios 0.52-0.74 at the
 # worst windows. The gate's bound: 4x the cell's band top on the gap axis
 # AND max(0.80, 1.15 x 0.74) = 0.851 on the ratio axis; a GIL-signature
-# strike at/above either raises even in these advisory cells -- the
-# hash-expensive-id caveat's 0.98-1.00 ratio shape (the walk grown
-# interpreter-bound) convicts on the ratio axis exactly as a lost detach
-# would, by design of the bound.
+# strike at/above either raises even in these advisory cells unless the
+# shared CPU-starvation control exception applies -- the hash-expensive-id
+# caveat's 0.98-1.00 ratio shape (the walk grown interpreter-bound) convicts
+# on the ratio axis exactly as a lost detach would, by design of the bound,
+# when the box is not CPU-starved with a losing control.
 _RANK_BAND_GAP_TOP_S = 0.0284
 _SCORE_FUSE_BAND_GAP_TOP_S = 0.170
 _FUSION_BAND_RATIO_TOP = 0.74
@@ -752,9 +756,10 @@ _CONTENT_HASH_RATIO_BUDGET = 0.80
 # worst gaps 23.3-32.2ms, ratios 0.45-0.60 over the two load windows. The
 # gate's bound: 4 x 32.2ms = 129ms of gap AND max(0.80, 1.15 x 0.60) = 0.80
 # of ratio (0.80 binding); a GIL-signature strike at/above either raises
-# even in this advisory cell -- a lost walk (the detach removed from the
-# emission pass) holds the whole ~42-60ms wall at ratio ~1.0 and convicts
-# on the ratio axis.
+# even in this advisory cell unless the shared CPU-starvation control
+# exception applies -- a lost walk (the detach removed from the emission
+# pass) holds the whole ~42-60ms wall at ratio ~1.0 and convicts on the
+# ratio axis.
 _CONTENT_HASH_BAND_GAP_TOP_S = 0.0322
 _CONTENT_HASH_BAND_RATIO_TOP = 0.60
 
@@ -785,7 +790,8 @@ _LSH_RATIO_BUDGET = 0.75
 # ``_strikes_within_band``): the by-design walk + marshalling band --
 # worst gaps 32-53ms, ratios 0.47-0.61. The gate's bound: 4 x 53ms = 212ms
 # of gap AND max(0.75, 1.15 x 0.61) = 0.75 of ratio (0.75 binding); a
-# GIL-signature strike at/above either raises even in this advisory cell.
+# GIL-signature strike at/above either raises even in this advisory cell
+# unless the shared CPU-starvation control exception applies.
 _LSH_BAND_GAP_TOP_S = 0.053
 _LSH_BAND_RATIO_TOP = 0.61
 
@@ -996,6 +1002,15 @@ _ADVISORY_RATIO_BUDGET = 0.75
 #   (the dense search: 171ms by design of a 214ms wall, against a held
 #   ~215ms wall).
 #
+# For ratio-budget cells the gap bound is load-scaled unconditionally by
+# ``1 / share`` while ``0 < share < _SATURATED_CPU_SHARE``; and because
+# severe CPU starvation can stretch even a by-design GIL-versus-detached
+# split to a whole-wall gap, when every strike is under that share floor,
+# inside the load-scaled gap band, and the idle-loop control also cannot beat
+# the smallest strike, the shared advisory verdict excuses the
+# saturated-runner wall. Ceiling-only cells never take that exception and
+# keep the unscaled absolute wall gate.
+#
 # A cell whose by-design band is the suite's ping floor passes no band
 # arguments: the default band top below puts the gap bound (4 x 15ms = 60ms)
 # under the 100ms ceiling, so any dirty sample (>= 100ms, >= 6.7x the floor
@@ -1011,9 +1026,12 @@ def _gap_within_load_scaled_band(
     gap: float, share: float, band_top_s: float | None
 ) -> bool:
     """Whether one ratio-cell strike stays inside the base gap band or the
-    finite band explained by its process CPU share. Keeping this axis
-    separate lets the idle-loop control arbitrate ratio failures without
-    excusing a gap past even its load-scaled bound."""
+    finite band explained by its process CPU share. The scaling is
+    unconditional for ratio cells (any positive share under
+    ``_SATURATED_CPU_SHARE``, with or without a per-thread runqueue account);
+    ceiling-only cells keep their absolute wall gate unscaled instead. Keeping
+    this axis separate lets the idle-loop control arbitrate ratio failures
+    without excusing a gap past even its load-scaled bound."""
     if band_top_s is None:
         return False
     gap_bound = _BAND_STRETCH_MULTIPLE * band_top_s
@@ -1038,15 +1056,16 @@ def _strikes_within_band(
     alone -- the ratio there is the documented sub-ping artifact, and a
     lost detach is a whole-wall hold the gap axis catches.
 
-    A ratio-budget cell whose process was starved by the box (process CPU
-    share under ``_SATURATED_CPU_SHARE`` on a box without the per-thread
-    runqueue account) has its wall gap bound load-scaled by ``1 / share``:
-    a by-design wall stretches by the inverse of the share the box gives the
-    process (measured 404ms of a 491ms operation at 14.5% share against a
-    quiet 38-64ms band). The scaling is finite -- a gap past even
+    A ratio-budget cell whose process CPU share is positive and under
+    ``_SATURATED_CPU_SHARE`` has its wall gap bound load-scaled by
+    ``1 / share`` unconditionally, regardless of the kernel's runqueue
+    account: a by-design wall stretches by the inverse of the share the box
+    gives the process (measured 404ms of a 491ms operation at 14.5% share
+    against a quiet 38-64ms band). The scaling is finite -- a gap past even
     ``gap_bound / share`` still raises -- and the ratio axis stays fixed and
-    still convicts a lost detach (ratio ~1.0). Ceiling-only cells keep the
-    unscaled wall gap gate unconditionally."""
+    still convicts a lost detach (ratio ~1.0). Ceiling-only cells
+    (``ratio_budget is None``) keep the unscaled absolute wall gap gate
+    unconditionally and never take the control exception."""
     for gap, wall, _gap_cpu, share, _wait in strikes:
         if ratio_budget is None:
             if band_top_s is None or gap >= _BAND_STRETCH_MULTIPLE * band_top_s:
@@ -1214,18 +1233,16 @@ def _excuse_band_or_raise(
     band_ratio_top: float | None,
     regression: str,
 ) -> None:
-    """The advisory-band verdict every advisory-class cell raises through (the
-    shared responsiveness verdict's advisory branch, the find_patterns-dense
-    tail, and the aio twin's final branch): the magnitude gate FIRST (the
-    lost-detach case -- the unconditional excuse passed a lost detach at
-    ratio 1.00, ~40x the cell's own band). In-band GIL-signature
-    strikes are excused with the printed record (``_excuse_band_stretch``);
-    a strike at/above the bound (``_strikes_within_band``) raises HERE,
-    unless a ratio-budget cell's caller already consulted the idle-loop
-    control because every strike saw a box-starved process; ceiling-only cells
-    keep the wall gate unconditionally. ``regression`` is the cell's own
-    sentence for what the conviction means (the marshalling band blew out, or
-    the detach was lost)."""
+    """The advisory-band magnitude gate every advisory-class cell raises
+    through (called from the shared ``_advisory_band_verdict``): in-band
+    GIL-signature strikes are excused with the printed record
+    (``_excuse_band_stretch``), and a strike at/above the bound
+    (``_strikes_within_band``) raises HERE. The shared verdict consults the
+    idle-loop control first for ratio-budget starved strikes; ceiling-only
+    cells (``ratio_budget is None``) keep the absolute wall gate
+    unconditionally and never take that exception. ``regression`` is the
+    cell's own sentence for what the conviction means (the marshalling band
+    blew out, or the detach was lost)."""
     if _strikes_within_band(strikes, ratio_budget, band_top_s, band_ratio_top):
         _excuse_band_stretch(label, strikes)
         return
@@ -1259,6 +1276,53 @@ def _excuse_band_or_raise(
             else ""
         )
         + " (tests/test_gil_release.py, _excuse_band_or_raise)"
+    )
+
+
+async def _advisory_band_verdict(
+    label: str,
+    strikes: list[tuple[float, float, float, float, float]],
+    *,
+    samples: int,
+    excused: int,
+    ratio_budget: float | None,
+    band_top_s: float | None,
+    band_ratio_top: float | None,
+    regression: str,
+) -> None:
+    """The one advisory-band verdict shared by the responsiveness path, the
+    find_patterns dense cell, and the score-fusion aio twin.
+
+    The magnitude gate is authoritative for lost-detach shapes: in-band
+    GIL-signature strikes (``_strikes_within_band``) are excused as the
+    by-design band stretching, and a strike past the bound raises through
+    ``_excuse_band_or_raise``. The one exception is a ratio-budget cell whose
+    every strike is CPU-starved under ``_SATURATED_CPU_SHARE`` and still
+    inside the load-scaled gap band: there the idle-loop control arbitrates
+    first, and a control that cannot beat the smallest strike excuses the
+    saturated-runner wall as unjudgeable. Ceiling-only cells
+    (``ratio_budget is None``) keep the absolute wall gate unconditionally and
+    never take that exception."""
+    if (
+        ratio_budget is not None
+        and not _strikes_within_band(strikes, ratio_budget, band_top_s, band_ratio_top)
+        and all(
+            _gap_within_load_scaled_band(gap, share, band_top_s)
+            for gap, _wall, _gap_cpu, share, _wait in strikes
+        )
+        and all(share < _SATURATED_CPU_SHARE for *_rest, share, _wait in strikes)
+        and await _excusable_under_control(label, strikes)
+    ):
+        return
+    _excuse_band_or_raise(
+        label,
+        strikes,
+        samples=samples,
+        excused=excused,
+        ratio_budget=ratio_budget,
+        band_top_s=band_top_s,
+        band_ratio_top=band_ratio_top,
+        regression=regression,
     )
 
 
@@ -1339,16 +1403,18 @@ async def _assert_loop_stays_responsive(
     are excused with a printed record (the timing lane runs ``-rP``, so the
     record surfaces in CI); windows the thread spent futex-blocked on the GIL
     while the worker burned the CPU move on. Tier 3 (advisory-class budgets
-    only): the magnitude gate -- in-band GIL-signature strikes are excused
-    as the band stretching (``_excuse_band_or_raise``); a strike at/above
-    the bound raises there, before any further arbitration: a lost detach is
-    a whole-wall hold no environment produces, and the control's
-    unjudgeability excuse (a wall RATIO a saturated box cannot judge) does
-    not reach it. Tier 4 (every other budget): the surviving GIL-signature
-    strikes are judged RELATIVE to the idle-loop control sampled in the same
-    run (``_excusable_under_control``) -- the wakeup tail reaches every
-    thread under saturation, so only a box whose idle loop holds the ping
-    floor can convict. The teeth are exactly the doctrine's: a regression
+    only): the shared advisory verdict (``_advisory_band_verdict``) --
+    in-band GIL-signature strikes are excused as the band stretching; a
+    ratio-budget strike past the magnitude bound still consults the
+    idle-loop control when every strike is CPU-starved under
+    ``_SATURATED_CPU_SHARE`` inside the load-scaled gap band, and a losing
+    control excuses it; otherwise ``_excuse_band_or_raise`` raises there.
+    Ceiling-only cells keep the absolute wall gate unscaled and never take
+    that control exception. Tier 4 (every other budget): the surviving
+    GIL-signature strikes are judged RELATIVE to the idle-loop control
+    sampled in the same run (``_excusable_under_control``) -- the wakeup
+    tail reaches every thread under saturation, so only a box whose idle
+    loop holds the ping floor can convict. The teeth are exactly the doctrine's: a regression
     that blocks the loop while the machine had CPU to give -- and the
     control stays free -- fails loudly in this verdict; a saturated box
     cannot judge a wall ratio or an absolute wall pin at all (99-100%
@@ -1402,28 +1468,17 @@ async def _assert_loop_stays_responsive(
     # the ceiling-only cells' detach teeth real at every budget level. Under
     # severe CPU starvation even a by-design GIL-versus-detached split reads
     # a whole-wall gap (the heartbeat thread loses every wakeup in both
-    # phases); when every strike saw the process starved under the saturation
-    # floor, the idle-loop control is the judge before the magnitude gate can
-    # convict, while the ceiling-only cells keep their gate unconditionally.
+    # phases) and the ratio-budget gap bound is load-scaled unconditionally by
+    # 1/share; when every strike saw the process starved under the saturation
+    # floor inside that band, the idle-loop control is the judge before the
+    # magnitude gate can convict, while ceiling-only cells keep their absolute
+    # wall gate unconditionally and never take the control exception.
     # The 0.30-budget cells keep their teeth one tier down (a lost detach
     # reads ratio ~1.0 against a by-design marshalling of ~10% -- nothing
     # environmental reaches that budget), alongside the red-side
     # discriminators and the canned verdict pins.
     if ratio_budget is None or ratio_budget >= _ADVISORY_RATIO_BUDGET:
-        if (
-            ratio_budget is not None
-            and not _strikes_within_band(
-                strikes, ratio_budget, band_top_s, band_ratio_top
-            )
-            and all(
-                _gap_within_load_scaled_band(gap, share, band_top_s)
-                for gap, _wall, _gap_cpu, share, _wait in strikes
-            )
-            and all(share < _SATURATED_CPU_SHARE for *_rest, share, _wait in strikes)
-            and await _excusable_under_control("the event loop was blocked", strikes)
-        ):
-            return
-        _excuse_band_or_raise(
+        await _advisory_band_verdict(
             "the event loop was blocked",
             strikes,
             samples=samples,
@@ -1596,7 +1651,8 @@ def test_b64_encode_bytes_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
       313ms, ``_B64_BAND_GAP_TOP_S``) AND, on the ratio legs, under
       max(0.80, 1.15 x the leg's measured ratio top) (``_B64_BAND_RATIO_TOP``
       -- 0.80 binding at 32 and 96 MiB, the measured tops 0.58/0.50); a
-      strike at/above either raises even in these advisory cells.
+      strike at/above either raises even in these advisory cells unless the
+      shared CPU-starvation control exception applies on a ratio leg.
     - The red side, same placement: ``base64.b64encode(...).decode("ascii")``
       holds the GIL for the encode: measured 122.7-127.6ms of 188-199ms walls
       at 96 MiB, reproducing the ~150ms GIL-held b64encode observation at
@@ -2549,7 +2605,8 @@ def test_b64_decode_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     own band top (12 MiB 47ms / 32 MiB 91ms, ``_B64_DECODE_BAND_GAP_TOP_S``)
     AND, on the 32 MiB ratio leg, under max(0.80, 1.15 x 0.35) = 0.80 of
     ratio (``_B64_DECODE_BAND_RATIO_TOP``, 0.80 binding); a strike at/above
-    either raises even in these advisory cells."""
+    either raises even in these advisory cells unless the shared
+    CPU-starvation control exception applies on the ratio leg."""
     corpus = corpus_b64("prose", size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(
@@ -3423,10 +3480,10 @@ _SEARCH_DENSE_RATIO_BUDGET = 0.90
 # pre-PR green runs' worst gaps (171.0-174.7ms) and its ratio share
 # (0.76-0.80). The gate's bound: a GIL-signature strike is excused only
 # under 4 x 174.7ms = 699ms of gap AND under max(0.90, 1.15 x 0.80) = 0.92
-# of ratio; a strike at/above either raises even in this advisory cell (the
-# lost detach at ratio ~1.0 convicts on the ratio axis; the observed
-# load-stretch of this band, 165 -> 217ms, stays under both bounds with
-# room to spare).
+# of ratio; a strike at/above either raises even in this advisory cell
+# unless the shared CPU-starvation control exception applies (the lost
+# detach at ratio ~1.0 convicts on the ratio axis; the observed load-stretch
+# of this band, 165 -> 217ms, stays under both bounds with room to spare).
 _SEARCH_DENSE_BAND_GAP_TOP_S = 0.1747
 _SEARCH_DENSE_BAND_RATIO_TOP = 0.80
 
@@ -3459,9 +3516,12 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     band-stretch excuse covers only GIL-signature strikes under 4 x 174.7ms
     = 699ms of gap AND under max(0.90, 1.15 x 0.80) = 0.92 of ratio (see
     ``_SEARCH_DENSE_BAND_GAP_TOP_S``); a strike at/above either raises even
-    in this advisory cell -- the lost-detach shape convicts on the ratio
-    axis, and the observed load-stretch (165 -> 217ms, ratio intact) stays
-    well inside both bounds.
+    in this advisory cell, except the shared control exception: a
+    ratio-budget strike past the bound still excused when every strike is
+    CPU-starved under ``_SATURATED_CPU_SHARE`` inside the load-scaled gap
+    band and the idle-loop control cannot beat the smallest strike (the
+    observed load-stretch 165 -> 217ms, ratio intact, stays well inside both
+    bounds anyway).
 
     Guidance (recorded in docs/performance.md): ~0.13µs of GIL hold per
     match on a plain-``Vec`` list return: ~13ms at 100k matches (document
@@ -3492,39 +3552,23 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
         _excuse_starvation("the find_patterns marshalling band", ratio_strikes)
         return
     # The 0.90 budget is the advisory plain-``Vec`` list class (the by-design
-    # GIL-held match-list marshalling dominates the wall): the band pin is
-    # advisory under the doctrine, bounded by the magnitude gate -- a
-    # GIL-signature strike past the band's own magnitude raises here (the
-    # lost detach at ratio ~1.0 convicts on the ratio axis), only in-band
-    # stretches are excused with a record (the detach teeth live in the
-    # 0.30-budget cells and the sparse sibling's dense-counterpart).
+    # GIL-held match-list marshalling dominates the wall): the shared advisory
+    # verdict's magnitude gate, with the load-scaled gap band and control
+    # exception for a CPU-starved box.
     band_label = f"the find_patterns marshalling band ({match_counts[0]} matches in the corpus)"
-    if (
-        not _strikes_within_band(
+    asyncio.run(
+        _advisory_band_verdict(
+            band_label,
             strikes,
-            _SEARCH_DENSE_RATIO_BUDGET,
-            _SEARCH_DENSE_BAND_GAP_TOP_S,
-            _SEARCH_DENSE_BAND_RATIO_TOP,
+            samples=_SAMPLES,
+            excused=len(observed) - len(strikes),
+            ratio_budget=_SEARCH_DENSE_RATIO_BUDGET,
+            band_top_s=_SEARCH_DENSE_BAND_GAP_TOP_S,
+            band_ratio_top=_SEARCH_DENSE_BAND_RATIO_TOP,
+            regression="either the match-list marshalling blew past its measured "
+            "band (~160-165ms above the ping floor for ~1.28M matches) or the "
+            "search lost its detach (ratio ~1.0) (src/search_impl.rs)",
         )
-        and all(
-            _gap_within_load_scaled_band(gap, share, _SEARCH_DENSE_BAND_GAP_TOP_S)
-            for gap, _wall, _gap_cpu, share, _wait in strikes
-        )
-        and all(share < _SATURATED_CPU_SHARE for *_rest, share, _wait in strikes)
-        and asyncio.run(_excusable_under_control(band_label, strikes))
-    ):
-        return
-    _excuse_band_or_raise(
-        band_label,
-        strikes,
-        samples=_SAMPLES,
-        excused=len(observed) - len(strikes),
-        ratio_budget=_SEARCH_DENSE_RATIO_BUDGET,
-        band_top_s=_SEARCH_DENSE_BAND_GAP_TOP_S,
-        band_ratio_top=_SEARCH_DENSE_BAND_RATIO_TOP,
-        regression="either the match-list marshalling blew past its measured "
-        "band (~160-165ms above the ping floor for ~1.28M matches) or the "
-        "search lost its detach (ratio ~1.0) (src/search_impl.rs)",
     )
 
 
@@ -5547,7 +5591,8 @@ def test_lsh_candidates_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     lost-detach case): the band-stretch excuse covers only GIL-signature
     strikes under 4 x 53ms = 212ms of gap AND under max(0.75, 1.15 x 0.61)
     = 0.75 of ratio (``_LSH_BAND_GAP_TOP_S``); a strike at/above either
-    raises even in this advisory cell."""
+    raises even in this advisory cell unless the shared CPU-starvation
+    control exception applies."""
     n_sigs, num_perm = size
     signatures = _lsh_signatures(n_sigs, num_perm)
     asyncio.run(
@@ -5603,7 +5648,8 @@ def test_content_hash_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     band-stretch excuse covers only GIL-signature strikes under 4 x 32.2ms
     = 129ms of gap AND under max(0.80, 1.15 x 0.60) = 0.80 of ratio (see
     ``_CONTENT_HASH_BAND_GAP_TOP_S``); a strike at/above either raises
-    even in this advisory cell."""
+    even in this advisory cell unless the shared CPU-starvation control
+    exception applies."""
     obj = content_object(size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(
@@ -6039,7 +6085,8 @@ def test_rank_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -
     band-stretch excuse covers only GIL-signature strikes under 4 x 28.4ms
     = 114ms of gap AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (see
     ``_RANK_BAND_GAP_TOP_S``); a strike at/above either raises even in
-    this advisory cell."""
+    this advisory cell unless the shared CPU-starvation control exception
+    applies."""
     lists = _ranked_lists(200_000)
 
     def run_four() -> None:
@@ -6082,7 +6129,8 @@ def test_weighted_rank_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     excuse covers only GIL-signature strikes under 4 x 28.4ms = 114ms of
     gap AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (the
     rank_fuse cell's, see ``_RANK_BAND_GAP_TOP_S``); a strike at/above
-    either raises even in this advisory cell."""
+    either raises even in this advisory cell unless the shared
+    CPU-starvation control exception applies."""
     lists = _ranked_lists(400_000)
     weights = [2.0, 1.0, 1.0, 1.0, 0.5]
     asyncio.run(
@@ -6148,8 +6196,9 @@ def test_score_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() 
     worst, ~0.74 x its 230ms wall; this box's own measured top is
     32.6ms) AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (see
     ``_SCORE_FUSE_BAND_GAP_TOP_S``); a strike at/above either raises
-    even in this advisory cell -- the lost-detach shape (ratio ~1.0)
-    convicts on the ratio axis."""
+    even in this advisory cell unless the shared CPU-starvation control
+    exception applies -- the lost-detach shape (ratio ~1.0) convicts on
+    the ratio axis on a non-starved box."""
     lists = _scored_lists_for_gil(200_000)
     asyncio.run(
         _assert_loop_stays_responsive(
