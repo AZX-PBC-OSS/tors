@@ -6,7 +6,7 @@
     "python/tors/redactor.py",
     "python/tors/*.pyi",
     "python/tors/documents/*.pyi",
-    "tools/typing_consumer.py"
+    "tests/test_typing_contracts.py"
   ],
   "extraPaths": ["python"],
   "reportMissingImports": true,

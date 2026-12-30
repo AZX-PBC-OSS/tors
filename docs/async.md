@@ -8,6 +8,7 @@ pre-wired fix for the functions where that matters:
 ```python
 import tors.aio  # the facade is its own module, imported explicitly
 
+corpus = ["the quick brown fox jumps over the lazy dog"]
 await tors.aio.tf_idf(corpus)
 ```
 

@@ -4857,8 +4857,9 @@ the semantic contract, not timing, is what is guaranteed):
 tors.utf8_byte_len("café")  # 5: three ASCII bytes + one two-byte é
 tors.utf8_byte_len("\U0001f600")  # 4: one astral codepoint, four bytes
 # the byte-cap gate a terminal handler spells on every success:
-if tors.utf8_byte_len(serialized_result) > 64 * 1024:
-    reject()  # over MAX_RESULT_BYTES — no bytes object built to find out
+serialized_result = "x" * 70_000
+tors.utf8_byte_len(serialized_result) > 64 * 1024
+# True: over MAX_RESULT_BYTES; no bytes object built to find out
 ```
 
 Error parity is exact: a `str` holding lone surrogates cannot be UTF-8-encoded,
@@ -4946,8 +4947,9 @@ tors.utf16_byte_len("café")  # 8: four BMP codepoints, 2 bytes each
 tors.utf16_byte_len("\U0001f600")  # 4: one astral codepoint, a surrogate pair
 tors.utf16_byte_len("東京")  # 4: two BMP codepoints — the UTF-8 count is 6
 # a JS/Windows column cap, counted without the 2n copy:
-if tors.utf16_byte_len(s) > 280:  # over 140 UTF-16 units: NVARCHAR(140)'s budget
-    reject()
+value = "x" * 141
+tors.utf16_byte_len(value) > 280
+# True: over 140 UTF-16 units: NVARCHAR(140)'s budget
 ```
 
 The surrogate lane is REFUSAL PARITY with the replaced expression, measured
@@ -5127,7 +5129,7 @@ leftmost-longest scan could not do. Boundaries compose with both folding modes.
 
 ```python
 cp = tors.CompiledPatterns(["cat", "catalogue"])  # pay the automaton build once
-for doc in corpus:
+for doc in ["the cat sat", "no animals here"]:
     cp.find(doc)  # O(1) automaton reuse per call
 cp.contains("no animals here")  # False
 cp.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
@@ -5139,7 +5141,11 @@ overlapping = tors.CompiledPatterns(["aa", "aba"])
 overlapping.find("aaba")  # [(0, 2, 0)]: leftmost-longest, non-overlapping
 overlapping.find_overlapping("aaba")  # [(0, 2, 0), (1, 4, 1)]: both occurrences
 overlapping.find_overlapping("aaba", max_matches=2)  # the same list, exactly at the budget
-overlapping.find_overlapping("aaba", max_matches=1)  # ValueError: kind 'match_limit_exceeded'
+try:
+    overlapping.find_overlapping("aaba", max_matches=1)
+except ValueError as exc:
+    exc.kind
+    # 'match_limit_exceeded'
 ```
 
 ## `tors.CompiledRegex`
@@ -7211,8 +7217,10 @@ tors.repair_json('```json\n{"ok": true}\n```')
 # '{"ok": true}'
 
 # a multi-block response: pull the json blocks, repair each
+response = 'Draft:\n```json\n{"ok": false}\n```\nNext:\n```json\n{"ok": true}\n```'
 blocks = tors.extract_code_blocks(response, lang="json")
 repaired = [tors.repair_json(code) for _, code, _, _ in blocks]
+# ['{"ok": false}', '{"ok": true}']
 ```
 
 **`skip_json_loads`** skips the upfront strict parse only, forcing the
@@ -9017,6 +9025,8 @@ tors.fuzzy_align_tokens(["2024"], ["2025"], token_threshold=0.75)
 `asyncio.to_thread` (see [Async use](async.md)).
 
 ```python
+import tors.aio
+
 await tors.aio.fuzzy_align_tokens(["colour", "fox"], ["the", "quick", "color", "fox"])
 # {'start': 2, 'end': 4, 'score': 0.9166665, 'cost': 0.166667, 'operations': None}
 ```
@@ -9851,6 +9861,9 @@ quadratic scan on pathological long `Close`/`Sp` runs after `.` / `ATerm`;
 bound untrusted input sizes before calling.
 
 ```python
+import tors
+import tors.aio
+
 md = "# Guide\n\nIntro paragraph.\n\n## Setup\n\nInstall the package."
 chunks = tors.chunk_markdown(md, 40)
 # [{'start': 0, 'end': 25, 'section_path': ('Guide',)},
@@ -9864,8 +9877,8 @@ tors.chunk_markdown("alpha beta gamma delta epsilon zeta", 18, overlap=6)
 #  {'start': 11, 'end': 23, 'section_path': ()},
 #  {'start': 17, 'end': 35, 'section_path': ()}]
 
-await tors.aio.chunk_markdown(md, 40)
-# same chunks as tors.chunk_markdown(md, 40)
+await tors.aio.chunk_markdown(md, 40) == chunks
+# True
 ```
 
 ## `tors.chunk_to_budget` / `tors.chunk_to_offsets`
@@ -11911,7 +11924,9 @@ tors.shingle_dice("alpha beta gamma delta epsilon zeta",
                   "alpha beta gamma eta theta iota")
 # 0.25: the same agreement, small-set-weighted
 tors.shingle_jaccard("", "alpha beta gamma")
-# 0.0; tors.shingle_jaccard("", "") -> 1.0 (the empty-set convention)
+# 0.0
+tors.shingle_jaccard("", "")
+# 1.0: the empty-set convention
 ```
 
 Bounds: `width` must be >= 1 (`ValueError`), rides the `__index__`
@@ -13673,10 +13688,12 @@ metadata is absent (a source tree imported off-path) it answers
 lie about).
 
 ```python
+import importlib.metadata
+
 import tors
 
-tors.__version__
-# '0.15.1'
+tors.__version__ == importlib.metadata.version("tors")
+# True
 ```
 
 ## `tors.documents`
@@ -14999,7 +15016,7 @@ import tors.documents
 tors.documents.pdf_page_labels("labeled.pdf")
 # ['iii', 'iv', 'v', 'A-1', 'A-2', 'cover']
 #  lower-roman from 3, decimal with the "A-" prefix, the constant "cover"
-tors.documents.pdf_page_labels(data=b"%PDF-1.4\n...")   # a tree-less PDF
+tors.documents.pdf_page_labels("two_page.pdf")   # a tree-less PDF
 # [None, None]: declared nowhere — fabricating the ordinal is the caller's call
 ```
 
@@ -15429,9 +15446,17 @@ with tors.documents.PdfDocument.open("two_page.pdf") as doc:
     doc.page_count           # 2, cached at open
     doc.outlines()           # [], no outline tree in this document
     doc.form_fields()        # [], no AcroForm in this document
-    doc.page_markdown()      # the same two strings as pdf_page_markdown
-    doc.to_text()            # the same text as to_text(...)[1]
-# closed here; doc.page_count now raises ValueError("PdfDocument is closed")
+    doc.page_markdown() == tors.documents.pdf_page_markdown("two_page.pdf")
+    # True
+    doc.to_text() == tors.documents.to_text("two_page.pdf")[1]
+    # True
+doc.closed
+# True
+try:
+    doc.page_count
+except ValueError as exc:
+    str(exc)
+    # 'PdfDocument is closed'
 ```
 
 **Async**: [`tors.documents.aio.AsyncPdfDocument`](#torsdocumentsaio) is the

@@ -644,7 +644,7 @@ fields = tors.documents.pdf_form_fields("form.pdf")
 #  ('applicant.contact', 'radio', 'email'),
 #  ('applicant.signature', 'signature', True)]
 repr(fields[0])
-# PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)
+# 'PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)'
 ```
 
 `PdfFormField.__repr__` never prints `value` or `tooltip` (form values can
