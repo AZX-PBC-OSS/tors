@@ -3,9 +3,10 @@
 //!
 //! The JSON files under `tests/contracts/redaction` are the specification of
 //! record for the observable redaction domains. This target validates every
-//! file against the shared schema document, then executes every declared case
-//! through `tors`'s public entry points: `scrub_log_text`, `scrub_secrets`,
-//! `scrub_pii`, `CompiledRedactor`, and `CompiledKeyMatcher`.
+//! file against the shared JSON Schema when the `json` feature is enabled,
+//! then executes every declared case through `tors`'s public entry points:
+//! `scrub_log_text`, `scrub_secrets`, `scrub_pii`, `CompiledRedactor`, and
+//! `CompiledKeyMatcher`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -87,12 +88,23 @@ fn schema_json() -> Value {
     serde_json::from_str(&text).expect("the corpus schema parses")
 }
 
+fn schema_domains(schema: &Value) -> Vec<String> {
+    schema["properties"]["domain"]["enum"]
+        .as_array()
+        .expect("the schema declares the corpus domains")
+        .iter()
+        .map(|domain| {
+            domain
+                .as_str()
+                .expect("corpus domain names are strings")
+                .to_owned()
+        })
+        .collect()
+}
+
 fn check_on_disk_corpus_files(schema: &Value) {
-    let domains = schema["domains"]
-        .as_object()
-        .expect("the schema declares domains");
-    let mut expected: BTreeSet<String> = domains
-        .keys()
+    let mut expected: BTreeSet<String> = schema_domains(schema)
+        .into_iter()
         .map(|domain| format!("{domain}.json"))
         .collect();
     expected.insert("schema.json".to_owned());
@@ -120,18 +132,15 @@ fn check_on_disk_corpus_files(schema: &Value) {
 
 fn corpus_documents(schema: &Value) -> BTreeMap<String, Value> {
     check_on_disk_corpus_files(schema);
-    let domains = schema["domains"]
-        .as_object()
-        .expect("the schema declares domains");
-    domains
-        .keys()
+    schema_domains(schema)
+        .into_iter()
         .map(|domain| {
             let path = corpus_dir().join(format!("{domain}.json"));
             let text = fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
             let document: Value = serde_json::from_str(&text)
                 .unwrap_or_else(|err| panic!("{domain} corpus parses: {err}"));
-            (domain.clone(), document)
+            (domain, document)
         })
         .collect()
 }
@@ -151,59 +160,27 @@ fn string_list(value: &Value, context: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn nonempty_string_list(value: &Value, context: &str) -> Result<Vec<String>, String> {
-    let items = string_list(value, context)?;
-    if items.iter().any(|item| item.is_empty()) {
-        return Err(format!("{context} entries must be non-empty strings"));
-    }
-    Ok(items)
-}
-
-fn check_fields(
-    object: &Map<String, Value>,
-    required: &[String],
-    optional: &[String],
-    context: &str,
-) -> Result<(), String> {
-    let allowed: BTreeSet<&str> = required
-        .iter()
-        .chain(optional.iter())
-        .map(String::as_str)
-        .collect();
-    let mut unknown: Vec<&str> = object
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !allowed.contains(key))
-        .collect();
-    unknown.sort_unstable();
-    if !unknown.is_empty() {
-        return Err(format!("{context} has unknown fields: {unknown:?}"));
-    }
-    let mut missing: Vec<&str> = required
-        .iter()
-        .map(String::as_str)
-        .filter(|key| !object.contains_key(*key))
-        .collect();
-    missing.sort_unstable();
-    if !missing.is_empty() {
-        return Err(format!("{context} is missing required fields: {missing:?}"));
-    }
-    Ok(())
-}
-
-fn schema_list(value: &Value, context: &str) -> Result<Vec<String>, String> {
-    string_list(value, context)
-}
-
 fn splice_markers(value: &str) -> String {
     value.replace("%%", "")
 }
 
-fn validate_spans(
-    value: &Value,
-    span_fields: &[String],
-    context: &str,
-) -> Result<Vec<ExpectedSpan>, String> {
+fn spliced_list(value: &Value, context: &str) -> Result<Vec<String>, String> {
+    string_list(value, context)?
+        .into_iter()
+        .map(|entry| {
+            let spliced = splice_markers(&entry);
+            if spliced.is_empty() {
+                Err(format!(
+                    "{context} entries must be non-empty after splicing"
+                ))
+            } else {
+                Ok(spliced)
+            }
+        })
+        .collect()
+}
+
+fn decode_expected_spans(value: &Value, context: &str) -> Result<Vec<ExpectedSpan>, String> {
     let spans = value
         .as_array()
         .ok_or_else(|| format!("{context} expected_spans must be a list"))?;
@@ -212,27 +189,21 @@ fn validate_spans(
         .enumerate()
         .map(|(index, span)| {
             let span_context = format!("{context} span {index}");
-            let object = span
-                .as_object()
-                .ok_or_else(|| format!("{span_context} must be an object"))?;
-            check_fields(object, span_fields, &[], &span_context)?;
-            let start = object["start"]
+            let start = span["start"]
                 .as_u64()
                 .and_then(|entry| usize::try_from(entry).ok())
                 .ok_or_else(|| format!("{span_context} start must be a non-negative integer"))?;
-            let end = object["end"]
+            let end = span["end"]
                 .as_u64()
                 .and_then(|entry| usize::try_from(entry).ok())
                 .ok_or_else(|| format!("{span_context} end must be a non-negative integer"))?;
-            let rule = object["rule"]
+            let rule = span["rule"]
                 .as_str()
-                .filter(|entry| !entry.is_empty())
-                .ok_or_else(|| format!("{span_context} rule must be a non-empty string"))?
+                .ok_or_else(|| format!("{span_context} rule must be a string"))?
                 .to_owned();
-            let label = object["label"]
+            let label = span["label"]
                 .as_str()
-                .filter(|entry| !entry.is_empty())
-                .ok_or_else(|| format!("{span_context} label must be a non-empty string"))?
+                .ok_or_else(|| format!("{span_context} label must be a string"))?
                 .to_owned();
             Ok(ExpectedSpan {
                 start,
@@ -244,7 +215,7 @@ fn validate_spans(
         .collect()
 }
 
-fn validate_report_counts(value: &Value, context: &str) -> Result<BTreeMap<String, usize>, String> {
+fn decode_report_counts(value: &Value, context: &str) -> Result<BTreeMap<String, usize>, String> {
     let object = value
         .as_object()
         .ok_or_else(|| format!("{context} must be an object"))?;
@@ -260,9 +231,8 @@ fn validate_report_counts(value: &Value, context: &str) -> Result<BTreeMap<Strin
         .collect()
 }
 
-fn validate_report_spans(
+fn decode_report_spans(
     value: &Value,
-    span_fields: &[String],
     redactor: bool,
     context: &str,
 ) -> Result<Vec<ExpectedReportSpan>, String> {
@@ -274,52 +244,45 @@ fn validate_report_spans(
         .enumerate()
         .map(|(index, span)| {
             let span_context = format!("{context} span {index}");
-            let object = span
-                .as_object()
-                .ok_or_else(|| format!("{span_context} must be an object"))?;
-            check_fields(object, span_fields, &[], &span_context)?;
-            let start = object["start"]
+            let start = span["start"]
                 .as_u64()
                 .and_then(|entry| usize::try_from(entry).ok())
                 .ok_or_else(|| format!("{span_context} start must be a non-negative integer"))?;
-            let end = object["end"]
+            let end = span["end"]
                 .as_u64()
                 .and_then(|entry| usize::try_from(entry).ok())
                 .ok_or_else(|| format!("{span_context} end must be a non-negative integer"))?;
             let (name, label) = if redactor {
                 (
-                    object["rule"]
+                    span["rule"]
                         .as_str()
-                        .filter(|entry| !entry.is_empty())
-                        .ok_or_else(|| format!("{span_context} rule must be a non-empty string"))?
+                        .ok_or_else(|| format!("{span_context} rule must be a string"))?
                         .to_owned(),
                     Some(
-                        object["label"]
+                        span["label"]
                             .as_str()
-                            .filter(|entry| !entry.is_empty())
-                            .ok_or_else(|| {
-                                format!("{span_context} label must be a non-empty string")
-                            })?
+                            .ok_or_else(|| format!("{span_context} label must be a string"))?
                             .to_owned(),
                     ),
                 )
             } else {
                 (
-                    object["type"]
+                    span["type"]
                         .as_str()
-                        .filter(|entry| !entry.is_empty())
-                        .ok_or_else(|| format!("{span_context} type must be a non-empty string"))?
+                        .ok_or_else(|| format!("{span_context} type must be a string"))?
                         .to_owned(),
                     None,
                 )
             };
             let slice = splice_markers(
-                object["slice"]
+                span["slice"]
                     .as_str()
                     .ok_or_else(|| format!("{span_context} slice must be a string"))?,
             );
             if slice.is_empty() {
-                return Err(format!("{span_context} slice must be non-empty"));
+                return Err(format!(
+                    "{span_context} slice must be non-empty after splicing"
+                ));
             }
             Ok(ExpectedReportSpan {
                 start,
@@ -332,497 +295,186 @@ fn validate_report_spans(
         .collect()
 }
 
-fn validate_spec(case: &Value, schema: &Value, context: &str) -> Result<(), String> {
-    let operation = case["operation"]
-        .as_str()
-        .ok_or_else(|| format!("{context} operation must be a string"))?;
-    let spec = &case["spec"];
-    if operation == "scrub_log_text" || operation == "scrub_secrets" {
-        if let Some(name) = spec.as_str() {
-            if name.is_empty() {
-                return Err(format!("{context} string spec must be non-empty"));
-            }
-            return Ok(());
-        }
-        let items = spec.as_array().ok_or_else(|| {
-            format!("{context} spec must be a preset name or a list of rule names")
-        })?;
-        for (index, item) in items.iter().enumerate() {
-            if item.as_str().is_none_or(str::is_empty) {
-                return Err(format!(
-                    "{context} rule name {index} must be a non-empty string"
-                ));
-            }
-        }
-        return Ok(());
+fn decode_expected_report(
+    value: &Value,
+    operation: &str,
+    context: &str,
+) -> Result<ExpectedReport, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{context} expected_report must be an object"))?;
+    let redactor = operation == "redactor";
+    let mut report = ExpectedReport::default();
+    if let Some(redacted) = object.get("redacted") {
+        report.redacted = Some(decode_report_counts(
+            redacted,
+            &format!("{context} expected_report redacted"),
+        )?);
     }
-    if operation == "scrub_pii" {
-        let object = spec
-            .as_object()
-            .ok_or_else(|| format!("{context} pii spec must be an object"))?;
-        let optional_all = schema_list(&schema["pii_spec_fields"], "schema pii_spec_fields")?;
-        let optional: Vec<String> = optional_all
-            .into_iter()
-            .filter(|field| field != "rules")
-            .collect();
-        check_fields(
-            object,
-            &["rules".to_owned()],
-            &optional,
-            &format!("{context} pii spec"),
-        )?;
-        nonempty_string_list(&object["rules"], &format!("{context} pii spec rules"))?;
-        if let Some(families) = object.get("families") {
-            nonempty_string_list(families, &format!("{context} pii spec families"))?;
-        }
-        return Ok(());
+    if let Some(skipped) = object.get("skipped") {
+        report.skipped = Some(decode_report_counts(
+            skipped,
+            &format!("{context} expected_report skipped"),
+        )?);
     }
-    if operation == "redactor" {
-        let rules = spec
-            .as_array()
-            .ok_or_else(|| format!("{context} redactor spec must be a list of rules"))?;
-        let all_fields = schema_list(
-            &schema["redactor_rule_fields"],
-            "schema redactor_rule_fields",
-        )?;
-        let optional: Vec<String> = all_fields
-            .into_iter()
-            .filter(|field| field != "kind" && field != "name")
-            .collect();
-        for (index, rule) in rules.iter().enumerate() {
-            let rule_context = format!("{context} rule {index}");
-            let object = rule
-                .as_object()
-                .ok_or_else(|| format!("{rule_context} must be an object"))?;
-            check_fields(
-                object,
-                &["kind".to_owned(), "name".to_owned()],
-                &optional,
-                &rule_context,
-            )?;
-            for key in ["kind", "name"] {
-                if object[key].as_str().is_none_or(str::is_empty) {
-                    return Err(format!("{rule_context} {key} must be a non-empty string"));
-                }
-            }
-        }
-        return Ok(());
+    if let Some(counts) = object.get("counts") {
+        report.counts = Some(decode_report_counts(
+            counts,
+            &format!("{context} expected_report counts"),
+        )?);
     }
-    if operation == "key_matcher" {
-        let object = spec
-            .as_object()
-            .ok_or_else(|| format!("{context} key_matcher spec must be an object"))?;
-        let all_fields = schema_list(
-            &schema["key_matcher_spec_fields"],
-            "schema key_matcher_spec_fields",
-        )?;
-        let optional: Vec<String> = all_fields
-            .into_iter()
-            .filter(|field| field != "keys")
-            .collect();
-        check_fields(
-            object,
-            &["keys".to_owned()],
-            &optional,
-            &format!("{context} key_matcher spec"),
-        )?;
-        nonempty_string_list(&object["keys"], &format!("{context} key_matcher keys"))?;
-        return Ok(());
+    if let Some(spans) = object.get("spans") {
+        report.spans = Some(decode_report_spans(
+            spans,
+            redactor,
+            &format!("{context} expected_report spans"),
+        )?);
     }
-    Err(format!("{context} has unknown operation {operation:?}"))
+    if let Some(spans) = object.get("folded_spans") {
+        report.folded_spans = Some(decode_report_spans(
+            spans,
+            redactor,
+            &format!("{context} expected_report folded_spans"),
+        )?);
+    }
+    Ok(report)
 }
 
-fn validate_corpus(
+#[cfg(feature = "json")]
+fn validate_against_schema(
     schema: &Value,
     documents: &BTreeMap<String, Value>,
-) -> Result<Vec<Case>, String> {
-    if schema["schema_version"].as_u64() != Some(1) {
-        return Err("schema_version must be 1".to_owned());
+) -> Result<(), String> {
+    jsonschema::meta::validate(schema)
+        .map_err(|err| format!("the corpus schema is not valid JSON Schema: {err}"))?;
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|err| format!("the corpus schema does not compile: {err}"))?;
+    for (domain, document) in documents {
+        if let Err(error) = validator.validate(document) {
+            let path = error.instance_path().to_string();
+            let location = if path.is_empty() {
+                domain.clone()
+            } else {
+                format!("{domain}{path}")
+            };
+            return Err(format!("{location}: {error}"));
+        }
     }
-    let schema_version = schema["schema_version"]
-        .as_u64()
-        .expect("schema version checked");
-    let domains = schema["domains"]
-        .as_object()
-        .ok_or_else(|| "schema domains must be an object".to_owned())?;
-    let operations = schema["operations"]
-        .as_object()
-        .ok_or_else(|| "schema operations must be an object".to_owned())?;
-    let document_domains: BTreeSet<&str> = documents.keys().map(String::as_str).collect();
-    let schema_domains: BTreeSet<&str> = domains.keys().map(String::as_str).collect();
-    if document_domains != schema_domains {
+    Ok(())
+}
+
+fn parse_cases(schema: &Value, documents: &BTreeMap<String, Value>) -> Result<Vec<Case>, String> {
+    let expected_domains: BTreeSet<String> = schema_domains(schema).into_iter().collect();
+    let actual_domains: BTreeSet<String> = documents.keys().cloned().collect();
+    if actual_domains != expected_domains {
         return Err(format!(
-            "corpus domains {document_domains:?} do not match schema domains {schema_domains:?}"
+            "corpus domains {actual_domains:?} do not match schema domains {expected_domains:?}"
         ));
     }
-    let supported_surfaces = schema_list(&schema["surfaces"], "schema surfaces")?;
-    let supported_surface_set: BTreeSet<&str> =
-        supported_surfaces.iter().map(String::as_str).collect();
-    let file_required = schema_list(&schema["file_fields"]["required"], "schema file_fields")?;
-    let file_optional = schema_list(&schema["file_fields"]["optional"], "schema file_fields")?;
-    let case_required = schema_list(&schema["case_fields"]["required"], "schema case_fields")?;
-    let case_optional = schema_list(&schema["case_fields"]["optional"], "schema case_fields")?;
-    let error_kinds = schema_list(&schema["error_kinds"], "schema error_kinds")?;
-    let fold_modes = schema_list(&schema["fold_modes"], "schema fold_modes")?;
-    let span_fields = schema_list(&schema["span_fields"], "schema span_fields")?;
-    let report_fields = schema["report_fields"]
-        .as_object()
-        .ok_or_else(|| "schema report_fields must be an object".to_owned())?;
-    let report_typed_span_fields = schema_list(
-        &schema["report_typed_span_fields"],
-        "schema report_typed_span_fields",
-    )?;
-    let report_redactor_span_fields = schema_list(
-        &schema["report_redactor_span_fields"],
-        "schema report_redactor_span_fields",
-    )?;
-
     let mut seen_ids = BTreeSet::new();
     let mut cases = Vec::new();
     for (domain, document) in documents {
         let object = document
             .as_object()
             .ok_or_else(|| format!("{domain} document must be an object"))?;
-        check_fields(object, &file_required, &file_optional, domain)?;
-        let comment = object["comment"]
-            .as_str()
-            .ok_or_else(|| format!("{domain} comment must be a string"))?;
-        if comment.is_empty() {
-            return Err(format!("{domain} comment must be non-empty"));
-        }
-        if object["schema_version"].as_u64() != Some(schema_version) {
-            return Err(format!("{domain} schema_version does not match the schema"));
-        }
-        if object["domain"].as_str() != Some(domain.as_str()) {
+        if object.get("domain").and_then(Value::as_str) != Some(domain.as_str()) {
             return Err(format!("{domain} document declares another domain"));
         }
-        let reserved_ids =
-            nonempty_string_list(&object["reserved_ids"], &format!("{domain} reserved_ids"))?;
+        let reserved_ids = string_list(
+            object
+                .get("reserved_ids")
+                .ok_or_else(|| format!("{domain} reserved_ids missing"))?,
+            &format!("{domain} reserved_ids"),
+        )?;
         for reserved_id in reserved_ids {
             if !seen_ids.insert(reserved_id.clone()) {
                 return Err(format!("duplicate reserved or case id {reserved_id:?}"));
             }
         }
-        let document_cases = object["cases"]
-            .as_array()
+        let document_cases = object
+            .get("cases")
+            .and_then(Value::as_array)
             .ok_or_else(|| format!("{domain} cases must be a list"))?;
-        let domain_operations = schema_list(
-            &domains[domain],
-            &format!("schema domains {domain} operations"),
-        )?;
         for case in document_cases {
             let case_object = case
                 .as_object()
                 .ok_or_else(|| format!("{domain} case must be an object"))?;
-            let id_hint = case_object
+            let id = case_object
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
-            let context = format!("{domain} case {id_hint:?}");
-            check_fields(case_object, &case_required, &case_optional, &context)?;
-            let id = case_object["id"]
-                .as_str()
                 .filter(|entry| !entry.is_empty())
-                .ok_or_else(|| format!("{context} id must be a non-empty string"))?
+                .ok_or_else(|| format!("{domain} case id must be a non-empty string"))?
                 .to_owned();
             if !seen_ids.insert(id.clone()) {
                 return Err(format!("duplicate reserved or case id {id:?}"));
             }
-            let case_context = format!("{domain} case {id:?}");
-            if case_object["domain"].as_str() != Some(domain.as_str()) {
-                return Err(format!(
-                    "{case_context} domain {:?} does not match {domain:?}",
-                    case_object["domain"]
-                ));
+            let context = format!("{domain} case {id:?}");
+            if case_object.get("domain").and_then(Value::as_str) != Some(domain.as_str()) {
+                return Err(format!("{context} domain does not match {domain:?}"));
             }
-            let operation = case_object["operation"]
-                .as_str()
-                .ok_or_else(|| format!("{case_context} operation must be a string"))?;
-            if !domain_operations.iter().any(|allowed| allowed == operation) {
-                return Err(format!(
-                    "{case_context} operation {operation:?} is not allowed in {domain}"
-                ));
-            }
-            let operation_schema = operations
-                .get(operation)
-                .ok_or_else(|| format!("{case_context} has unknown operation {operation:?}"))?;
-            validate_spec(case, schema, &case_context)?;
-            if case_object["input"].as_str().is_none() {
-                return Err(format!("{case_context} input must be a string"));
-            }
-            let options = case_object["options"]
-                .as_object()
-                .ok_or_else(|| format!("{case_context} options must be an object"))?;
-            let allowed_options = schema_list(
-                &operation_schema["options"],
-                &format!("schema operation {operation} options"),
+            let operation = case_object
+                .get("operation")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{context} operation must be a string"))?
+                .to_owned();
+            let spec = case_object
+                .get("spec")
+                .cloned()
+                .ok_or_else(|| format!("{context} spec missing"))?;
+            let input = splice_markers(
+                case_object
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{context} input must be a string"))?,
+            );
+            let options = case_object
+                .get("options")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("{context} options must be an object"))?
+                .clone();
+            let must_not_contain = spliced_list(
+                case_object
+                    .get("must_not_contain")
+                    .ok_or_else(|| format!("{context} must_not_contain missing"))?,
+                &format!("{context} must_not_contain"),
             )?;
-            let allowed_option_set: BTreeSet<&str> =
-                allowed_options.iter().map(String::as_str).collect();
-            let mut unknown_options: Vec<&str> = options
-                .keys()
-                .map(String::as_str)
-                .filter(|key| !allowed_option_set.contains(key))
-                .collect();
-            unknown_options.sort_unstable();
-            if !unknown_options.is_empty() {
-                return Err(format!(
-                    "{case_context} has unknown options: {unknown_options:?}"
-                ));
-            }
-            let required_options = schema_list(
-                &operation_schema["required_options"],
-                &format!("schema operation {operation} required_options"),
+            let must_preserve = spliced_list(
+                case_object
+                    .get("must_preserve")
+                    .ok_or_else(|| format!("{context} must_preserve missing"))?,
+                &format!("{context} must_preserve"),
             )?;
-            for required in &required_options {
-                if !options.contains_key(required) {
-                    return Err(format!(
-                        "{case_context} is missing required option {required:?}"
-                    ));
-                }
-            }
-            if let Some(fold_mode) = options.get("fold_mode") {
-                let name = fold_mode
-                    .as_str()
-                    .filter(|entry| !entry.is_empty())
-                    .ok_or_else(|| {
-                        format!("{case_context} fold_mode must be a non-empty string")
-                    })?;
-                if !fold_modes.iter().any(|allowed| allowed == name) {
-                    return Err(format!("{case_context} unknown fold_mode {name:?}"));
-                }
-                if case_object.contains_key("expected_spans") {
-                    return Err(format!(
-                        "{case_context} fold_mode cannot be combined with expected_spans"
-                    ));
-                }
-            }
-            for field in ["must_not_contain", "must_preserve"] {
-                let entries =
-                    nonempty_string_list(&case_object[field], &format!("{case_context} {field}"))?;
-                if entries.iter().any(|entry| splice_markers(entry).is_empty()) {
-                    return Err(format!(
-                        "{case_context} {field} entries must be non-empty after splicing"
-                    ));
-                }
-            }
-            let surfaces = nonempty_string_list(
-                &case_object["surfaces"],
-                &format!("{case_context} surfaces"),
+            let surfaces = string_list(
+                case_object
+                    .get("surfaces")
+                    .ok_or_else(|| format!("{context} surfaces missing"))?,
+                &format!("{context} surfaces"),
             )?;
-            if surfaces.is_empty() {
-                return Err(format!("{case_context} surfaces must be a non-empty list"));
-            }
-            let surface_set: BTreeSet<&str> = surfaces.iter().map(String::as_str).collect();
-            if surface_set.len() != surfaces.len() {
-                return Err(format!("{case_context} surfaces contains duplicates"));
-            }
-            let unknown_surfaces: Vec<&str> = surface_set
-                .iter()
-                .copied()
-                .filter(|surface| !supported_surface_set.contains(surface))
-                .collect();
-            if !unknown_surfaces.is_empty() {
-                return Err(format!(
-                    "{case_context} has unsupported surfaces: {unknown_surfaces:?}"
-                ));
-            }
-
-            let expectation = operation_schema["expectation"]
-                .as_str()
-                .ok_or_else(|| format!("schema operation {operation} expectation"))?;
-            let has_text = case_object.contains_key("expected_text");
-            let has_error = case_object.contains_key("expected_error_kind");
-            if expectation == "text_or_error" {
-                if has_text == has_error {
-                    return Err(format!(
-                        "{case_context} needs exactly one of expected_text and expected_error_kind"
-                    ));
-                }
-                if has_text {
-                    if case_object["expected_text"].as_str().is_none() {
-                        return Err(format!("{case_context} expected_text must be a string"));
-                    }
-                    if operation != "redactor" && case_object.contains_key("expected_spans") {
-                        return Err(format!(
-                            "{case_context} expected_spans requires the redactor operation"
-                        ));
-                    }
-                    if case_object.contains_key("refusal_code") {
-                        return Err(format!(
-                            "{case_context} refusal_code needs an error expectation"
-                        ));
-                    }
-                } else {
-                    let kind = case_object["expected_error_kind"].as_str().ok_or_else(|| {
-                        format!("{case_context} expected_error_kind must be a string")
-                    })?;
-                    if !error_kinds.iter().any(|known| known == kind) {
-                        return Err(format!(
-                            "{case_context} unknown expected_error_kind {kind:?}"
-                        ));
-                    }
-                    if let Some(code) = case_object.get("refusal_code")
-                        && code.as_str().is_none_or(str::is_empty)
-                    {
-                        return Err(format!(
-                            "{case_context} refusal_code must be a non-empty string"
-                        ));
-                    }
-                    if case_object.contains_key("expected_spans") {
-                        return Err(format!(
-                            "{case_context} expected_spans needs an expected_text"
-                        ));
-                    }
-                }
-                if case_object.contains_key("expected_match")
-                    || case_object.contains_key("expected_sensitive")
-                {
-                    return Err(format!(
-                        "{case_context} key matcher expectations need key_matcher"
-                    ));
-                }
-            } else if expectation == "match_and_sensitive" {
-                let expected_match = case_object
-                    .get("expected_match")
-                    .ok_or_else(|| format!("{case_context} expected_match is required"))?;
-                if !(expected_match.is_null() || expected_match.is_string()) {
-                    return Err(format!(
-                        "{case_context} expected_match must be a string or null"
-                    ));
-                }
-                if !case_object
-                    .get("expected_sensitive")
-                    .is_some_and(Value::is_boolean)
-                {
-                    return Err(format!(
-                        "{case_context} expected_sensitive must be a boolean"
-                    ));
-                }
-                for field in [
-                    "expected_text",
-                    "expected_error_kind",
-                    "expected_spans",
-                    "expected_report",
-                    "refusal_code",
-                ] {
-                    if case_object.contains_key(field) {
-                        return Err(format!(
-                            "{case_context} {field} is not valid for key_matcher"
-                        ));
-                    }
-                }
-            } else {
-                return Err(format!(
-                    "{case_context} has unknown expectation mode {expectation:?}"
-                ));
-            }
-
             let expected_spans = match case_object.get("expected_spans") {
-                Some(value) => Some(validate_spans(value, &span_fields, &case_context)?),
+                Some(value) => Some(decode_expected_spans(value, &context)?),
                 None => None,
             };
             let expected_report = match case_object.get("expected_report") {
+                Some(value) => Some(decode_expected_report(value, &operation, &context)?),
                 None => None,
-                Some(value) => {
-                    if !has_text {
-                        return Err(format!(
-                            "{case_context} expected_report needs an expected_text"
-                        ));
-                    }
-                    let allowed_report_fields = report_fields
-                        .get(operation)
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| {
-                            format!("{case_context} expected_report is not valid for {operation:?}")
-                        })?;
-                    let allowed_report_fields: Vec<String> = allowed_report_fields
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                    let object = value.as_object().ok_or_else(|| {
-                        format!("{case_context} expected_report must be an object")
-                    })?;
-                    if object.is_empty() {
-                        return Err(format!("{case_context} expected_report must not be empty"));
-                    }
-                    check_fields(
-                        object,
-                        &[],
-                        &allowed_report_fields,
-                        &format!("{case_context} expected_report"),
-                    )?;
-                    let mut report = ExpectedReport::default();
-                    if let Some(redacted) = object.get("redacted") {
-                        report.redacted = Some(validate_report_counts(
-                            redacted,
-                            &format!("{case_context} expected_report redacted"),
-                        )?);
-                    }
-                    if let Some(skipped) = object.get("skipped") {
-                        report.skipped = Some(validate_report_counts(
-                            skipped,
-                            &format!("{case_context} expected_report skipped"),
-                        )?);
-                    }
-                    if let Some(counts) = object.get("counts") {
-                        report.counts = Some(validate_report_counts(
-                            counts,
-                            &format!("{case_context} expected_report counts"),
-                        )?);
-                    }
-                    let redactor_operation = operation == "redactor";
-                    let report_span_fields = if redactor_operation {
-                        &report_redactor_span_fields
-                    } else {
-                        &report_typed_span_fields
-                    };
-                    if let Some(spans) = object.get("spans") {
-                        report.spans = Some(validate_report_spans(
-                            spans,
-                            report_span_fields,
-                            redactor_operation,
-                            &format!("{case_context} expected_report spans"),
-                        )?);
-                    }
-                    if let Some(spans) = object.get("folded_spans") {
-                        report.folded_spans = Some(validate_report_spans(
-                            spans,
-                            report_span_fields,
-                            redactor_operation,
-                            &format!("{case_context} expected_report folded_spans"),
-                        )?);
-                    }
-                    Some(report)
-                }
             };
             let expected_match = match case_object.get("expected_match") {
                 None => None,
                 Some(Value::Null) => Some(None),
                 Some(Value::String(value)) => Some(Some(splice_markers(value))),
-                Some(_) => None,
+                Some(_) => {
+                    return Err(format!("{context} expected_match must be a string or null"));
+                }
             };
-            let must_not_contain = string_list(
-                &case_object["must_not_contain"],
-                &format!("{case_context} must_not_contain"),
-            )?
-            .into_iter()
-            .map(|value| splice_markers(&value))
-            .collect();
-            let must_preserve = string_list(
-                &case_object["must_preserve"],
-                &format!("{case_context} must_preserve"),
-            )?
-            .into_iter()
-            .map(|value| splice_markers(&value))
-            .collect();
+            let expected_sensitive = case_object
+                .get("expected_sensitive")
+                .and_then(Value::as_bool);
             cases.push(Case {
                 id,
-                operation: operation.to_owned(),
-                spec: case_object["spec"].clone(),
-                input: splice_markers(case_object["input"].as_str().expect("input checked")),
-                options: Value::Object(options.clone()),
+                operation,
+                spec,
+                input,
+                options: Value::Object(options),
                 expected_text: case_object
                     .get("expected_text")
                     .and_then(Value::as_str)
@@ -834,9 +486,7 @@ fn validate_corpus(
                 expected_spans,
                 expected_report,
                 expected_match,
-                expected_sensitive: case_object
-                    .get("expected_sensitive")
-                    .and_then(Value::as_bool),
+                expected_sensitive,
                 must_not_contain,
                 must_preserve,
                 surfaces,
@@ -844,6 +494,15 @@ fn validate_corpus(
         }
     }
     Ok(cases)
+}
+
+fn validate_corpus(
+    schema: &Value,
+    documents: &BTreeMap<String, Value>,
+) -> Result<Vec<Case>, String> {
+    #[cfg(feature = "json")]
+    validate_against_schema(schema, documents)?;
+    parse_cases(schema, documents)
 }
 
 fn opt_strings(value: &Value, field: &str) -> Result<Option<Vec<String>>, String> {
@@ -1997,6 +1656,18 @@ fn pii_rule_parse_errors_panic_as_adapter_failures() {
     );
 }
 
+#[cfg(feature = "json")]
+#[test]
+fn shared_schema_is_valid_draft_2020_12() {
+    let schema = schema_json();
+    assert_eq!(
+        schema["$schema"].as_str(),
+        Some("https://json-schema.org/draft/2020-12/schema")
+    );
+    jsonschema::meta::validate(&schema).expect("the corpus schema passes meta-schema validation");
+}
+
+#[cfg(feature = "json")]
 #[test]
 fn shared_schema_validator_rejects_corpus_drift() {
     let schema = schema_json();
@@ -2006,12 +1677,12 @@ fn shared_schema_validator_rejects_corpus_drift() {
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["extra"] = Value::Bool(true);
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("unknown fields"), "{error}");
+    assert!(error.contains("extra"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]["unexpected"] = Value::Bool(true);
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("unknown fields"), "{error}");
+    assert!(error.contains("unexpected"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]
@@ -2019,13 +1690,18 @@ fn shared_schema_validator_rejects_corpus_drift() {
         .unwrap()
         .remove("input");
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("missing required fields"), "{error}");
+    assert!(error.contains("input"), "{error}");
 
     let mut documents = base.clone();
-    documents.get_mut("headers").unwrap()["cases"][0]["operation"] =
-        Value::String("key_matcher".to_owned());
+    let mut key_matcher_case = documents["key_matcher"]["cases"][0].clone();
+    key_matcher_case["id"] = Value::String("key-matcher-case-in-headers".to_owned());
+    key_matcher_case["domain"] = Value::String("headers".to_owned());
+    documents.get_mut("headers").unwrap()["cases"]
+        .as_array_mut()
+        .unwrap()
+        .push(key_matcher_case);
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("not allowed"), "{error}");
+    assert!(error.contains("operation"), "{error}");
 
     let mut documents = base.clone();
     let duplicate = documents["headers"]["cases"][0]["id"].clone();
@@ -2054,12 +1730,12 @@ fn shared_schema_validator_rejects_corpus_drift() {
         .unwrap()
         .push(Value::String("ruby".to_owned()));
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("unsupported surfaces"), "{error}");
+    assert!(error.contains("surfaces"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]["options"]["cap"] = Value::from(1);
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("unknown options"), "{error}");
+    assert!(error.contains("cap"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("redactor").unwrap()["cases"][0]["options"]["fold_mode"] =
@@ -2093,18 +1769,18 @@ fn shared_schema_validator_rejects_corpus_drift() {
         .unwrap()
         .remove("salt");
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("required option"), "{error}");
+    assert!(error.contains("salt"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]["expected_error_kind"] =
         Value::String("input_limit_exceeded".to_owned());
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("exactly one"), "{error}");
+    assert!(error.contains("expected_error_kind"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]["must_preserve"] = serde_json::json!([""]);
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("non-empty"), "{error}");
+    assert!(error.contains("must_preserve"), "{error}");
 
     let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]["must_preserve"] = serde_json::json!(["%%"]);
@@ -2112,20 +1788,23 @@ fn shared_schema_validator_rejects_corpus_drift() {
     assert!(error.contains("non-empty"), "{error}");
 
     let mut documents = base.clone();
-    documents.get_mut("headers").unwrap()["cases"][0]["surfaces"] = serde_json::json!([]);
+    let pii_cases = documents.get_mut("pii").unwrap()["cases"]
+        .as_array_mut()
+        .unwrap();
+    let pii_report_case = pii_cases.last_mut().unwrap();
+    pii_report_case["expected_report"]["spans"][0]["slice"] = Value::String("%%".to_owned());
     let error = validate_corpus(&schema, &documents).unwrap_err();
     assert!(error.contains("non-empty"), "{error}");
 
     let mut documents = base.clone();
+    documents.get_mut("headers").unwrap()["cases"][0]["surfaces"] = serde_json::json!([]);
+    let error = validate_corpus(&schema, &documents).unwrap_err();
+    assert!(error.contains("surfaces"), "{error}");
+
+    let mut documents = base.clone();
     documents.get_mut("headers").unwrap()["cases"][0]["expected_spans"] = serde_json::json!([]);
     let error = validate_corpus(&schema, &documents).unwrap_err();
-    assert!(error.contains("redactor"), "{error}");
-
-    let mut unknown_expectation = schema.clone();
-    unknown_expectation["operations"]["key_matcher"]["expectation"] =
-        Value::String("unknown".to_owned());
-    let error = validate_corpus(&unknown_expectation, &base).unwrap_err();
-    assert!(error.contains("unknown expectation mode"), "{error}");
+    assert!(error.contains("expected_spans"), "{error}");
 }
 
 #[cfg(feature = "fold")]
