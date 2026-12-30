@@ -143,8 +143,10 @@ pub fn lsh_candidates(signatures: &[Vec<u64>], bands: usize, rows: usize) -> Can
     // Memory stays the documented O(pairs) class — accumulator + merge
     // scratch + one band's emissions, never the bands x pairs a
     // collect-then-sort-once spelling would hold (12.8 GB at the
-    // 10k-identical shape); the pair buffers swap roles per band, so
-    // neither re-allocates after the second band. The flat `(key, idx)`
+    // 10k-identical shape). The three pair buffers are reused and swapped
+    // across bands and grow only when the accumulator or a band's pair
+    // count exceeds the prior high-water mark, keeping resident memory in
+    // the O(pairs) class. The flat `(key, idx)`
     // posting buffer is allocated once and reused across bands, so a band
     // with thousands of singleton bucket keys costs no per-key heap
     // vectors; its sort orders each equal-key run by ascending index.

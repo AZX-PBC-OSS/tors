@@ -7,10 +7,12 @@
 //! The pin: on a corpus where every document repeats the same shared
 //! vocabulary, total allocation calls must stay below one String per
 //! token occurrence (tokenization) plus one per `(doc, distinct term)`
-//! pair (the emitted-output budget). Cloning a term String per
-//! `(doc, term)` in the DF pass, the shape this pins against, adds
-//! exactly such a per-pair clone layer on top of tokenization and blows
-//! the bound; the interning implementation has no clone layer to add.
+//! pair. Output term strings are moved out of the per-document maps, not
+//! allocated per emitted pair, so the per-pair allowance is deliberate
+//! headroom above tokenization allocations. Cloning a term String per
+//! `(doc, term)` in the DF pass, the shape this pins against, adds a
+//! per-pair clone layer on top of tokenization that exceeds the bound;
+//! the interning implementation has no clone layer to add.
 
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;

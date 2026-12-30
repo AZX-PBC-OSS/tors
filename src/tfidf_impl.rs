@@ -110,8 +110,9 @@ pub fn tf_idf(
     // Intern each distinct corpus term once as a dense term id, then count
     // document frequency in those id slots: the DF pass never clones a
     // String per (doc, term) the way a `HashMap<String, _>` keyed by
-    // `term.clone()` would: one hash lookup of the existing key, and one
-    // owned copy only for a term's first appearance.
+    // `term.clone()` would. A hit does one hash lookup of the existing
+    // key; a term's first appearance does a `get` plus an `insert` and
+    // one owned copy.
     let mut term_ids: HashMap<String, u32> = HashMap::new();
     let mut document_frequency: Vec<u32> = Vec::new();
     for doc_counts in &per_doc {
