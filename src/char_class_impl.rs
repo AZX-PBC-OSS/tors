@@ -18,19 +18,21 @@
 /// Provenance: generated 2026-09-12 by intersecting a rustc enumeration of
 /// `char::is_alphanumeric()` with the running CPython 3.14's `re.compile(
 /// "\\w")` (Unicode 16.0.0, the UCD revision this table pins;
-/// the crate doctrine applies — on an older interpreter the only possible
+/// the crate doctrine applies: on an older interpreter the only possible
 /// divergence is on codepoints that revision leaves unassigned). Regen
 /// recipe (both files vendored under tools/): run step 1 against the
 /// pinned rustc, then step 2 to fold and diff:
 ///
 /// ```text
-/// rustc -O tools/enum.rs -o /tmp/enum && /tmp/enum > /tmp/rust_alnum.txt
-/// python3 tools/gen_word_demote_table.py /tmp/rust_alnum.txt
+/// tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT &&
+///   rustc -O tools/enum.rs -o "$tmp/enum" &&
+///   "$tmp/enum" > "$tmp/rust_alnum.txt" &&
+///   python3 tools/gen_word_demote_table.py "$tmp/rust_alnum.txt"
 /// ```
 ///
 /// Pinned inputs: rustc 1.100, UCD 16.0.0 (see PINNED_RUSTC /
 /// PINNED_UNIDATA in the script and the version-pin test in
-/// tests/test_scrub_log_text_parity.py — a toolchain or UCD jump that moves
+/// tests/test_scrub_log_text_parity.py: a toolchain or UCD jump that moves
 /// the recomputed ranges is a deliberate re-sync of the table, the pins,
 /// and the test together, never a silent edit.
 ///
@@ -349,7 +351,7 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
 /// reject (see [`WORD_DEMOTE_RANGES`]).
 ///
 /// The crate's single spelling of `\w`: `search_impl`'s word-boundary mode
-/// calls it for the same reason the redaction scanners do — one authority, so
+/// calls it for the same reason the redaction scanners do: one authority, so
 /// a pattern searched at a `\w` boundary and a secret masked at a `\w`
 /// boundary can never disagree about which scalars are word characters.
 #[cfg(any(feature = "search", feature = "redaction"))]
@@ -561,7 +563,7 @@ mod tests {
     #[test]
     fn space_table_exhaustive_definition_holds() {
         // Definition self-check over 0..0x110000, not UCD coverage: it is
-        // tautological against the definition by construction — its job is
+        // tautological against the definition by construction; its job is
         // only to fail if a future edit touches the definition without
         // updating the seam docs. UCD coverage lives in the split-out pins:
         // the Python-side exhaustive re-vs-isspace pin and the

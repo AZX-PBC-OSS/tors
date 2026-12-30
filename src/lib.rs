@@ -585,47 +585,47 @@
 //!   It pulls no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
 //!   no clock, and no document engine; `make lint`/`ci.yml` pin that with a
 //!   `cargo tree` check over the library graph.
-//! - `fold` — the folding core (`fold_impl`, `fold_table`, `casefold_table`):
+//! - `fold`: the folding core (`fold_impl`, `fold_table`, `casefold_table`):
 //!   the table-only modes are pure table work, and the NFKC modes add the
 //!   held `unicode-normalization` tables. Standalone `fold` compiles the whole
 //!   folding API with only `unicode-normalization` (and its transitives); it
 //!   is part of `full` and `tors-wasm`, never part of the lean
 //!   `redaction,utf16` graph.
-//! - `utf16` — the UTF-16 interop cores (`utf16_impl`): std only.
-//! - `encoding` — base64, charset validation, encoding detection/decoding,
+//! - `utf16`: the UTF-16 interop cores (`utf16_impl`): std only.
+//! - `encoding`: base64, charset validation, encoding detection/decoding,
 //!   UTF-8/UTF-16/UTF-32 codecs, and percent-encoding (`b64_impl`,
 //!   `charset_impl`, `encoding_impl`, `decode_impl`, `url_impl`, `utf*_impl`).
-//! - `search` — multi-pattern search and the escape/length scanners
+//! - `search`: multi-pattern search and the escape/length scanners
 //!   (`search_impl`, `scan_impl`); `regex` adds the compiled-regex core
 //!   (`regex_impl`) on top.
-//! - `phonetic` — the phonetic encoders (`phonetic_impl`) via `rphonetic`,
+//! - `phonetic`: the phonetic encoders (`phonetic_impl`) via `rphonetic`,
 //!   which transitively pulls `regex` (the crate's Beider-Morse dependency).
-//! - `random` — random generation and UUID parsing/building (`random_impl`,
+//! - `random`: random generation and UUID parsing/building (`random_impl`,
 //!   `uuid_impl`).
-//! - `hashing` — one-shot digests/HMAC and Merkle integrity (`hash_impl`,
+//! - `hashing`: one-shot digests/HMAC and Merkle integrity (`hash_impl`,
 //!   `merkle_impl`).
-//! - `json` — JSON validity, repair, schema-guided validation, and canonical
+//! - `json`: JSON validity, repair, schema-guided validation, and canonical
 //!   JSON/JCS forms (`json_valid_impl`, `json_repair`, `json_schema_impl`,
 //!   `canon_impl`, `jcs_impl`); it builds on `fuzzy` for suggestion metrics.
-//! - `diff`, `fuzzy`, `grounding` — diff opcodes, the fuzzy metrics and token
+//! - `diff`, `fuzzy`, `grounding`: diff opcodes, the fuzzy metrics and token
 //!   alignment, and grounding/coverage scoring (`diff_impl`, `fuzzy_impl`,
 //!   `fuzzy_align_impl`, `grounded_impl`, `grounding_impl`).
-//! - `normalize` — the normalization/finalize pipeline, Unicode forms, and the
+//! - `normalize`: the normalization/finalize pipeline, Unicode forms, and the
 //!   HTML text surface (`normalize_impl`, `finalize_impl`, `forms_impl`,
 //!   `html_impl`, `html_table`).
-//! - `chunk` — grapheme/word/sentence segmentation, truncation, fence and
+//! - `chunk`: grapheme/word/sentence segmentation, truncation, fence and
 //!   Markdown block parsing, and the chunkers including FastCDC
 //!   (`segmentation_impl`, `truncate_impl`, `chunk_*`, `fence_impl`,
 //!   `markdown_blocks_impl`).
-//! - `retrieval` — tokenization, stemming, TF-IDF/BM25, rank/score fusion,
+//! - `retrieval`: tokenization, stemming, TF-IDF/BM25, rank/score fusion,
 //!   MinHash/LSH/SimHash near-duplicate detection, and pipelines
 //!   (`tokenize_impl`, `forms_impl`, `tfidf_impl`, `bm25_impl`,
 //!   `rank_fusion_impl`, `score_fusion_impl`, `minhash_impl`, `lsh_impl`,
 //!   `simhash_impl`, `near_dup_impl`, `pipeline_impl`).
-//! - `chunk-quality` — the intrinsic chunk-quality metrics over chunk spans
+//! - `chunk-quality`: the intrinsic chunk-quality metrics over chunk spans
 //!   (`chunk_quality_impl`); it builds on `grounding` and `retrieval`.
-//! - `documents` — the document-format extraction cores plus their engines.
-//! - `pdf-render-tests` — test-only opt-in adding pdf_oxide's renderer for the
+//! - `documents`: the document-format extraction cores plus their engines.
+//! - `pdf-render-tests`: test-only opt-in adding pdf_oxide's renderer for the
 //!   render-anchored `pdf_impl` oracles; implies `documents` and is absent from
 //!   the shipped wheels.
 //! - `python` — the pyo3 binding layer; `extension-module` adds maturin's

@@ -469,7 +469,7 @@ pub(crate) fn bounded_str_list_capped(
 /// at a time), refuse a bare `str` up front (its characters would silently
 /// extract one by one), run `push` once per yielded item so per-item
 /// extraction errors propagate in iteration order, and abort past
-/// `max_items` with a catchable `ValueError` ([`too_many_items_err`]) — a
+/// `max_items` with a catchable `ValueError` ([`too_many_items_err`]): a
 /// custom `__iter__`/`__getitem__` that never ends would otherwise hold
 /// the GIL growing the batch until the process dies. `subject` is the
 /// call site's label for the walked argument in every message
@@ -515,7 +515,7 @@ pub(crate) fn bounded_sequence_walk(
 
 /// The bounded walks' cap refusal, one spelling shared by every call
 /// site: a catchable `ValueError` naming "too many items", deliberately
-/// generic (no numeric cap value) — the bound is a DoS backstop, not a
+/// generic (no numeric cap value); the bound is a DoS backstop, not a
 /// contract to advertise to sequence authors.
 pub(crate) fn too_many_items_err(subject: &str) -> PyErr {
     PyValueError::new_err(format!(
@@ -525,7 +525,7 @@ pub(crate) fn too_many_items_err(subject: &str) -> PyErr {
 
 /// One MinHash signature's rows for the LSH/estimator surfaces: a bounded
 /// walk ([`bounded_sequence_walk`]) whose elements are STRICT u64s, the
-/// values `minhash_signature` returns — exact ints, `bool` rejected, no
+/// values `minhash_signature` returns: exact ints, `bool` rejected, no
 /// per-element `__index__` dispatch (one dunder hop per element is an
 /// O(n * num_perm) interpreter cost no corpus-scale caller should buy;
 /// int-likes are the scalar-parameter courtesy, which `bands`/`rows`

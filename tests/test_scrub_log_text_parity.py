@@ -128,7 +128,7 @@ shapes, the suite's scrub corpus at three sizes, seed-free hypothesis lanes
 over four alphabets) and nightly lanes (the exhaustive short-string sweeps
 over the param-rule alphabet — 67,200 cells — the conninfo quoted-value
 grammar — 635 cells — and the OAuth escape value class — 29,524 cells — the
-``sweep`` lane, json_repair's precedent — and the ``timing`` thread-CPU
+``sweep`` lane, json_repair's precedent, and the ``timing`` thread-CPU
 ceiling and growth-ratio cells). Lane counts are reported per lane, never as one combined headline
 presented as the per-PR gate: per-PR is the default selection
 (``-m "not timing and not sweep"``); sweep + timing run once on the 3.12 leg.
@@ -5362,14 +5362,14 @@ def test_scrub_escaped_needle_chain_stays_linear_on_the_ws_run_shape() -> None:
     needles sharing one line, then a 200k trailing-whitespace run) scrubs
     inside 60ms of thread CPU. Derivation: the memoized pass is linear and
     measures ~0.4ms on this box (min-of-7, release), so 60ms is a ~140x sanity
-    margin that only a complexity regression can reach — without memoization,
+    margin that only a complexity regression can reach: without memoization,
     per-needle line-state recomputation was O(K*M) (~350ms on this exact
     input), so a return to the superlinear scan overshoots the ceiling ~6x
-    while any linear implementation — even one two orders of magnitude slower
-    per byte — stays under. Thread CPU ignores scheduler descheduling, so a
+    while any linear implementation, even one two orders of magnitude slower
+    per byte, stays under. Thread CPU ignores scheduler descheduling, so a
     loaded runner cannot stretch the linear pass past the ceiling; the debug
     (maturin-develop) build still runs an order of magnitude slower than
-    release — run timing cells in release. A timing-lane cell: the timing
+    release; run timing cells in release. A timing-lane cell: the timing
     lane's 3.12 leg runs it, per-PR matrix legs deselect it
     (``-m "not timing and not sweep"``)."""
     text = _NEEDLE_CHAIN_UNIT * 3_200 + " " * 200_000
@@ -5492,7 +5492,7 @@ def test_protocol_scanners_stay_within_cpu_ceiling_on_near_miss_floods(
     value, an `xkey=v&` flood whose longest-first name walk fails the `[?&]`
     anchor, an unterminated PEM header) must cost one pass, not a rescan per
     candidate. Each lane scrubs 200KB and 400KB of the unit under its own rule
-    inside 60ms of thread CPU — measured min-of-7 on the dev box is ~0.2-3.3ms
+    inside 60ms of thread CPU; measured min-of-7 on the dev box is ~0.2-3.3ms
     at 200KB and ~0.3-6.8ms at 400KB, an 8-180x margin only a complexity
     regression can reach (a quadratic rescan-per-candidate pass on 200KB costs
     ~100-500ms on these repeated `Authorization`, `Bearer`, `eyJ`, `=`, `:`,

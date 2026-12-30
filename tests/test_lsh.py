@@ -503,7 +503,7 @@ class TestBoundaryWalks:
     ends) used to hold the GIL growing the extracted batch until the
     process died; now the walk aborts past the shared batch bound with a
     catchable ``ValueError``. A ``Sequence`` whose ``__len__`` lies huge
-    (``2**62`` — the capacity-overrun class) answers exactly as the
+    (``2**62``, the capacity-overrun class) answers exactly as the
     honest list. The hostile cases run in a fresh interpreter (the
     ``tests/test_weighted_minhash.py`` pattern), so a regression fails
     this cell instead of taking the runner down."""

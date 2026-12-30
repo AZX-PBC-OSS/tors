@@ -3742,7 +3742,7 @@ mod tests {
         // an over-ceiling input without paying 33M match iterations in the
         // debug test profile (the every-character match shape is covered by
         // masked_byte_length_is_bounded_by_four_times_the_chars below). The
-        // multibyte side — bytes may grow, bounded by 4 × chars — is pinned
+        // multibyte side (bytes may grow, bounded by 4 × chars) is pinned
         // by masked_byte_length_is_bounded_by_four_times_the_chars.
         let text = format!("a{}", "b".repeat(MAX_OUTPUT_BYTES));
         let masked = replace_many_masked(&text, &[("a", "x")], '*')

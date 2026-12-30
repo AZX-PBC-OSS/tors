@@ -443,7 +443,7 @@ class TestArgumentContract:
 
 class TestBoundaryWalks:
     """The token-list and mapping spellings are walked, never sized from
-    ``__len__``, and the walks are bounded — as are the
+    ``__len__``, and the walks are bounded, as are the
     ``minhash_weighted_jaccard`` row walks (same shared helper, same
     pins below). pyo3's ``Vec<String>``
     extraction reserved ``with_capacity(__len__())`` before iterating, so a
