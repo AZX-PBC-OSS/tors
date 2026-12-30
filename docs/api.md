@@ -1678,8 +1678,9 @@ Twenty names, one closed set:
   >   `url=https://api.test/cb?auth=Bearer abc123secret&` masks only `Bearer`
   >   and leaves `abc123secret&` exposed; `LOG_RULES_ALL` (or an explicit
   >   `bare_bearer` / `bare_bearer_strict` selection) masks the token via the
-  >   `&` delimiter. Percent-encoding the space (`Bearer%20abc123secret`)
-  >   masks whole under the default too.
+  >   `&` delimiter. Percent- or plus-encoding the space
+  >   (`Bearer%20abc123secret` or `Bearer+abc123secret`) masks whole under the
+  >   default too.
   > - A colon followed by token material is value content, so
   >   `Bearer abc123secret:expired` stays.
   > - A colon immediately before a closing quote does not close the phrase
@@ -2161,8 +2162,13 @@ Twenty names, one closed set:
   super_secret_token_987654321 :: 401` becomes `Authorization: Bearer *** ::
   401` under `auth_headers`, `auth_headers_extended`, `auth_headers_strict`,
   and `LOG_RULES_ALL`, and `Authorization: Bearer *** :: 401` stays
-  unchanged. Under `auth_headers_strict` and `LOG_RULES_ALL` only,
-  scheme-less and unknown-scheme values still mask whole
+  unchanged. Under `auth_headers` and `auth_headers_extended`, non-strict
+  unknown-scheme credentials (single-token, quoted, and comma-list) preserve
+  the same clean diagnostic in plain frames, while wrapper-quoted
+  unknown-scheme values fail closed whole
+  (`{"Authorization": "CustomScheme tok123 :: 401"}` becomes
+  `{"Authorization": "CustomScheme ***"}`). Under `auth_headers_strict` and
+  `LOG_RULES_ALL` only, scheme-less and unknown-scheme values still mask whole
   (`Authorization: opaque_tok :: 401` becomes `Authorization: ***`);
   `auth_headers` and `auth_headers_extended` leave
   `opaque_tok :: 401` unchanged, while `auth_headers_extended` masks a

@@ -1264,7 +1264,7 @@ class TestApiReferenceExamples:
             assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
 
     def test_scrub_log_text_bare_bearer_residual_examples(self) -> None:
-        # docs/api.md's and SECURITY.md's disclosed residuals: the lexical
+        # docs/api.md's disclosed residuals: the lexical
         # boundaries the lane cannot cross, pinned so a silent widening is a
         # visible failure.
         # Under LOG_RULES_DEFAULT an unencoded space ends the query value at
