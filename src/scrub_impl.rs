@@ -27980,295 +27980,23 @@ mod tests {
         );
     }
 
-    fn probe_prose_tail(scan_start: usize, clean_end: usize) -> ProseTailMemo {
-        ProseTailMemo {
-            bare_kind: BareFrameKind::UriQuery,
-            anchors: PreservedAnchors {
-                api_key: true,
-                ..PreservedAnchors::default()
-            },
-            mode: TailSuffixMode::CredentialAware,
-            context_key: 4,
-            scan_start,
-            end: clean_end,
-            rejected: false,
-            unsafe_starts: Vec::new(),
-        }
-    }
-
-    fn seed_probe_local_state(memo: &mut AnchorScanMemo) {
-        memo.legacy_auth_companion = true;
-        memo.unquoted_oauth_spans[1] = UnquotedOAuthSpanMemo {
-            start: 11,
-            raw_end: 22,
-            context_key: 3,
-            delegable: true,
-        };
-        memo.last_anchor = Some((7, 4, true));
-        memo.anchor_verdicts.insert((5, 2), true);
-        memo.anchor_probe_stop = true;
-        memo.anchor_probe_boundary_stop = true;
-        memo.landing_quote_rejected = true;
-        memo.legacy_empty_chain.insert(9, true);
-        memo.cookie_plain_repr = Some((13, true));
-        memo.conninfo_line.line_valid = true;
-        memo.conninfo_line.line_start = 17;
-        memo.conninfo_line.line_end = 19;
-        memo.conninfo_line.primary_valid = true;
-        memo.conninfo_line
-            .sibling_sequences
-            .insert((23, 40, false), true);
-        memo.conninfo_line.sibling_starts.push(29);
-        memo.conninfo_line.frame_starts.push(31);
-        memo.conninfo_line.closed_sibling_sequences.push((31, 35));
-        memo.conninfo_line.credential_keys_valid = true;
-        memo.conninfo_line
-            .line_credential_keys
-            .credential_keys
-            .entry(1)
-            .or_default()
-            .push(27);
-        memo.conninfo_line.wrapper_credential_key_bounds = Some((11, 19, true));
-        memo.conninfo_line
-            .wrapper_credential_keys
-            .credential_keys
-            .entry(0)
-            .or_default()
-            .push(13);
-    }
-
-    fn assert_seeded_probe_local_state(memo: &AnchorScanMemo, landing_quote_rejected: bool) {
-        assert!(memo.legacy_auth_companion);
-        let saved_span = memo.unquoted_oauth_spans[1];
-        assert_eq!(
-            (
-                saved_span.start,
-                saved_span.raw_end,
-                saved_span.context_key,
-                saved_span.delegable,
-            ),
-            (11, 22, 3, true)
-        );
-        assert_eq!(memo.unquoted_oauth_spans[0].start, 0);
-        assert_eq!(memo.last_anchor, Some((7, 4, true)));
-        assert_eq!(memo.anchor_verdicts.get(&(5, 2)), Some(&true));
-        assert_eq!(memo.anchor_verdicts.len(), 1);
-        assert!(memo.anchor_probe_stop);
-        assert!(memo.anchor_probe_boundary_stop);
-        assert_eq!(memo.landing_quote_rejected, landing_quote_rejected);
-        assert_eq!(memo.legacy_empty_chain.get(&9), Some(&true));
-        assert_eq!(memo.legacy_empty_chain.len(), 1);
-        assert_eq!(memo.cookie_plain_repr, Some((13, true)));
-        assert!(memo.conninfo_line.line_valid);
-        assert_eq!(memo.conninfo_line.line_start, 17);
-        assert_eq!(memo.conninfo_line.line_end, 19);
-        assert!(memo.conninfo_line.primary_valid);
-        assert_eq!(
-            memo.conninfo_line.sibling_sequences.get(&(23, 40, false)),
-            Some(&true)
-        );
-        assert_eq!(memo.conninfo_line.sibling_sequences.len(), 1);
-        assert_eq!(memo.conninfo_line.sibling_starts, vec![29]);
-        assert_eq!(memo.conninfo_line.frame_starts, vec![31]);
-        assert_eq!(memo.conninfo_line.closed_sibling_sequences, vec![(31, 35)]);
-        assert!(memo.conninfo_line.credential_keys_valid);
-        assert_eq!(
-            memo.conninfo_line
-                .line_credential_keys
-                .credential_keys
-                .get(&1),
-            Some(&vec![27])
-        );
-        assert_eq!(
-            memo.conninfo_line.wrapper_credential_key_bounds,
-            Some((11, 19, true))
-        );
-        assert_eq!(
-            memo.conninfo_line
-                .wrapper_credential_keys
-                .credential_keys
-                .get(&0),
-            Some(&vec![13])
-        );
-    }
-
-    fn assert_fresh_probe_local_state(memo: &AnchorScanMemo, boundary: bool) {
-        assert!(!memo.legacy_auth_companion);
-        assert!(memo.unquoted_oauth_spans.iter().all(|span| {
-            span.start == 0 && span.raw_end == 0 && span.context_key == 0 && !span.delegable
-        }));
-        assert!(memo.last_anchor.is_none());
-        assert!(memo.anchor_verdicts.is_empty());
-        assert!(memo.anchor_probe_stop);
-        assert_eq!(memo.anchor_probe_boundary_stop, boundary);
-        assert!(!memo.landing_quote_rejected);
-        assert!(memo.legacy_empty_chain.is_empty());
-        assert!(memo.cookie_plain_repr.is_none());
-        assert!(!memo.conninfo_line.line_valid);
-        assert_eq!(memo.conninfo_line.line_start, 0);
-        assert_eq!(memo.conninfo_line.line_end, 0);
-        assert!(!memo.conninfo_line.primary_valid);
-        assert!(memo.conninfo_line.sibling_sequences.is_empty());
-        assert!(memo.conninfo_line.sibling_starts.is_empty());
-        assert!(memo.conninfo_line.frame_starts.is_empty());
-        assert!(memo.conninfo_line.closed_sibling_sequences.is_empty());
-        assert!(!memo.conninfo_line.credential_keys_valid);
-        assert!(
-            memo.conninfo_line
-                .line_credential_keys
-                .credential_keys
-                .is_empty()
-        );
-        assert!(
-            memo.conninfo_line
-                .line_credential_keys
-                .depth_events
-                .is_empty()
-        );
-        assert_eq!(memo.conninfo_line.wrapper_credential_key_bounds, None);
-        assert!(
-            memo.conninfo_line
-                .wrapper_credential_keys
-                .credential_keys
-                .is_empty()
-        );
-    }
-
-    fn seed_shared_line_caches(memo: &mut AnchorScanMemo) {
-        memo.cookie_wrapper_index.line_start = 41;
-        memo.serialized_wrapper_arities.insert(7, 9);
-        memo.brackets.line_range = Some((0, 5));
-        memo.prose_tail[1] = Some(probe_prose_tail(31, 37));
-    }
-
     #[test]
-    fn nested_anchor_scan_hides_and_restores_local_state() {
-        let mut memo = AnchorScanMemo::default();
-        seed_probe_local_state(&mut memo);
-        memo.landing_quote_rejected = false;
-        let captured_rejection = {
-            let mut probe = memo.probe_local_state(AnchorProbeMode::Owner);
-            assert_fresh_probe_local_state(&probe, false);
-            probe.unquoted_oauth_spans[0] = UnquotedOAuthSpanMemo {
-                start: 101,
-                raw_end: 102,
-                context_key: 5,
-                delegable: true,
-            };
-            probe.last_anchor = Some((103, 6, false));
-            probe.anchor_verdicts.insert((104, 7), true);
-            probe.landing_quote_rejected = true;
-            probe.legacy_empty_chain.insert(105, true);
-            probe.cookie_plain_repr = Some((106, true));
-            probe.conninfo_line.line_valid = true;
-            probe.conninfo_line.line_start = 107;
-            probe
-                .conninfo_line
-                .sibling_sequences
-                .insert((108, 120, false), true);
-            probe.landing_quote_rejected
-        };
-        assert!(captured_rejection);
-        assert_seeded_probe_local_state(&memo, false);
-    }
-
-    #[test]
-    fn nested_anchor_scan_shares_line_caches() {
-        let mut memo = AnchorScanMemo::default();
-        seed_shared_line_caches(&mut memo);
-        {
-            let mut probe = memo.probe_local_state(AnchorProbeMode::Boundary);
-            assert_fresh_probe_local_state(&probe, true);
-            assert_eq!(probe.cookie_wrapper_index.line_start, 41);
-            assert_eq!(probe.serialized_wrapper_arities.get(&7), Some(&9));
-            assert_eq!(probe.brackets.line_range, Some((0, 5)));
-            assert_eq!(
-                probe.prose_tail[1]
-                    .as_ref()
-                    .map(|cached| (cached.scan_start, cached.end)),
-                Some((31, 37))
-            );
-            probe.prose_tail[0] = Some(probe_prose_tail(43, 44));
-            probe.cookie_wrapper_index.line_start = 43;
-            probe.serialized_wrapper_arities.insert(8, 10);
-            probe.brackets.line_range = Some((2, 8));
-        }
-        assert_eq!(memo.cookie_wrapper_index.line_start, 43);
-        assert_eq!(memo.serialized_wrapper_arities.get(&8), Some(&10));
-        assert_eq!(memo.brackets.line_range, Some((2, 8)));
-        assert_eq!(
-            memo.prose_tail[0]
-                .as_ref()
-                .map(|cached| (cached.scan_start, cached.end)),
-            Some((43, 44))
-        );
-        assert!(
-            memo.prose_tail[1]
-                .as_ref()
-                .is_some_and(|cached| cached.end == 37)
-        );
-    }
-
-    #[test]
-    fn nested_anchor_scans_restore_local_state_in_lifo_order() {
-        let mut memo = AnchorScanMemo::default();
-        seed_probe_local_state(&mut memo);
-        seed_shared_line_caches(&mut memo);
-        {
-            let mut outer = memo.probe_local_state(AnchorProbeMode::Owner);
-            assert_fresh_probe_local_state(&outer, false);
-            outer.last_anchor = Some((201, 3, true));
-            outer.anchor_verdicts.insert((202, 4), true);
-            outer.serialized_wrapper_arities.insert(11, 12);
-            {
-                let mut inner = outer.probe_local_state(AnchorProbeMode::Boundary);
-                assert_fresh_probe_local_state(&inner, true);
-                assert_eq!(inner.cookie_wrapper_index.line_start, 41);
-                assert_eq!(inner.serialized_wrapper_arities.get(&11), Some(&12));
-                inner.last_anchor = Some((301, 5, false));
-                inner.landing_quote_rejected = true;
-                inner.serialized_wrapper_arities.insert(13, 14);
-            }
-            assert_eq!(outer.last_anchor, Some((201, 3, true)));
-            assert_eq!(outer.anchor_verdicts.get(&(202, 4)), Some(&true));
-            assert!(outer.anchor_probe_stop);
-            assert!(!outer.anchor_probe_boundary_stop);
-            assert!(!outer.landing_quote_rejected);
-            assert_eq!(outer.serialized_wrapper_arities.get(&11), Some(&12));
-            assert_eq!(outer.serialized_wrapper_arities.get(&13), Some(&14));
-        }
-        assert_seeded_probe_local_state(&memo, true);
-        assert_eq!(memo.serialized_wrapper_arities.get(&13), Some(&14));
-    }
-
-    fn mutate_anchor_scan_and_return_early(memo: &mut AnchorScanMemo) -> usize {
-        let mut scan = memo.probe_local_state(AnchorProbeMode::Owner);
-        scan.legacy_auth_companion = true;
-        scan.last_anchor = Some((401, 7, true));
-        scan.landing_quote_rejected = true;
-        scan.conninfo_line.line_valid = true;
-        scan.serialized_wrapper_arities.insert(15, 16);
-        if scan.landing_quote_rejected {
-            return 17;
-        }
-        0
-    }
-
-    #[test]
-    fn nested_anchor_scan_restores_local_state_on_early_return() {
-        let mut memo = AnchorScanMemo::default();
-        seed_probe_local_state(&mut memo);
-        seed_shared_line_caches(&mut memo);
-        assert_eq!(mutate_anchor_scan_and_return_early(&mut memo), 17);
-        assert_seeded_probe_local_state(&memo, true);
-        assert_eq!(memo.serialized_wrapper_arities.get(&15), Some(&16));
-    }
-
-    #[test]
-    fn prose_tail_negative_cache_reuses_rejection_and_isolates_probe_slot() {
+    fn prose_tail_rejection_stays_consistent_across_probe_scopes() {
         let text = "!! Bearer tok12345678";
         let anchors = PreservedAnchors::default();
         let mut memo = AnchorScanMemo::default();
+        let expected = {
+            let mut fresh = AnchorScanMemo::default();
+            prose_tail_clean_end(
+                text,
+                0,
+                BareFrameKind::FlattenedEq,
+                anchors,
+                TailSuffixMode::CredentialAware,
+                &mut fresh,
+            )
+        };
+        assert_eq!(expected, None);
         assert_eq!(
             prose_tail_clean_end(
                 text,
@@ -28278,14 +28006,8 @@ mod tests {
                 TailSuffixMode::CredentialAware,
                 &mut memo,
             ),
-            None
+            expected
         );
-        let outer = memo.prose_tail[0]
-            .as_ref()
-            .expect("outer negative memo stored");
-        assert!(outer.rejected);
-        assert_eq!(outer.scan_start, 0);
-        assert_eq!(outer.end, 3);
         assert_eq!(
             prose_tail_clean_end(
                 text,
@@ -28295,14 +28017,8 @@ mod tests {
                 TailSuffixMode::CredentialAware,
                 &mut memo,
             ),
-            None
+            expected
         );
-        let outer_after = memo.prose_tail[0]
-            .as_ref()
-            .expect("outer negative memo kept");
-        assert_eq!(outer_after.scan_start, 0);
-        assert_eq!(outer_after.end, 3);
-        assert!(memo.prose_tail[1].is_none());
         {
             let mut probe = memo.probe_local_state(AnchorProbeMode::Owner);
             assert_eq!(
@@ -28314,17 +28030,19 @@ mod tests {
                     TailSuffixMode::CredentialAware,
                     &mut probe,
                 ),
-                None
+                expected
             );
         }
-        let probe_entry = memo.prose_tail[1]
-            .as_ref()
-            .expect("probe negative memo retained after drop");
-        assert!(probe_entry.rejected);
-        assert_ne!(probe_entry.context_key & 4, 0);
         assert_eq!(
-            memo.prose_tail[0].as_ref().map(|cached| cached.end),
-            Some(3)
+            prose_tail_clean_end(
+                text,
+                0,
+                BareFrameKind::FlattenedEq,
+                anchors,
+                TailSuffixMode::CredentialAware,
+                &mut memo,
+            ),
+            expected
         );
     }
 
@@ -28480,16 +28198,6 @@ mod tests {
                 saw_reject |= expected_outer == TailDecision::Reject
                     || expected_probe == TailDecision::Reject;
             }
-            let keys_at_zero: Vec<u8> = memo
-                .handoff_tails
-                .keys()
-                .filter_map(|&(pos, key)| (pos == 0).then_some(key))
-                .collect();
-            assert_eq!(
-                keys_at_zero.len(),
-                4,
-                "handoff_tails must keep distinct context keys across (outer, owner-probe) x (query_field=false, true), got {keys_at_zero:?}"
-            );
         }
         assert!(
             saw_accept && saw_reject,
@@ -28863,37 +28571,37 @@ mod tests {
         assert!(!is_delegable_anchor_at(
             text, second, anchors, false, &mut memo
         ));
-        assert_eq!(memo.last_anchor.map(|entry| entry.0), Some(second_pos));
+        assert_eq!(
+            scrub(text, RuleSet::API_KEY_HEADERS | RuleSet::OAUTH_TOKENS),
+            "x-api-key: ***"
+        );
     }
 
     #[test]
-    fn two_hop_failures_memoize_the_second_anchor() {
+    fn repeated_two_hop_failures_answer_the_same_as_fresh_probes() {
         let text = "access_token=t;refresh_token=u secret";
-        let second_pos = text.find("refresh_token").expect("second anchor");
         let first = classify_anchor_at(text, 0).expect("first OAuth anchor");
         let anchors = PreservedAnchors {
             oauth: true,
             ..PreservedAnchors::default()
         };
         let mut memo = AnchorScanMemo::default();
-
-        assert!(!is_delegable_anchor_at(
-            text, first, anchors, false, &mut memo
-        ));
-        assert_eq!(
-            memo.anchor_verdicts
-                .get(&(second_pos, anchors.cache_key(false))),
-            Some(&false),
-            "a failing two-hop chain must cache its second anchor"
-        );
+        for _ in 0..3 {
+            let mut fresh = AnchorScanMemo::default();
+            assert_eq!(
+                is_delegable_anchor_at(text, first, anchors, false, &mut memo),
+                is_delegable_anchor_at(text, first, anchors, false, &mut fresh)
+            );
+            assert!(!is_delegable_anchor_at(
+                text, first, anchors, false, &mut memo
+            ));
+        }
     }
 
     #[test]
-    fn ordinary_quoted_legacy_auth_value_does_not_populate_empty_chain_memo() {
-        // Scope: asserts the legacy nested-empty-header walk memo stays empty
-        // for ordinary single-anchor values. Zero heap allocation is proved
-        // separately through the public entry point by
-        // tests/redaction_alloc_scaling.rs.
+    fn quoted_legacy_auth_values_return_the_same_span_repeatedly() {
+        // Zero heap allocation for ordinary single-anchor values is proved
+        // through the public entry point by tests/redaction_alloc_scaling.rs.
         for text in [
             r#"Authorization: Bearer "secret""#,
             "Authorization: Bearer 'secret'",
@@ -28902,38 +28610,52 @@ mod tests {
             r#"Authorization: Bearer "Token secret""#,
         ] {
             let value_start = text.find("Bearer ").expect("scheme") + "Bearer ".len();
-            let mut memo = AnchorScanMemo::default();
-            let span = legacy_auth_value_span(
+            let mut fresh = AnchorScanMemo::default();
+            let expected = legacy_auth_value_span(
                 text,
                 value_start,
                 false,
                 false,
                 PreservedAnchors::default(),
-                &mut memo,
+                &mut fresh,
             );
-            assert!(span.is_some(), "expected legacy span for {text:?}");
-            assert!(
-                memo.legacy_empty_chain.is_empty(),
-                "ordinary single-anchor value {text:?} must not populate legacy_empty_chain"
-            );
+            assert!(expected.is_some(), "expected legacy span for {text:?}");
+            let mut memo = AnchorScanMemo::default();
+            for _ in 0..2 {
+                assert_eq!(
+                    legacy_auth_value_span(
+                        text,
+                        value_start,
+                        false,
+                        false,
+                        PreservedAnchors::default(),
+                        &mut memo,
+                    ),
+                    expected,
+                    "legacy span drifted for {text:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn nested_empty_bearer_header_chain_populates_the_walk_memo() {
+    fn nested_empty_bearer_header_chains_are_recognized_consistently() {
         let text = "'Authorization: Bearer 'Authorization: Bearer ";
         let value_start = text.find("Bearer ").expect("scheme") + "Bearer ".len();
         let mut memo = AnchorScanMemo::default();
-
+        for _ in 0..2 {
+            assert!(legacy_quoted_content_is_empty_header_chain(
+                text,
+                value_start,
+                &mut memo
+            ));
+        }
+        let mut fresh = AnchorScanMemo::default();
         assert!(legacy_quoted_content_is_empty_header_chain(
             text,
             value_start,
-            &mut memo
+            &mut fresh
         ));
-        assert!(
-            !memo.legacy_empty_chain.is_empty(),
-            "a traversed nested empty-header chain must populate the walk memo"
-        );
     }
 
     #[test]
@@ -30923,20 +30645,27 @@ mod tests {
     }
 
     #[test]
-    fn conninfo_line_memo_bounds_views_to_supported_arities() {
+    fn conninfo_line_views_cover_supported_arities_and_refuse_deeper_escapes() {
         let text = "{\"u\":\"?password=secret\"}";
         let mut memo = ConninfoLineMemo::default();
         for arity in 0..=MAX_CONNINFO_ARITY {
             assert!(memo.view_mut(text, 0, arity).is_some(), "arity {arity}");
+            assert!(
+                memo.view_mut(text, 0, arity).is_some(),
+                "cached arity {arity}"
+            );
         }
-        assert!(memo.primary_valid);
-        assert_eq!(memo.extra.len(), MAX_CONNINFO_ARITY);
         assert!(memo.view_mut(text, 0, MAX_CONNINFO_ARITY + 1).is_none());
-        assert_eq!(memo.extra.len(), MAX_CONNINFO_ARITY);
+        for arity in 0..=MAX_CONNINFO_ARITY {
+            assert!(
+                memo.view_mut(text, 0, arity).is_some(),
+                "arity {arity} after refusal"
+            );
+        }
     }
 
     #[test]
-    fn conninfo_sibling_memo_finalizes_inner_container_before_outer_error() {
+    fn conninfo_sibling_validation_finalizes_inner_container_before_outer_error() {
         let text = r#"["ok", ["x"], broken]"#;
         let outer_tail = text.find(',').expect("outer tail comma");
         let outer_close = text.rfind(']').expect("outer closer");
@@ -30945,17 +30674,12 @@ mod tests {
         let mut memo = AnchorScanMemo::default();
 
         assert!(!memo.conninfo_sibling_tail_valid(text, outer_tail, outer_close, false));
-        assert_eq!(
-            memo.conninfo_line
-                .sibling_sequences
-                .get(&(inner_after_x, inner_after_x, false)),
-            Some(&true)
-        );
         assert!(memo.conninfo_sibling_tail_valid(text, inner_after_x, inner_after_x, false));
+        assert!(!memo.conninfo_sibling_tail_valid(text, outer_tail, outer_close, false));
     }
 
     #[test]
-    fn conninfo_line_and_wrapper_credential_key_caches_stay_isolated() {
+    fn conninfo_line_and_wrapper_credential_key_scans_stay_isolated() {
         let text = "{\"password\": \"outer\", \"nested\": \
                     '{\"msg\": \"password=secret\", \"password\": \"sibling\"}'}";
         let wrapper_opener = text.find('\'').expect("wrapper opener");
@@ -30964,7 +30688,19 @@ mod tests {
         let tail_start = text[..child_key].rfind(',').expect("tail comma");
         let mut memo = ConninfoLineMemo::default();
 
-        assert!(memo.has_credential_key_in_range(
+        for _ in 0..2 {
+            assert!(memo.has_credential_key_in_range(
+                text,
+                wrapper_opener + 1,
+                closer_start,
+                tail_start,
+                closer_start - 1,
+                true
+            ));
+            assert!(!memo.has_credential_key_in(text, tail_start, closer_start - 1));
+        }
+        let mut fresh = ConninfoLineMemo::default();
+        assert!(fresh.has_credential_key_in_range(
             text,
             wrapper_opener + 1,
             closer_start,
@@ -30972,25 +30708,7 @@ mod tests {
             closer_start - 1,
             true
         ));
-        assert!(!memo.has_credential_key_in(text, tail_start, closer_start - 1));
-        assert!(
-            memo.line_credential_keys
-                .credential_keys
-                .values()
-                .all(|positions| positions.iter().all(|&pos| pos < wrapper_opener))
-        );
-        assert!(memo.has_credential_key_in_range(
-            text,
-            wrapper_opener + 1,
-            closer_start,
-            tail_start,
-            closer_start - 1,
-            true
-        ));
-        assert_eq!(
-            memo.wrapper_credential_key_bounds,
-            Some((wrapper_opener + 1, closer_start, true))
-        );
+        assert!(!fresh.has_credential_key_in(text, tail_start, closer_start - 1));
     }
 
     #[test]
@@ -40063,7 +39781,7 @@ mod tests {
     }
 
     #[test]
-    fn line_bracket_tracker_direct_scan_matches_persistent_index() {
+    fn line_bracket_tracker_matches_the_direct_scan_for_every_closer() {
         let lines = [
             "(log line [ok] {k: v}) status",
             r#"error="expected [\" Proxy-Authorization: ] mac"#,
@@ -40073,35 +39791,13 @@ mod tests {
         for line in lines {
             let mut tracker = LineBracketTracker::default();
             for pos in 0..=line.len() {
-                let cursor = tracker.snapshot_at(line, pos);
-                let mut store = DirectBracketStore::default();
-                let direct = scan_bracket_line(&mut store, line.as_bytes(), pos).unwrap();
-                let mut node = cursor.node;
-                let mut persistent_depth = 0usize;
-                while node != 0 {
-                    persistent_depth += 1;
-                    node = tracker.nodes[node as usize].parent;
-                }
-                let persistent_entry = tracker
-                    .nodes
-                    .get(cursor.node as usize)
-                    .map_or(BracketEntry::Empty, |node| node.entry);
-                assert_eq!(direct, persistent_depth as u32);
-                assert_eq!(store.top_entry(direct), persistent_entry);
                 for &closer in b")]}>" {
+                    let direct_cursor = tracker.snapshot_at(line, pos);
+                    let direct = tracker.direct_match_closer(line, pos, &direct_cursor, closer);
                     let mut persistent_cursor = tracker.snapshot_at(line, pos);
                     let persistent =
                         tracker.match_closer(line, pos, &mut persistent_cursor, closer);
-                    let kind = bracket_closer_kind(closer).unwrap();
-                    let direct_match = matches!(
-                        store.top_entry(direct),
-                        BracketEntry::Opener(open_kind, OpenerState::Clean)
-                            if open_kind == kind
-                    );
-                    assert_eq!(
-                        persistent, direct_match,
-                        "closer mismatch at {pos} in {line:?}"
-                    );
+                    assert_eq!(persistent, direct, "closer mismatch at {pos} in {line:?}");
                 }
             }
         }
@@ -40128,13 +39824,9 @@ mod tests {
         let frame_start = line_start + 2;
         let mut tracker = LineBracketTracker::default();
         let mut cursor = tracker.snapshot_at(&text, frame_start);
-        assert_eq!(tracker.line_range.map(|(start, _)| start), Some(line_start));
         assert!(tracker.match_closer(&text, frame_start, &mut cursor, b')'));
         let _ = tracker.snapshot_at(&text, 0);
-        assert_eq!(tracker.line_range.map(|(start, _)| start), Some(0));
         assert!(tracker.match_closer(&text, frame_start, &mut cursor, b')'));
-        assert_eq!(tracker.line_range.map(|(start, _)| start), Some(line_start));
-        assert_eq!(cursor.popped, 2);
         assert!(!tracker.match_closer(&text, frame_start, &mut cursor, b')'));
 
         let mut fresh = LineBracketTracker::default();

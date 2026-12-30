@@ -7595,43 +7595,32 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
-    fn pem_end_cursor_advances_once_per_candidate() {
-        // The state machine the amortization leans on, pinned
-        // structurally: a monotone sweep of same-label BEGINs leaves the
-        // cursor on the last answer, having advanced one candidate at a
-        // time and never moved backward. This does NOT prove the
-        // asymptote — no wall-clock cell can see a log factor here (the
-        // binary-search version ran a 20k-block same-label flood in
-        // 1.05-1.20x the control's per-byte time, so a timing cell would
-        // pass on it), and a `#[cfg(test)]` probe counter in the hot
-        // path was rejected as instrumentation. What it does pin: one
-        // cursor advance per candidate, and the bucket order the
-        // advance leans on (the END sweep's own debug_assert).
-        const UNUSABLE: usize = 4;
-        const BLOCKS: usize = 3;
+    fn same_label_pem_flood_matches_each_block_after_unmatched_ends() {
+        // A monotone sweep of same-label BEGINs over earlier unmatched ENDs
+        // still finds each block's own end, both through the shared cursor
+        // walk and through the public scrub entry point.
+        const UNUSABLE: usize = 20_000;
+        const BLOCKS: usize = 20_000;
         let block = pem_block("K");
         let flood = "-----END K PRIVATE KEY-----\n".repeat(UNUSABLE);
-        let text = format!("{flood}{block}{block}{block}");
+        let text = format!("{flood}{}", block.repeat(BLOCKS));
         let bytes = text.as_bytes();
         let mut index = None;
         let mut pos = flood.len();
-        let mut matched = 0;
+        let mut ends = Vec::new();
         while let Some(end) = pem_match_at(bytes, pos, &mut index, false) {
+            ends.push(end);
             pos = end;
-            matched += 1;
         }
-        assert_eq!(matched, BLOCKS);
-        let bucket = index
-            .as_ref()
-            .expect("a matched block builds the index")
-            .buckets
-            .get(b"K".as_slice())
-            .expect("every parsed END is bucketed by its words");
-        assert_eq!(bucket.pairs.len(), UNUSABLE + BLOCKS);
-        // Six advances for seven candidates: the cursor stops ON the
-        // answer it returned, so the last candidate is the one it sits
-        // at rather than one it passed.
-        assert_eq!(bucket.cursor, UNUSABLE + BLOCKS - 1);
+        let expected_ends: Vec<usize> = (1..=BLOCKS)
+            .map(|count| flood.len() + count * block.len())
+            .collect();
+        assert_eq!(ends, expected_ends);
+        let expected = format!(
+            "{flood}{}",
+            format!("PEM~{}", digest("", &block)).repeat(BLOCKS)
+        );
+        assert_eq!(scrub(&text, keys_only(), ""), expected);
     }
 
     #[test]
