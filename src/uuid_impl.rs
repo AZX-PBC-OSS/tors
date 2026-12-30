@@ -387,11 +387,10 @@ mod tests {
     #[test]
     fn parse_accepts_every_canonical_rendering_of_arbitrary_bytes() {
         // str(uuid.UUID(bytes=b)) is canonical for any 16 bytes (pinned on
-        // the Python side); the formatter over any bytes is
-        // const_hex::encode + the four hyphens, so every buffer's rendering
-        // must parse back.
+        // the Python side); the formatter over any bytes is hex plus the four
+        // hyphens, so every buffer's rendering must parse back.
         let canonical = |bytes: &[u8; 16]| {
-            let hex = const_hex::encode(bytes);
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 "{}-{}-{}-{}-{}",
                 &hex[0..8],
@@ -711,7 +710,7 @@ mod tests {
         // the round-trip test above fails with it -- long before the
         // NotCanonical drift fallback could be reached in production.
         let canonical = |bytes: &[u8; 16]| {
-            let hex = const_hex::encode(bytes);
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 "{}-{}-{}-{}-{}",
                 &hex[0..8],

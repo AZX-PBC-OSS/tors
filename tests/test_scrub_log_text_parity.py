@@ -1076,7 +1076,7 @@ class TestClassificationPins:
         assert not bad, (
             f"\\s vs isspace diverged at {[hex(c) for c in bad]} "
             f"(UCD {__import__('unicodedata').unidata_version}): the "
-            "is_python_space seam moved; re-sync src/scrub_impl.rs"
+            "is_python_space seam moved; re-sync src/char_class_impl.rs"
         )
 
     def test_file_separators_are_python_space(self) -> None:

@@ -57,10 +57,10 @@
 
 use super::parser::{Ctx, Parser};
 use super::{STRING_DELIMITERS, Value};
+use crate::char_class_impl::is_py_whitespace;
 use crate::json_schema_impl::{
     ArraySchemaConfig, SchemaRepairer, TRUE_SCHEMA, resolve_parser_array_schema,
 };
-use crate::normalize_impl::is_py_whitespace;
 
 /// `parser.rs`'s `with_repairer` take/put-back pattern, replicated for this
 /// file (the landed helper is private to `parser`'s module): every

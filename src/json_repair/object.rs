@@ -67,11 +67,11 @@
 
 use super::parser::{Ctx, Parser};
 use super::{LINEAR_OBJECT_MAX, ObjectBuilder, STRING_DELIMITERS, Value};
+use crate::char_class_impl::is_py_whitespace;
 use crate::json_schema_impl::{
     ObjectSchemaConfig, SchemaRepairer, TRUE_SCHEMA, match_pattern_properties,
     resolve_parser_object_schema,
 };
-use crate::normalize_impl::is_py_whitespace;
 
 /// `parser.rs`'s `with_repairer` take/put-back pattern, replicated for this
 /// file (the landed helper is private to `parser`'s module): every

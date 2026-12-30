@@ -69,8 +69,8 @@ use super::{
     DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, STRING_DELIMITERS, Value,
     is_number_run_char,
 };
+use crate::char_class_impl::is_py_whitespace;
 use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer, TRUE_SCHEMA, resolve_schema_at};
-use crate::normalize_impl::is_py_whitespace;
 
 /// json_context.py's `ContextValues`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,7 +337,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn skip_whitespaces(&mut self) -> Result<(), String> {
         let mut checkpoint = self.index;
         while let Some(c) = self.s.get(self.index) {
-            if !crate::normalize_impl::is_py_whitespace(*c) {
+            if !crate::char_class_impl::is_py_whitespace(*c) {
                 break;
             }
             self.index += 1;
@@ -359,7 +359,7 @@ impl<'a> Parser<'a> {
         let mut idx = idx;
         let start = idx;
         while let Some(c) = self.s.get(self.index + idx) {
-            if crate::normalize_impl::is_py_whitespace(*c) {
+            if crate::char_class_impl::is_py_whitespace(*c) {
                 idx += 1;
             } else {
                 break;

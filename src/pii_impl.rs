@@ -1489,7 +1489,7 @@ const UUID_LEN: usize = 36;
 /// hex digit in either case, with no version or variant nibble check —
 /// the phone pass must treat a UUID-shaped identifier as opaque, not
 /// validate it. The byte-level parser is local because the `uuid` crate
-/// and `uuid_impl::parse_canonical` are gated on `feature = "full"`,
+/// and `uuid_impl::parse_canonical` are gated on `feature = "random"`,
 /// while this module compiles in the lean `redaction,utf16` WASM-safe
 /// graph (where `uuid_impl` does not exist at all).
 ///

@@ -51,7 +51,8 @@ make check
 PATH (`cargo install cargo-deny --locked`, about a minute). `make lint` is the
 ci.yml lint job: fmt and clippy across every shipped feature and manifest config
 (the lean `redaction,utf16` graph and its WASM-clean crate and wall-clock
-invariants included), the four `cargo deny` checks (the root,
+invariants included, plus standalone `fold` and the per-surface feature
+compile and dependency-tree boundaries), the four `cargo deny` checks (the root,
 `tors-documents/`, `fuzz/`, and `tors-wasm/` lockfiles, each with
 `--all-features --locked`), the version-lockstep check, a compile check of the
 fuzz crate's binaries (the two pdf_oxide-excluded harnesses are in no run

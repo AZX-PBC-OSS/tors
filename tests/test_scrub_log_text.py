@@ -590,7 +590,7 @@ class TestUriUserinfo:
         # are Other_Alphabetic: CPython's `\w` (L* / N* / _) excludes them,
         # so the boundary exists and the mask fires — the class of input
         # where a naive Rust `is_alphanumeric` boundary check would
-        # silently under-redact (see src/scrub_impl.rs's demote table).
+        # silently under-redact (see src/char_class_impl.rs's demote table).
         for mark in ("\u093e", "\u24b6"):
             assert scrub_log_text(f"{mark}https://u:pw@h") == f"{mark}https://u:***@h"
 

@@ -159,8 +159,8 @@ serde_json = { version = "1.0.157", optional = true }
 # `no_std`, no required normal dependencies, and a safe
 # `Buffer::format_finite` API (the crate's internals use `unsafe` on the
 # multiply-shift hot path, as upstream Ryu does). Apache-2.0 OR BSL-1.0,
-# inside deny.toml's allowlist unchanged. Optional and enabled only by
-# `full`: the lean `redaction,utf16` graph and tors-wasm must stay free of it.
+# inside deny.toml's allowlist unchanged. Optional and owned by `json`: the
+# lean `redaction,utf16` graph and tors-wasm stay free of it.
 ryu-js = { version = "1.0.4", optional = true }
 # The random-generation surface (`src/random_impl.rs`): `rand::rngs::SysRng`,
 # the per-call OS CSPRNG handle (backed by `getrandom`'s OS syscall) behind
@@ -440,44 +440,115 @@ redaction = [
     "dep:const-hex",
     "dep:aho-corasick",
 ]
-# The unicode-normalization half of the evasion-resistant folding surface
-# (`fold_impl`, whose NFKC mode is its only consumer). Declared on its own so
-# the lean redaction build never pulls the UCD tables; `full` enables it.
+# The folding core (`fold_impl`, `fold_table`, `casefold_table`): the
+# table-only modes are pure std work, and the NFKC modes own the held
+# `unicode-normalization` tables. Declared on its own so the lean redaction
+# build never pulls the UCD tables, and so a Rust consumer can select the
+# complete folding API without the rest of the library.
 fold = ["dep:unicode-normalization"]
 # The UTF-16 interop cores (`utf16_impl`): std only, nothing to pull in.
 utf16 = []
-# The full pure-Rust library: the redaction, folding, and UTF-16 cores plus
-# every other `*_impl` module and the dependency that owns it. This is the
-# surface `tors-core` publishes for Rust consumers (`publish.yml` verifies
-# the crate with `--no-default-features --features full`) and the base of
-# the default Python build.
-full = [
-    "redaction",
-    "fold",
+# Base64, charset validation, encoding detection/decoding, UTF-8/UTF-16/
+# UTF-32 codecs, and percent-encoding (`b64_impl`, `charset_impl`,
+# `encoding_impl`, `decode_impl`, `url_impl`, `utf8_impl`, `utf32_impl`).
+encoding = [
     "utf16",
     "dep:base64",
     "dep:chardetng",
     "dep:encoding_rs",
-    "dep:fastcdc",
+    "dep:simdutf8",
+    "dep:memchr",
+]
+# Multi-pattern search and the escape/length scanners (`search_impl`,
+# `scan_impl`), without the regex engine or the redaction family.
+search = ["dep:aho-corasick", "dep:memchr"]
+# The compiled-regex surface (`regex_impl`), built on the search primitives.
+regex = ["search", "dep:regex"]
+# The phonetic encoders (`phonetic_impl`) via `rphonetic`, which transitively
+# pulls `regex` (its Beider-Morse dependency) even though tors only calls the
+# simple encoders; the surface is exempt from the regex-free gate for that
+# reason.
+phonetic = ["dep:rphonetic"]
+# Random generation and UUID parsing/building (`random_impl`, `uuid_impl`).
+random = ["dep:rand", "dep:rand_chacha", "dep:rand_core", "dep:uuid"]
+# One-shot digests/HMAC and Merkle integrity (`hash_impl`, `merkle_impl`).
+hashing = [
+    "dep:const-hex",
     "dep:hmac",
+    "dep:md-5",
+    "dep:rs_merkle",
+    "dep:sha1",
+    "dep:sha2",
+]
+# JSON validity, repair, schema-guided validation, and canonical JSON/JCS
+# (`json_valid_impl`, `json_repair`, `json_schema_impl`, `canon_impl`,
+# `jcs_impl`), plus the shared `fence_impl` pre-pass. Depends on `fuzzy` for
+# the jaro-winkler suggestion metric.
+json = [
+    "fuzzy",
+    "dep:const-hex",
     "dep:jiff",
     "dep:jsonschema",
-    "dep:md-5",
-    "dep:rand",
-    "dep:rand_chacha",
-    "dep:rand_core",
+    "dep:memchr",
     "dep:regex",
-    "dep:rphonetic",
-    "dep:rs_merkle",
-    "dep:rust-stemmers",
     "dep:ryu-js",
     "dep:serde_json",
-    "dep:sha1",
-    "dep:simdutf8",
+    "dep:sha2",
+]
+# Diff opcodes (`diff_impl`).
+diff = ["dep:memchr", "dep:similar"]
+# The fuzzy metrics and token alignment (`fuzzy_impl`, `fuzzy_align_impl`).
+fuzzy = []
+# Claim grounding and coverage scoring (`grounded_impl`, `grounding_impl`).
+grounding = [
+    "dep:memchr",
     "dep:similar",
-    "dep:twox-hash",
+    "dep:unicode-normalization",
     "dep:unicode-segmentation",
-    "dep:uuid",
+]
+# Normalization/finalize, Unicode forms, and the HTML text surface
+# (`normalize_impl`, `finalize_impl`, `forms_impl`, `html_impl`, `html_table`).
+normalize = ["fold", "dep:const-hex", "dep:memchr", "dep:sha2"]
+# Segmentation, truncation, fence/Markdown block parsing, and the chunkers
+# including FastCDC (`segmentation_impl`, `truncate_impl`, `fence_impl`,
+# `markdown_blocks_impl`, `chunk_*`).
+chunk = ["dep:fastcdc", "dep:memchr", "dep:unicode-segmentation"]
+# Intrinsic chunk-quality metrics over chunk spans (`chunk_quality_impl`),
+# built on the grounding and retrieval surfaces.
+chunk-quality = ["grounding", "retrieval"]
+# Tokenization, stemming, TF-IDF/BM25, rank/score fusion, MinHash/LSH/SimHash
+# near-duplicate detection, and pipelines (`tokenize_impl`, `forms_impl`,
+# `tfidf_impl`, `bm25_impl`, `rank_fusion_impl`, `score_fusion_impl`,
+# `minhash_impl`, `lsh_impl`, `simhash_impl`, `near_dup_impl`,
+# `pipeline_impl`, `segmentation_impl`).
+retrieval = [
+    "dep:rust-stemmers",
+    "dep:twox-hash",
+    "dep:unicode-normalization",
+    "dep:unicode-segmentation",
+]
+# The full pure-Rust library: the additive union of every base surface
+# feature above. This is the surface `tors-core` publishes for Rust consumers
+# (`publish.yml` verifies the crate with `--no-default-features --features
+# full`) and the base of the default Python build.
+full = [
+    "redaction",
+    "fold",
+    "utf16",
+    "encoding",
+    "search",
+    "regex",
+    "phonetic",
+    "random",
+    "hashing",
+    "json",
+    "diff",
+    "fuzzy",
+    "grounding",
+    "normalize",
+    "chunk",
+    "chunk-quality",
+    "retrieval",
 ]
 # The document-format extraction surface (the tors-core cores
 # `src/pdf_impl.rs`, `src/documents_impl/`, `src/gfm_strip_impl.rs`
@@ -566,8 +637,9 @@ strsim = "0.11.1"
 # The `pdf_impl` test fixtures' encryption oracle: the standard security
 # handler's R2/R3 key derivation is MD5-based, and the fixtures build the
 # /O and /U values the parser must authenticate against. `md-5` is also a
-# normal dependency (the `hash_impl` surface, behind `full`), but the
-# documents test lane runs without `full`, so the oracle is declared as what
+# normal dependency (the `hash_impl` surface, behind `hashing`, which `full`
+# includes), but the documents test lane runs without `full`, so the oracle is
+# declared as what
 # it is here rather than inflating the `documents` library graph with it.
 md-5 = { version = "0.11", default-features = false }
 # The random bench's uuid4 comparator only: `Uuid::new_v4()` (the crate's
@@ -591,8 +663,9 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 # the `documents` library graph. `--locked` resolves the same existing package.
 serde_json = "1.0.157"
 # The document_images bench's data-URL fixture encoder: already locked as the
-# optional `base64` dependency enabled by `full`, but the documents-only bench
-# compiles without `full`, so this host-only dev edge reuses the same locked
+# optional `base64` dependency owned by `encoding` (part of `full`), but the
+# documents-only bench compiles without `full`, so this host-only dev edge
+# reuses the same locked
 # crate instead of hand-rolling an encoder in the bench fixtures. `--locked`
 # resolves the same existing package.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }

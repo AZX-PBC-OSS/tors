@@ -43,7 +43,7 @@
 //!
 //! `collapse_whitespace` runs last, over the fully-transformed text: every
 //! run of Python-whitespace-equivalent codepoints
-//! (`normalize_impl::is_py_whitespace`: the same whitespace definition
+//! (`char_class_impl::is_py_whitespace`: the same whitespace definition
 //! the rest of this crate uses, not Rust's narrower `char::is_whitespace`)
 //! becomes exactly one ASCII space. This is not
 //! `tors.normalize`'s full pipeline (no CRLF folding, no blank-line-run
@@ -76,8 +76,8 @@ use std::collections::HashMap;
 use rust_stemmers::Stemmer;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::char_class_impl::collapse_whitespace_runs_cow;
 use crate::forms_impl::{self, nfd, strip_accents_nfd};
-use crate::normalize_impl::collapse_whitespace_runs_cow;
 use crate::segmentation_impl::is_non_whitespace_segment;
 
 /// Is `segment` a "real word" (not entirely whitespace)? The rule is

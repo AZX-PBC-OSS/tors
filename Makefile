@@ -192,6 +192,7 @@ lint: check-version
 	# the file list is exactly what the lean graph compiles, so it moves with
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features fold -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
 	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "'
 	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
@@ -204,12 +205,51 @@ lint: check-version
 	# every host-, Python-, regex-, and document-bound crate stays forbidden.
 	#
 	# `ryu-js` is on both lists for the same reason `cfb`/`crc32fast`/`data-url`/
-	# `imagesize` are: it is a `full`-only dependency (the RFC 8785 number
+	# `imagesize` are: it is owned by the `json` feature (the RFC 8785 number
 	# formatter) while the others are `documents`-only (the .msg container/CRC
 	# crates, the HTML data-URL parser, and the header-only image prober), so
 	# finding any of them in either lean graph means a feature edge widened
 	# behind the gating that keeps this surface WASM-safe and small.
 	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
+	# The per-surface features each compile standalone and stay inside their
+	# dependency cluster: `fold` builds the complete folding API on
+	# unicode-normalization alone (the held UCD 17.0.0 pin), the regex-free
+	# surfaces exclude the JSON/regex/Python clusters, `phonetic` excludes the
+	# JSON/Python/document clusters while pulling `rphonetic`'s transitive
+	# `regex`, and representative positive crates prove each tree was resolved
+	# for the named feature.
+	bash -c 'set -e; \
+	for f in encoding search regex phonetic random hashing json diff fuzzy grounding normalize chunk chunk-quality retrieval; do \
+		cargo check --locked --no-default-features --features "$$f" > /dev/null; \
+	done; \
+	tree_of() { cargo tree --locked --no-default-features --features "$$1" -e normal --prefix none; }; \
+	fold_tree=$$(tree_of fold); \
+	! printf "%s\n" "$$fold_tree" | grep -Eq "^(memchr|anstyle-parse|sha2|const-hex|aho-corasick|pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|legible|url|data-url|imagesize|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; \
+	printf "%s\n" "$$fold_tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"; \
+	for f in encoding search random hashing diff fuzzy grounding normalize chunk chunk-quality retrieval; do \
+		feature_tree=$$(tree_of "$$f"); \
+		! printf "%s\n" "$$feature_tree" | grep -Eq "^(jsonschema|serde_json|jiff|ryu-js|regex|fancy-regex|pyo3|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|legible|flate2|cfb|crc32fast|unicode-properties|quick-xml|data-url|imagesize) "; \
+	done; \
+	phonetic_tree=$$(tree_of phonetic); \
+	! printf "%s\n" "$$phonetic_tree" | grep -Eq "^(jsonschema|serde_json|jiff|ryu-js|fancy-regex|pyo3|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|legible|flate2|cfb|crc32fast|unicode-properties|quick-xml|data-url|imagesize) "; \
+	tree_of encoding | grep -Eq "^encoding_rs "; \
+	tree_of search | grep -Eq "^aho-corasick "; \
+	tree_of phonetic | grep -Eq "^rphonetic "; \
+	tree_of random | grep -Eq "^rand "; \
+	tree_of hashing | grep -Eq "^rs_merkle "; \
+	tree_of diff | grep -Eq "^similar "; \
+	tree_of grounding | grep -Eq "^unicode-normalization "; \
+	tree_of normalize | grep -Eq "^unicode-normalization "; \
+	tree_of chunk | grep -Eq "^fastcdc "; \
+	tree_of retrieval | grep -Eq "^rust-stemmers "; \
+	tree_of chunk-quality | grep -Eq "^twox-hash "; \
+	json_tree=$$(tree_of json); \
+	printf "%s\n" "$$json_tree" | grep -Eq "^jsonschema "; \
+	printf "%s\n" "$$json_tree" | grep -Eq "^regex "; \
+	! printf "%s\n" "$$json_tree" | grep -Eq "^pyo3 "; \
+	regex_tree=$$(tree_of regex); \
+	printf "%s\n" "$$regex_tree" | grep -Eq "^regex "; \
+	! printf "%s\n" "$$regex_tree" | grep -Eq "^(jsonschema|pyo3) "'
 	@set -e; \
 	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/scrub_impl/serialized_headers.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
 	for f in "$$@"; do \

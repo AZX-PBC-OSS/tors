@@ -37,6 +37,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::segmentation_impl::is_ascii_grapheme_boundary;
 
+pub(crate) use crate::char_class_impl::{char_count, count_utf8_chars};
 #[cfg(test)]
 use crate::segmentation_impl;
 
@@ -204,59 +205,6 @@ pub(crate) fn cluster_safe_ends(
         }
     }
     ends
-}
-
-/// Allocation-free UTF-8 codepoint count over arbitrary bytes (counts
-/// non-continuation bytes, `(b & 0xC0) != 0x80`).
-#[inline]
-fn count_utf8_chars(text: &str) -> usize {
-    text.as_bytes()
-        .iter()
-        .filter(|&b| (b & 0xC0) != 0x80)
-        .count()
-}
-
-/// A text's codepoint count, ASCII-first: pure-ASCII text answers its
-/// own byte length (every ASCII byte is the one-byte UTF-8 encoding of
-/// exactly one codepoint, so bytes are codepoints there), and
-/// non-ASCII text pays the branchless byte pass: every UTF-8 codepoint
-/// begins at a byte that is not a continuation byte (`0b10xxxxxx`), so
-/// counting non-continuation bytes is counting codepoints. The
-/// allocation-free spelling of `text.chars().count()`'s answer for the
-/// callers that need the count without the `Vec<char>`-class
-/// whole-text materialization a collect would pay (`chunk_hierarchical`'s
-/// budget arithmetic, the chunkers' grapheme index below): one pass,
-/// zero allocation.
-///
-/// Why the split, when the predicate count already answers every case:
-/// the two passes are not the same speed on the input that dominates
-/// the callers' real traffic. `str::is_ascii` early-exits at the first
-/// non-ASCII byte, so pure-ASCII text (the overwhelming case: logs,
-/// transcripts, source code) pays one pass that LLVM vectorizes
-/// outright and returns the byte length, the same shape as std's own
-/// `chars().count()` ASCII path, which measures ~43 GB/s where the
-/// filter-and-count predicate measures ~5.1 GB/s (the per-byte
-/// `(b & 0xC0) != 0x80` test defeats the auto-vectorizer's lane
-/// packing), and
-/// `chunk_hierarchical` needs this count on every document-scale text
-/// before its real work, so the count was a measurable fixed tax on exactly
-/// the fastest-input case (the word and sentence chunkers need it only on
-/// their non-ASCII path, before building their grapheme bitmap).
-/// Non-ASCII text pays a short prefix scan up to its first non-ASCII
-/// byte and then the existing exact predicate, so its cost is
-/// unchanged to within ~4% (the one extra failed `is_ascii` pass).
-/// The same `is_ascii()` fast-path idiom the neighboring
-/// [`GraphemeIndex::build`] already uses for its bitmap (with its own
-/// exhaustive table-level pin, the 128×128 adjacency test below); the
-/// correctness pin here is `char_count_matches_chars_count_over_the_corpus`,
-/// whose corpus carries the non-ASCII shapes that would expose a
-/// miscount (Thai SARA AM, CJK, astral emoji, mixed-script soup).
-pub(crate) fn char_count(text: &str) -> usize {
-    if text.is_ascii() {
-        text.len()
-    } else {
-        count_utf8_chars(text)
-    }
 }
 
 /// A text's grapheme-cluster boundary set as one bit per codepoint: bit

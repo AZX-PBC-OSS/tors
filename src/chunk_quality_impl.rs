@@ -54,9 +54,9 @@
 //! ~3x on the same shape, the linear class the "milliseconds" claim
 //! needs.
 
+use crate::char_class_impl::char_count;
 use crate::grounding_impl::sentence_spans;
 use crate::near_dup_impl::{set_dice, shingle_hashes};
-use crate::truncate_impl::char_count;
 
 /// The shingle width for the cohesion proxy: the near-duplicate family's
 /// own documented default (`shingle_jaccard`/`shingle_dice`'s

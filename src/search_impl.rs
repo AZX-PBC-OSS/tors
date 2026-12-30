@@ -77,7 +77,7 @@
 //! the **raw** text, never on a folded haystack, so a scalar whose fold
 //! changes its `\w` class keeps its raw reading (`U+0345` is not `\w` even
 //! though it folds to `ι`, which is). `\w` itself is
-//! `scrub_impl::is_python_word`, the crate's one CPython-exact spelling (with a
+//! `char_class_impl::is_python_word`, the crate's one CPython-exact spelling (with a
 //! 1-byte ASCII fast path), so a pattern searched at a `\w` boundary and a
 //! secret masked at a `\w` boundary can never disagree.
 //!
@@ -245,7 +245,7 @@ use std::sync::OnceLock;
 use aho_corasick::{AhoCorasickBuilder, AhoCorasickKind, Input, MatchKind};
 
 use crate::casefold_table;
-use crate::scrub_impl;
+use crate::char_class_impl;
 
 /// Re-exported so the pyo3 layer (and any Rust caller of this module) can
 /// name the engine's build-failure type: the pub `find_patterns` /
@@ -661,11 +661,11 @@ fn outer_word_boundaries_hold(raw: &str, start: usize, end: usize) -> bool {
     !raw[..start]
         .chars()
         .next_back()
-        .is_some_and(scrub_impl::is_python_word)
+        .is_some_and(char_class_impl::is_python_word)
         && !raw[end..]
             .chars()
             .next()
-            .is_some_and(scrub_impl::is_python_word)
+            .is_some_and(char_class_impl::is_python_word)
 }
 
 /// The streaming leftmost-longest resolver for the boundary mode.
@@ -4675,8 +4675,10 @@ mod tests {
                 let end = pos + pattern.len();
                 let before_is_word = pos
                     .checked_sub(1)
-                    .is_some_and(|index| scrub_impl::is_python_word(raw[index]));
-                let after_is_word = raw.get(end).is_some_and(|c| scrub_impl::is_python_word(*c));
+                    .is_some_and(|index| char_class_impl::is_python_word(raw[index]));
+                let after_is_word = raw
+                    .get(end)
+                    .is_some_and(|c| char_class_impl::is_python_word(*c));
                 if !before_is_word
                     && !after_is_word
                     && best.is_none_or(|(len, _)| pattern.len() > len)
@@ -4731,9 +4733,10 @@ mod tests {
                 if word_boundaries {
                     let before_is_word = start
                         .checked_sub(1)
-                        .is_some_and(|index| scrub_impl::is_python_word(raw[index]));
-                    let after_is_word =
-                        raw.get(end).is_some_and(|c| scrub_impl::is_python_word(*c));
+                        .is_some_and(|index| char_class_impl::is_python_word(raw[index]));
+                    let after_is_word = raw
+                        .get(end)
+                        .is_some_and(|c| char_class_impl::is_python_word(*c));
                     if before_is_word || after_is_word {
                         continue;
                     }
@@ -4890,8 +4893,8 @@ mod tests {
         // U+0345 is not CPython `\w`, but its simple fold is `ι`, which is.
         // Evaluating the outer rule on the folded haystack would reject both
         // of these rows; the raw reading accepts them.
-        assert!(!scrub_impl::is_python_word('\u{0345}'));
-        assert!(scrub_impl::is_python_word(casefold_table::fold_char(
+        assert!(!char_class_impl::is_python_word('\u{0345}'));
+        assert!(char_class_impl::is_python_word(casefold_table::fold_char(
             '\u{0345}'
         )));
 
