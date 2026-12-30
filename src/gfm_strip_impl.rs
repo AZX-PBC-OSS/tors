@@ -2293,15 +2293,23 @@ mod tests {
         // deep (~120 KB) made `to_text(backend="oxide")` SIGSEGV (exit
         // -11): the recursion runs on the caller's stack, and no binding
         // in any language can catch a stack overflow. This drives the
-        // public `strip` entry with a 200,000-deep construct: deep enough
-        // to exhaust every stack this crate runs on. The contract past
+        // public `strip` entry on a 2 MiB stack with an 8,000-deep
+        // construct: without the cap that recursion exhausts this stack many
+        // times over, while the capped 256-level walk fits with margin and
+        // stays fast enough that the debug-profile test does not brush
+        // nextest's 120s timeout under runner contention. The contract past
         // the cap (MAX_INLINE_DEPTH, 256): the remaining label is emitted
         // as literal text: lossy (its own `[…](…)` machinery stays) but
         // alive, the same degradation the measured engines show on deep
         // HTML.
-        let depth = 200_000;
+        let depth = 8_000;
         let markdown = format!("{}x{}\n", "[".repeat(depth), "]()".repeat(depth));
-        let text = strip(&markdown);
+        let text = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || strip(&markdown))
+            .expect("spawn deep-strip test thread")
+            .join()
+            .expect("deep-strip test thread must not overflow");
         // The degradation is exact: each level below the cap unwraps one
         // `[…](…)` layer, and the first call at the cap returns its whole
         // line verbatim: 256 wrapper levels gone, the rest literal text.

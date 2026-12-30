@@ -128,8 +128,8 @@ shapes, the suite's scrub corpus at three sizes, seed-free hypothesis lanes
 over four alphabets) and nightly lanes (the exhaustive short-string sweeps
 over the param-rule alphabet — 67,200 cells — the conninfo quoted-value
 grammar — 635 cells — and the OAuth escape value class — 29,524 cells — the
-``sweep`` lane, json_repair's precedent — and the ``timing`` wall-ceiling
-and growth-ratio cells). Lane counts are reported per lane, never as one combined headline
+``sweep`` lane, json_repair's precedent — and the ``timing`` thread-CPU
+ceiling and growth-ratio cells). Lane counts are reported per lane, never as one combined headline
 presented as the per-PR gate: per-PR is the default selection
 (``-m "not timing and not sweep"``); sweep + timing run once on the 3.12 leg.
 """
@@ -146,7 +146,6 @@ import random
 import re
 import subprocess
 import sys
-import time
 
 import pytest
 from hypothesis import example, given, settings
@@ -156,6 +155,7 @@ from scrub_container_helpers import serialize_container as _serialize_container
 
 import reference
 import tors
+from loop_harness import first_clean_ratio, min_thread_cpu_ms, min_thread_cpu_pair_ms
 from reference import (
     _CRED_PARAM_NAMES,
     _CRED_PARAM_NAMES_EXTENDED,
@@ -798,7 +798,10 @@ def _has_new_non_strict_auth_behavior(
             continue
         scheme = value[value_start:scheme_end].lower()
         if scheme in _KNOWN_AUTH_SCHEMES_LOWER and not preserved_prefix:
-            if scheme in ("bearer", "token", "basic") or not legacy_lane:
+            legacy_scheme_owns = scheme in ("bearer", "token", "basic") and value[
+                scheme_end
+            ] in " \t"
+            if legacy_scheme_owns or not legacy_lane:
                 continue
         if credential_start >= len(value):
             if (
@@ -832,6 +835,27 @@ def _has_new_non_strict_auth_behavior(
             stop_at_amp=stop_at_amp,
         ):
             return True
+    return False
+
+
+def _public_chain_has_new_non_strict_auth_behavior(
+    text: str,
+    rules: str | collections.abc.Sequence[str] | None = None,
+) -> bool:
+    """Whether any round of the public fixed point reaches the new arm.
+
+    A companion lane can mask a short first credential and thereby expose an
+    already-redacted credential to the next round's unknown-scheme walk. The
+    one-round classifier alone cannot exempt that intentional divergence.
+    """
+    current = text
+    for _ in range(reference.MAX_SCRUB_ROUNDS):
+        if _has_new_non_strict_auth_behavior(current, rules):
+            return True
+        next_text = reference_scrub_log_text_once(current, rules)
+        if next_text == current:
+            return False
+        current = next_text
     return False
 
 
@@ -2226,7 +2250,7 @@ def _needle_chain_cases() -> list[str]:
 # anchor's `/` (a hard terminator), so repeated anchors tile the input linearly
 # instead of re-walking the shared tail (O(K*M) if the scan crossed `/`, versus
 # <1ms linear here). Small-K shapes below join the per-PR differential corpus
-# (parity); the full-K wall cell is timing-lane (nightly/3.12 leg), not per-PR.
+# (parity); the full-K CPU cell is timing-lane (nightly/3.12 leg), not per-PR.
 _USERINFO_FAIL_UNIT = "a://u:"
 
 
@@ -3206,6 +3230,7 @@ class TestHypothesisDifferential:
             _assert_one_round_parity(text, rules)
 
     @example(pieces=["\\'", "Authorization: "])
+    @example(pieces=["Authorization: ", "Bearer", "\\t", '"Authorization": "'])
     @example(pieces=['"Authorization": "', "Bearer", "Bearer ", '"Authorization": "'])
     @example(
         pieces=[
@@ -3599,6 +3624,7 @@ class TestHypothesisDifferential:
     @example(
         text="Authorization: Bearer X-Very-Long-Custom-Prefix-Authorization: Basic secret123"
     )
+    @example(text="Authorization: Digest  db connection droppedAuthorization")
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:
@@ -3636,6 +3662,11 @@ class TestHypothesisDifferential:
                     unknown_auth
                     and _selection_has_changed_non_strict_auth_lane(None)
                 )
+                if got != reference_output and not changed_lane:
+                    changed_lane = (
+                        _selection_has_changed_non_strict_auth_lane(None)
+                        and _public_chain_has_new_non_strict_auth_behavior(text, None)
+                    )
                 if changed_lane:
                     if got != reference_output:
                         assert "***" in got, (
@@ -3660,6 +3691,11 @@ class TestHypothesisDifferential:
                 unknown_auth
                 and _selection_has_changed_non_strict_auth_lane(selected)
             )
+            if got != reference_output and not changed_lane:
+                changed_lane = (
+                    _selection_has_changed_non_strict_auth_lane(selected)
+                    and _public_chain_has_new_non_strict_auth_behavior(text, selected)
+                )
             # The changed non-strict lane intentionally differs from the legacy
             # oracle; unchanged selections keep full parity and one-round proof.
             if changed_lane:
@@ -3927,24 +3963,9 @@ class TestActiveOwnerAnchorHandoffProperties:
     ) -> None:
         rules, _outer_text, text, shape, tail, tail_expect_absent = case
         got = tors.scrub_log_text(text, rules)
-        delegated_unknown_scheme_case = (
-            shape == "raw"
-            and tail == "&next=1"
-            and "auth_headers" in rules
-            and "auth_headers_strict" not in rules
-            and _outer_text.startswith("x-api-key")
-            and "CustomScheme SECRETMARK42" in _outer_text
+        assert got == reference_scrub_log_text(text, rules), (
+            f"rules={rules} shape={shape} text={_preview_text(text)!r}"
         )
-        if delegated_unknown_scheme_case:
-            prefix = "x-api-key: " if _outer_text.startswith("x-api-key: ") else "x-api-key="
-            assert got == f"{prefix}***", (
-                f"rules={rules} shape={shape} text={_preview_text(text)!r} "
-                f"got={_preview_text(got)!r}"
-            )
-        else:
-            assert got == reference_scrub_log_text(text, rules), (
-                f"rules={rules} shape={shape} text={_preview_text(text)!r}"
-            )
         assert "SECRETMARK42" not in got, (
             f"rules={rules} shape={shape} text={_preview_text(text)!r} "
             f"got={_preview_text(got)!r}"
@@ -3955,8 +3976,7 @@ class TestActiveOwnerAnchorHandoffProperties:
                 f"got={_preview_text(got)!r}"
             )
         assert tors.scrub_log_text(got, rules) == got
-        if not delegated_unknown_scheme_case:
-            _assert_one_round_parity(text, rules)
+        _assert_one_round_parity(text, rules)
         # The legacy `auth_headers` lane's `:` frame owns a non-query `&`
         # through EOL by contract (`Authorization: Bearer abc&def`), while the
         # other lanes preserve the following `&next=1` field.
@@ -3971,6 +3991,25 @@ class TestActiveOwnerAnchorHandoffProperties:
             outer = ast.literal_eval(got)
             parsed = json.loads(outer["payload"])
             assert parsed["next"] == "safe"
+
+    def test_api_key_delegated_legacy_unknown_scheme_preserves_clean_amp_tail(
+        self,
+    ) -> None:
+        rules = ("auth_headers", "api_key_headers")
+        for text, want in (
+            (
+                "x-api-key: proxy-authorization:CustomScheme SECRETMARK42&next=1",
+                "x-api-key: ***&next=1",
+            ),
+            (
+                "x-api-key=proxy-authorization:CustomScheme SECRETMARK42&next=1",
+                "x-api-key=***&next=1",
+            ),
+        ):
+            assert tors.scrub_log_text(text, rules) == want
+            assert reference_scrub_log_text(text, rules) == want
+            assert reference_scrub_log_text_once(text, rules) == want
+            assert tors.scrub_log_text(want, rules) == want
 
 
 # --- punctuation-led bracket grammar structured matrix -------------------------------
@@ -5259,41 +5298,35 @@ class TestOauthEscapeSweep:
         )
 
 
-# --- the timing-lane wall cell: the needle-chain linearity contract ---------------------
-
-
-def _min_wall_ms(op, samples: int = 7, warmup: int = 1) -> float:
-    # Min-of-7 like _FAST_CELL_SAMPLES in tests/test_performance.py: the
-    # 60ms ceilings below sit ~60-140x above the measured linear band, but a
-    # min-of-3 can still flake under scheduler load on short samples, and a
-    # debug (maturin-develop) build runs an order of magnitude slower than
-    # release — run timing cells in release, compare min-of-7 to the ceiling.
-    for _ in range(warmup):
-        op()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.perf_counter()
-        op()
-        best = min(best, time.perf_counter() - started)
-    return best * 1000.0
+# --- the timing-lane CPU cells: the needle-chain linearity contract ---------------------
+#
+# Linearity is measured in calling-thread CPU time, not wall: the scrubbed work
+# is single-threaded CPU (``py.detach`` keeps it on the calling thread), so a
+# saturated or oversubscribed runner stretches wall without changing the work.
+# The absolute ceilings below therefore judge the pass's own cost at any ambient
+# load; the paired auth-anchor cell additionally pins the growth ratio over a
+# doubling via ``min_thread_cpu_pair_ms`` + ``first_clean_ratio``.
 
 
 @pytest.mark.timing
-def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> None:
-    """The escaped pass's linearity contract as a wall band: the 235KB
-    worst shape of the needle-chain lane above (3,200 ``\\nDETAIL:`` needles
-    sharing one line, then a 200k trailing-whitespace run) scrubs inside
-    60ms. Derivation: the memoized pass is linear and measures ~0.4ms on
-    this box (min-of-7, release), so 60ms is a ~140x sanity margin that only a
-    complexity regression can reach — without memoization, per-needle
-    line-state recomputation was O(K*M) (~350ms on this exact input), so a
-    return to the superlinear scan overshoots the ceiling ~6x while any linear
-    implementation — even one two orders of magnitude slower per byte —
-    stays under. A timing-lane cell: the load-sensitive wall measurement
-    CI's matrix legs deselect (``-m "not timing and not sweep"``), one 3.12
-    leg running it: the marker-split contract every lane cell carries."""
+def test_scrub_escaped_needle_chain_stays_linear_on_the_ws_run_shape() -> None:
+    """The escaped pass's linearity contract as a calling-thread CPU ceiling:
+    the 235KB worst shape of the needle-chain lane above (3,200 ``\\nDETAIL:``
+    needles sharing one line, then a 200k trailing-whitespace run) scrubs
+    inside 60ms of thread CPU. Derivation: the memoized pass is linear and
+    measures ~0.4ms on this box (min-of-7, release), so 60ms is a ~140x sanity
+    margin that only a complexity regression can reach — without memoization,
+    per-needle line-state recomputation was O(K*M) (~350ms on this exact
+    input), so a return to the superlinear scan overshoots the ceiling ~6x
+    while any linear implementation — even one two orders of magnitude slower
+    per byte — stays under. Thread CPU ignores scheduler descheduling, so a
+    loaded runner cannot stretch the linear pass past the ceiling; the debug
+    (maturin-develop) build still runs an order of magnitude slower than
+    release — run timing cells in release. A timing-lane cell: the timing
+    lane's 3.12 leg runs it, per-PR matrix legs deselect it
+    (``-m "not timing and not sweep"``)."""
     text = _NEEDLE_CHAIN_UNIT * 3_200 + " " * 200_000
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text)) < 60.0
+    assert min_thread_cpu_ms(lambda: tors.scrub_log_text(text), samples=7) < 60.0
 
 
 @pytest.mark.timing
@@ -5302,24 +5335,28 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
     [["uri_userinfo"], ["uri_userinfo_full"]],
     ids=["password-mode", "full-mode"],
 )
-def test_scrub_userinfo_fail_chain_wall_stays_linear(rules: list[str]) -> None:
-    """Linearity contract as a wall band, for both userinfo modes: K=2000
-    failed anchors sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@``
-    anywhere) scrub inside 60ms. Each authority scan tiles at the next ``/``
-    so the repeated anchors stay linear (<1ms instead of O(K*M) tail
-    re-walks), giving a ~60x+ margin only a complexity regression can reach.
-    The canonical-port right-context scan gets the same band over one long
-    missing-``=`` key run, which must reject in a single linear walk.
-    Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR legs deselect
-    it."""
+def test_scrub_userinfo_fail_chain_stays_linear(rules: list[str]) -> None:
+    """Linearity contract as a calling-thread CPU ceiling, for both userinfo
+    modes: K=2000 failed anchors sharing one 200k tail (``"a://u:"*K + "p"*M``,
+    no ``@`` anywhere) scrub inside 60ms of thread CPU. Each authority scan
+    tiles at the next ``/`` so the repeated anchors stay linear (<1ms instead
+    of O(K*M) tail re-walks), giving a ~60x+ margin only a complexity
+    regression can reach. The canonical-port right-context scan gets the same
+    ceiling over one long missing-``=`` key run, which must reject in a single
+    linear walk. Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR legs
+    deselect it."""
     text = _userinfo_fail_chain(2000, 200_000)
     assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(text, rules), samples=7
+    ) < 60.0
     key_run = "url=https://x:8080&" + "k" * 200_000 + "@example.test"
     assert tors.scrub_log_text(key_run, rules) == reference_scrub_log_text(
         key_run, rules
     )
-    assert _min_wall_ms(lambda: tors.scrub_log_text(key_run, rules)) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(key_run, rules), samples=7
+    ) < 60.0
 
 
 @pytest.mark.timing
@@ -5327,14 +5364,18 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
     """Linearity contract for both the flattened `[ \\t|+]*` oracle regexes
     and the native Rust gutter scanner: a gutter flood with no `DETAIL:`
     terminator must complete in one linear pass (measuring <1ms) inside the
-    60ms ceiling for both escaped and real-newline shapes."""
+    60ms calling-thread CPU ceiling for both escaped and real-newline shapes."""
     # Bounded oracle timing regression first: with nested `(?:[ \t]*[|+][ \t]*)*`
     # backtracking, k=8 explodes past tens of seconds; flat `[ \t|+]*` runs
     # in <0.1ms for both escaped and real-newline twins.
     oracle_escaped = "a://u:\\n" + "    +   | " * 8
     oracle_real = "\n" + "    +   | " * 8
-    assert _min_wall_ms(lambda: reference_scrub_log_text(oracle_escaped)) < 60.0
-    assert _min_wall_ms(lambda: reference_scrub_log_text(oracle_real)) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: reference_scrub_log_text(oracle_escaped), samples=7
+    ) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: reference_scrub_log_text(oracle_real), samples=7
+    ) < 60.0
     assert tors.scrub_log_text(oracle_escaped) == reference_scrub_log_text(oracle_escaped)
     assert tors.scrub_log_text(oracle_real) == reference_scrub_log_text(oracle_real)
 
@@ -5346,9 +5387,15 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
     )
     assert tors.scrub_log_text(escaped_flood) == reference_scrub_log_text(escaped_flood)
     assert tors.scrub_log_text(real_flood) == reference_scrub_log_text(real_flood)
-    assert _min_wall_ms(lambda: tors.scrub_log_text(escaped_flood, ["uri_userinfo"])) < 60.0
-    assert _min_wall_ms(lambda: tors.scrub_log_text(escaped_flood)) < 60.0
-    assert _min_wall_ms(lambda: tors.scrub_log_text(real_flood)) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(escaped_flood, ["uri_userinfo"]), samples=7
+    ) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(escaped_flood), samples=7
+    ) < 60.0
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(real_flood), samples=7
+    ) < 60.0
 
 
 @pytest.mark.timing
@@ -5389,30 +5436,33 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         "unterminated-pem-flood",
     ],
 )
-def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
+def test_protocol_scanners_stay_within_cpu_ceiling_on_near_miss_floods(
     rule: str, unit: str
 ) -> None:
-    """The new scanners' linearity contract as a wall ceiling: a repeated
-    near-miss head that never completes (`Authorization` with no colon,
-    `Bearer` with no value, a bare `eyJ` run, a `;sig=` with an empty
-    value, an `xkey=v&` flood whose longest-first name walk fails the
-    `[?&]` anchor, an unterminated PEM header) must cost one pass, not a
-    rescan per candidate. Each lane scrubs 200KB and 400KB of the unit
-    under its own rule inside 60ms — the measured linear band on the dev
-    box (min-of-7, ambient load ~15) is ~0.3-1.0ms at 200KB and
-    ~0.7-2.1ms at 400KB, a 29-200x margin only a complexity
-    regression can reach (a quadratic rescan-per-candidate pass on 200KB
-    costs ~100-500ms on these repeated `Authorization`, `Bearer`, `eyJ`,
-    `=`, `:`, `;` and unterminated-PEM shapes). No wall-clock RATIO is
-    asserted: sub-millisecond samples sit on the frequency-ramp/cache
-    cliff, where the linear baseline (~2-3x on a doubling) drifts past
-    any fixed ratio band under scheduler load, while the absolute ceiling
-    still separates the two complexity classes with zero ratio noise.
-    Timing-lane: the 3.12 leg runs it, per-PR legs deselect it."""
+    """The new scanners' linearity contract as a calling-thread CPU ceiling: a
+    repeated near-miss head that never completes (`Authorization` with no
+    colon, `Bearer` with no value, a bare `eyJ` run, a `;sig=` with an empty
+    value, an `xkey=v&` flood whose longest-first name walk fails the `[?&]`
+    anchor, an unterminated PEM header) must cost one pass, not a rescan per
+    candidate. Each lane scrubs 200KB and 400KB of the unit under its own rule
+    inside 60ms of thread CPU — measured min-of-7 on the dev box is ~0.2-3.3ms
+    at 200KB and ~0.3-6.8ms at 400KB, an 8-180x margin only a complexity
+    regression can reach (a quadratic rescan-per-candidate pass on 200KB costs
+    ~100-500ms on these repeated `Authorization`, `Bearer`, `eyJ`, `=`, `:`,
+    `;` and unterminated-PEM shapes). No RATIO is asserted: sub-millisecond
+    samples sit on the frequency-ramp/cache cliff, where the linear baseline
+    drifts past any fixed ratio band under scheduler load, while the
+    thread-CPU ceiling is independent of ambient descheduling and still
+    separates the two complexity classes with zero ratio noise. Timing-lane:
+    the 3.12 leg runs it, per-PR legs deselect it."""
     text = unit * (200_000 // len(unit))
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, [rule])) < 60.0, rule
     large = text + text
-    assert _min_wall_ms(lambda: tors.scrub_log_text(large, [rule])) < 60.0, rule
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(text, [rule]), samples=7
+    ) < 60.0, rule
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(large, [rule]), samples=7
+    ) < 60.0, rule
 
 
 @pytest.mark.timing
@@ -5449,27 +5499,56 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
         "all-nested-legacy-anchor",
     ],
 )
-def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
+def test_auth_anchor_preservation_flood_stays_linear(
     rules: list[str], unit: str, expected_fragment: str | None
 ) -> None:
     """Strict subsumption, the legacy complement, and active-owner anchor
-    scans stay linear on repeated near-miss and nested-anchor auth headers
-    (200KB and 400KB inside 150ms). Composed presets exercise several auth
-    lanes over the same repeated-header flood: a release build measures
-    roughly 17ms at 200KB and 34ms at 400KB, and shared CI runners vary by
-    about 2x, measuring ~63ms. The 150ms ceiling leaves headroom for runner
-    variation while still separating the linear pass from the superlinear
-    rescan-per-candidate behavior this cell guards."""
+    scans stay linear on repeated near-miss and nested-anchor auth headers.
+    Composed presets exercise several auth lanes over the same
+    repeated-header flood: a release build measures roughly 15ms of
+    calling-thread CPU at 200KB and 31ms at 400KB (a ~2.0x doubling). The cell
+    measures the calling thread's CPU over an equal-span pair
+    (``min_thread_cpu_pair_ms``) so ambient scheduler load cannot stretch the
+    linear pass into a false failure, and judges the 200KB -> 400KB doubling
+    against the shared 3.0x linear gate plus the 150ms thread-CPU ceiling: a
+    superlinear rescan-per-candidate pass measures ~4x per doubling and trips
+    the gate, while any linear pass stays far under the ceiling."""
     text = unit * (200_000 // len(unit))
+    large = text + text
     out = tors.scrub_log_text(text, rules)
     if expected_fragment is not None:
         assert expected_fragment in out
         assert "secret123" not in out
     else:
         assert out == text
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 150.0, rules
-    large = text + text
-    assert _min_wall_ms(lambda: tors.scrub_log_text(large, rules)) < 150.0, rules
+
+    def measure() -> list[float]:
+        return list(
+            min_thread_cpu_pair_ms(
+                lambda: tors.scrub_log_text(text, rules),
+                lambda: tors.scrub_log_text(large, rules),
+            )
+        )
+
+    def check(pair: collections.abc.Sequence[float]) -> None:
+        small_ms, large_ms = pair
+        assert small_ms < 150.0 and large_ms < 150.0, (
+            f"{rules}: thread CPU {small_ms:.2f}ms -> {large_ms:.2f}ms exceeds "
+            "the 150ms ceiling"
+        )
+        assert large_ms <= 3.0 * small_ms, (
+            f"{rules}: cost grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a 2x "
+            f"input ({large_ms / small_ms:.2f}x, allowed 3.0x): the auth anchor "
+            "flood grew superlinear"
+        )
+
+    first_clean_ratio(
+        measure,
+        check,
+        samples=3,
+        label=f"the auth anchor flood pin ({rules})",
+        unit="ms CPU",
+    )
 
 
 # The anchor-handoff and quote-lookahead scaling floods live in
@@ -5493,14 +5572,19 @@ def test_auth_anchor_preservation_flood_stays_within_wall_ceiling(
         "cookie-accepted-escaped",
     ],
 )
-def test_cookie_headers_stays_within_wall_ceiling_on_accepted_shapes(unit: str) -> None:
+def test_cookie_headers_stays_within_cpu_ceiling_on_accepted_shapes(unit: str) -> None:
     """Accepted-shape linearity gate for ``cookie_headers`` across bare,
     JSON-embedded, quoted, and escaped-quoted streams (200KB and 400KB inside
-    60ms)."""
+    60ms of calling-thread CPU; measured ~0.4-1.0ms at 200KB and ~0.7-1.9ms at
+    400KB, independent of ambient scheduler load)."""
     text = unit * (200_000 // len(unit))
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["cookie_headers"])) < 60.0, unit
     large = text + text
-    assert _min_wall_ms(lambda: tors.scrub_log_text(large, ["cookie_headers"])) < 60.0, unit
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(text, ["cookie_headers"]), samples=7
+    ) < 60.0, unit
+    assert min_thread_cpu_ms(
+        lambda: tors.scrub_log_text(large, ["cookie_headers"]), samples=7
+    ) < 60.0, unit
 
 
 def test_reference_oracle_handles_string_preset_names_explicitly() -> None:
@@ -6636,6 +6720,12 @@ def test_scheme_collapsed_correlation_hypothesis_parity_and_fixed_point(
     out = tors.scrub_log_text(text, rules)
     new_behavior = _has_new_non_strict_auth_behavior(text, rules)
     reference_output = reference.reference_scrub_log_text(text, rules)
+    if (
+        out != reference_output
+        and not new_behavior
+        and "auth_headers_strict" not in rules
+    ):
+        new_behavior = _public_chain_has_new_non_strict_auth_behavior(text, rules)
 
     if "auth_headers_strict" in rules:
         scrubbed = out

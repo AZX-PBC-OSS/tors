@@ -158,7 +158,7 @@ dev:
 # block defined beside it below; the parity guard in
 # tests/test_development_gates.py pins the two sides to ci.yml's lint job;
 # requires cargo-deny on PATH, installed with `cargo install cargo-deny --locked`),
-# clippy in every feature configuration the crate ships
+# clippy across the shipped aggregate and manifest configurations
 # (pyo3's cfg flags differ between them, and each feature-gated surface is
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
@@ -166,12 +166,12 @@ dev:
 # the payload's renderer-free shape and add `pdf-render-tests` for the
 # render-anchored pdf_impl oracles, while the documents-only pass checks the
 # engines without the base library; a dev-dependency edge would make the MSRV
-# test lane unresolvable), plus the lean graph's
-# crate and clock invariants, clippy over the fuzz crate's targets (the two
-# pdf_oxide-excluded harnesses are deliberately absent from every run list,
-# so this keeps them building and lint-clean against tors-core),
-# and ruff over the Python side (tests/, tools/, python/; config in
-# pyproject.toml, the dev-group ruff runs it).
+# test lane unresolvable), standalone `fold` clippy, per-surface feature
+# compile and dependency-tree boundaries, the lean graph's crate and clock
+# invariants, clippy over the fuzz crate's targets (the two pdf_oxide-excluded
+# harnesses are deliberately absent from every run list, so this keeps them
+# building and lint-clean against tors-core), and ruff over the Python side
+# (tests/, tools/, python/; config in pyproject.toml, the dev-group ruff runs it).
 lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
@@ -251,7 +251,7 @@ lint: check-version
 	printf "%s\n" "$$regex_tree" | grep -Eq "^regex "; \
 	! printf "%s\n" "$$regex_tree" | grep -Eq "^(jsonschema|pyo3) "'
 	@set -e; \
-	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/scrub_impl/serialized_headers.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
+	set -- src/char_class_impl.rs src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/scrub_impl/serialized_headers.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
 	for f in "$$@"; do \
 		if [ ! -f "$$f" ] || [ ! -r "$$f" ]; then \
 			echo "lean module missing or unreadable: $$f" >&2; \

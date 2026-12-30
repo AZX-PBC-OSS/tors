@@ -54,8 +54,15 @@ windows are gated on MAGNITUDE against the cell's own by-design band
 under load, so a strike past the bound raises even in an advisory cell: a
 lost detach is a whole-wall hold, a multiple of the band no environment has
 ever produced (the lost-detach case: 437-477ms blocked on ``chunk_text``,
-~40x its 10-13ms band, ratio 1.00 in every sample). Tier 4 (every other
-budget): the surviving GIL-signature windows are judged RELATIVE to an
+~40x its 10-13ms band, ratio 1.00 in every sample). The one exception is a
+process starved under ``_SATURATED_CPU_SHARE`` by the box (measured 404ms of
+a 491ms weighted rank_fuse op at 14.5% share): there the wall gap bound is
+load-scaled by ``1 / share`` (the wall stretch a starved share explains)
+while the ratio axis stays fixed, and when every strike saw that starvation
+even the ratio-failing window consults the idle-loop control before the
+magnitude gate can convict. Ceiling-only cells never take that exception.
+Tier 4 (every other budget): the surviving GIL-signature windows are judged
+RELATIVE to an
 idle-loop control sampled in the same run (``_excusable_under_control``) --
 only a box whose idle loop holds the ping floor can convict. Everything is
 rate-normalized against the process's own share and the thread's own
@@ -587,7 +594,12 @@ import pytest
 
 import tors
 import tors.aio
-from loop_harness import _CONTROL_WINDOW_S, _gap_was_starved, _runqueue_wait_s
+from loop_harness import (
+    _CONTROL_WINDOW_S,
+    _SATURATED_CPU_SHARE,
+    _gap_was_starved,
+    _runqueue_wait_s,
+)
 from reference import (
     SEARCH_DENSE_PATTERNS,
     SEARCH_SPARSE_PATTERNS,
@@ -995,6 +1007,21 @@ _BAND_RATIO_MULTIPLE = 1.15
 _PING_FLOOR_BAND_TOP_S = 0.015
 
 
+def _gap_within_load_scaled_band(
+    gap: float, share: float, band_top_s: float | None
+) -> bool:
+    """Whether one ratio-cell strike stays inside the base gap band or the
+    finite band explained by its process CPU share. Keeping this axis
+    separate lets the idle-loop control arbitrate ratio failures without
+    excusing a gap past even its load-scaled bound."""
+    if band_top_s is None:
+        return False
+    gap_bound = _BAND_STRETCH_MULTIPLE * band_top_s
+    return gap < gap_bound or (
+        0.0 < share < _SATURATED_CPU_SHARE and gap < gap_bound / share
+    )
+
+
 def _strikes_within_band(
     strikes: list[tuple[float, float, float, float, float]],
     ratio_budget: float | None,
@@ -1009,11 +1036,21 @@ def _strikes_within_band(
     (convicts): a cell that cannot state its band cannot claim the excuse.
     For a no-ratio cell (``ratio_budget is None``) the gap axis governs
     alone -- the ratio there is the documented sub-ping artifact, and a
-    lost detach is a whole-wall hold the gap axis catches."""
-    for gap, wall, *_ in strikes:
-        if band_top_s is None or gap >= _BAND_STRETCH_MULTIPLE * band_top_s:
-            return False
+    lost detach is a whole-wall hold the gap axis catches.
+
+    A ratio-budget cell whose process was starved by the box (process CPU
+    share under ``_SATURATED_CPU_SHARE`` on a box without the per-thread
+    runqueue account) has its wall gap bound load-scaled by ``1 / share``:
+    a by-design wall stretches by the inverse of the share the box gives the
+    process (measured 404ms of a 491ms operation at 14.5% share against a
+    quiet 38-64ms band). The scaling is finite -- a gap past even
+    ``gap_bound / share`` still raises -- and the ratio axis stays fixed and
+    still convicts a lost detach (ratio ~1.0). Ceiling-only cells keep the
+    unscaled wall gap gate unconditionally."""
+    for gap, wall, _gap_cpu, share, _wait in strikes:
         if ratio_budget is None:
+            if band_top_s is None or gap >= _BAND_STRETCH_MULTIPLE * band_top_s:
+                return False
             continue
         bound = (
             max(ratio_budget, _BAND_RATIO_MULTIPLE * band_ratio_top)
@@ -1021,6 +1058,8 @@ def _strikes_within_band(
             else ratio_budget
         )
         if gap >= bound * wall:
+            return False
+        if not _gap_within_load_scaled_band(gap, share, band_top_s):
             return False
     return True
 
@@ -1182,12 +1221,11 @@ def _excuse_band_or_raise(
     ratio 1.00, ~40x the cell's own band). In-band GIL-signature
     strikes are excused with the printed record (``_excuse_band_stretch``);
     a strike at/above the bound (``_strikes_within_band``) raises HERE,
-    before any further arbitration: the magnitude is the conviction, and the
-    idle-loop control's unjudgeability excuse (a wall ratio a saturated box
-    cannot judge) does not unjudge a whole-wall hold orders of magnitude
-    past the band -- no environment produces that signature.
-    ``regression`` is the cell's own sentence for what the conviction means
-    (the marshalling band blew out, or the detach was lost)."""
+    unless a ratio-budget cell's caller already consulted the idle-loop
+    control because every strike saw a box-starved process; ceiling-only cells
+    keep the wall gate unconditionally. ``regression`` is the cell's own
+    sentence for what the conviction means (the marshalling band blew out, or
+    the detach was lost)."""
     if _strikes_within_band(strikes, ratio_budget, band_top_s, band_ratio_top):
         _excuse_band_stretch(label, strikes)
         return
@@ -1361,12 +1399,30 @@ async def _assert_loop_stays_responsive(
     # by-design band magnitude (``_strikes_within_band``) -- a strike past
     # the bound raises even here (a lost detach is a whole-wall hold, a
     # multiple of the band no environment has produced), which is what makes
-    # the ceiling-only cells' detach teeth real at every budget level. The
-    # 0.30-budget cells keep their teeth one tier down (a lost detach reads
-    # ratio ~1.0 against a by-design marshalling of ~10% -- nothing
+    # the ceiling-only cells' detach teeth real at every budget level. Under
+    # severe CPU starvation even a by-design GIL-versus-detached split reads
+    # a whole-wall gap (the heartbeat thread loses every wakeup in both
+    # phases); when every strike saw the process starved under the saturation
+    # floor, the idle-loop control is the judge before the magnitude gate can
+    # convict, while the ceiling-only cells keep their gate unconditionally.
+    # The 0.30-budget cells keep their teeth one tier down (a lost detach
+    # reads ratio ~1.0 against a by-design marshalling of ~10% -- nothing
     # environmental reaches that budget), alongside the red-side
     # discriminators and the canned verdict pins.
     if ratio_budget is None or ratio_budget >= _ADVISORY_RATIO_BUDGET:
+        if (
+            ratio_budget is not None
+            and not _strikes_within_band(
+                strikes, ratio_budget, band_top_s, band_ratio_top
+            )
+            and all(
+                _gap_within_load_scaled_band(gap, share, band_top_s)
+                for gap, _wall, _gap_cpu, share, _wait in strikes
+            )
+            and all(share < _SATURATED_CPU_SHARE for *_rest, share, _wait in strikes)
+            and await _excusable_under_control("the event loop was blocked", strikes)
+        ):
+            return
         _excuse_band_or_raise(
             "the event loop was blocked",
             strikes,
@@ -1986,6 +2042,21 @@ def test_ceiling_only_cells_keep_their_magnitude_gate_on_saturated_hosts(monkeyp
             )
         )
 
+    async def saturated_control() -> float:
+        return 0.50
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_idle_loop_control_gap", saturated_control
+    )
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=None,
+                samples=2,
+            )
+        )
+
 
 def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) -> None:
     """The advisory-band magnitude gate's own pin, with canned samples: an
@@ -2083,6 +2154,120 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) ->
             ratio_budget=0.90,
             band_top_s=0.1747,
             band_ratio_top=0.80,
+        )
+    )
+
+    # green: a starved box stretches the by-design GIL-held wall past the gap
+    # bound while the ratio axis still holds -- the weighted rank_fuse shape
+    # measured under saturation (404ms gap of a 491ms op at 14.5% CPU share,
+    # ratio 82%, inside the 85% bound). The box cannot judge the wall gap.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.4036, 0.4911, 0.0427, 0.145, -1.0)),
+    )
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.80,
+            band_top_s=0.0284,
+            band_ratio_top=0.74,
+        )
+    )
+
+    # red: a partially starved box (85% share) cannot explain a 404ms gap by
+    # its 1.18x wall stretch; the load-scaled gap bound still convicts.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.4036, 0.4911, 0.35, 0.85, -1.0)),
+    )
+
+    async def free_control_partial() -> float:
+        return 0.011
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_idle_loop_control_gap", free_control_partial
+    )
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+
+    async def saturated_partial_control() -> float:
+        return 0.50
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_idle_loop_control_gap", saturated_partial_control
+    )
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+
+    # red: the same stretched wall on a box that gave the process a full core
+    # still convicts on the gap axis.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.4036, 0.4911, 0.42, 0.95, -1.0)),
+    )
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+
+    # red: a lost detach on a starving box with a free idle-loop control
+    # fails the ratio axis, not the excused gap axis.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_gap_and_wall_during",
+        canned((0.484, 0.4911, 0.071, 0.145, -1.0)),
+    )
+
+    async def free_control() -> float:
+        return 0.011
+
+    monkeypatch.setattr(sys.modules[__name__], "_idle_loop_control_gap", free_control)
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+
+    # green: the same whole-wall-looking ratio on a box whose idle-loop control
+    # cannot beat it either is runner saturation, not a detach regression.
+    async def saturated_control() -> float:
+        return 0.50
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_idle_loop_control_gap", saturated_control
+    )
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.80,
+            band_top_s=0.0284,
+            band_ratio_top=0.74,
         )
     )
 
@@ -3313,8 +3498,24 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     # lost detach at ratio ~1.0 convicts on the ratio axis), only in-band
     # stretches are excused with a record (the detach teeth live in the
     # 0.30-budget cells and the sparse sibling's dense-counterpart).
+    band_label = f"the find_patterns marshalling band ({match_counts[0]} matches in the corpus)"
+    if (
+        not _strikes_within_band(
+            strikes,
+            _SEARCH_DENSE_RATIO_BUDGET,
+            _SEARCH_DENSE_BAND_GAP_TOP_S,
+            _SEARCH_DENSE_BAND_RATIO_TOP,
+        )
+        and all(
+            _gap_within_load_scaled_band(gap, share, _SEARCH_DENSE_BAND_GAP_TOP_S)
+            for gap, _wall, _gap_cpu, share, _wait in strikes
+        )
+        and all(share < _SATURATED_CPU_SHARE for *_rest, share, _wait in strikes)
+        and asyncio.run(_excusable_under_control(band_label, strikes))
+    ):
+        return
     _excuse_band_or_raise(
-        f"the find_patterns marshalling band ({match_counts[0]} matches in the corpus)",
+        band_label,
         strikes,
         samples=_SAMPLES,
         excused=len(observed) - len(strikes),

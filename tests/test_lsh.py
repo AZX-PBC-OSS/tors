@@ -258,6 +258,7 @@ class TestLshCandidates:
         [
             pytest.param(-(2**130), ValueError, "non-negative", id="below-i128"),
             pytest.param(2**130, OverflowError, "too large", id="above-i128"),
+            pytest.param(2**20_000, OverflowError, "too large", id="above-int-string-limit"),
         ],
     )
     def test_arbitrary_precision_rows_keep_numeric_error_classification(

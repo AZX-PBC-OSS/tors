@@ -574,8 +574,11 @@ fn u64_row_element_error(item: &Bound<'_, PyAny>, subject: &str) -> PyErr {
             Ok(true) => PyValueError::new_err(format!(
                 "{subject} elements must be non-negative ints: MinHash values are unsigned"
             )),
+            // Do not stringify an arbitrary-precision integer here: CPython's
+            // integer-string digit limit would replace this OverflowError with
+            // its own ValueError. Values that fit i128 keep the detailed arm above.
             Ok(false) => PyOverflowError::new_err(format!(
-                "{subject} element {item} is too large for a u64 MinHash value (max 2**64 - 1)"
+                "{subject} element is too large for a u64 MinHash value (max 2**64 - 1)"
             )),
             Err(err) => err,
         },

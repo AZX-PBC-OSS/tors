@@ -766,32 +766,6 @@ mod tests {
         tokens.windows(width).map(<[String]>::to_vec).collect()
     }
 
-    fn naive_jaccard(a: &str, b: &str, width: usize) -> f64 {
-        let sa = naive_shingle_set(a, width);
-        let sb = naive_shingle_set(b, width);
-        if sa.is_empty() && sb.is_empty() {
-            return 1.0;
-        }
-        if sa.is_empty() || sb.is_empty() {
-            return 0.0;
-        }
-        let inter = sa.intersection(&sb).count();
-        inter as f64 / (sa.len() + sb.len() - inter) as f64
-    }
-
-    fn naive_dice(a: &str, b: &str, width: usize) -> f64 {
-        let sa = naive_shingle_set(a, width);
-        let sb = naive_shingle_set(b, width);
-        if sa.is_empty() && sb.is_empty() {
-            return 1.0;
-        }
-        if sa.is_empty() || sb.is_empty() {
-            return 0.0;
-        }
-        let inter = sa.intersection(&sb).count();
-        2.0 * inter as f64 / (sa.len() + sb.len()) as f64
-    }
-
     /// The shingle method's pair truth, spelled naively: the textbook
     /// score comparison over the sorted shingle vectors, with no
     /// prefix-filter predicate in the way. `set_jaccard`'s empty-set
@@ -851,22 +825,73 @@ mod tests {
     #[test]
     fn jaccard_and_dice_agree_with_the_exact_set_reference() {
         // Widths bracket the default (3) and the pair surface's legal
-        // range edges (1 and past-the-stream).
+        // range edges (1 and past-the-stream). Each string's exact set and
+        // production shingle hashes are built once per width (not per pair),
+        // so the exhaustive pair sweep exercises the shared scoring core
+        // without re-tokenizing both sides ~1M times in the debug profile;
+        // the public string wrappers are checked over a representative slice
+        // that still covers every width, short strings, empty sets and the
+        // non-ASCII rows.
+        let battery = battery();
+        let representative: Vec<usize> = battery
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.chars().count() <= 3 || !text.is_ascii())
+            .map(|(index, _)| index)
+            .collect();
         for width in [1usize, 2, 3, 5] {
-            for a in &battery() {
-                for b in &battery() {
-                    let j = shingle_jaccard(a, b, width);
-                    let d = shingle_dice(a, b, width);
+            let sets: Vec<_> = battery
+                .iter()
+                .map(|text| naive_shingle_set(text, width))
+                .collect();
+            let hashes: Vec<_> = battery
+                .iter()
+                .map(|text| shingle_hashes(text, width))
+                .collect();
+            for (index_a, a) in battery.iter().enumerate() {
+                let sa = &sets[index_a];
+                for (index_b, b) in battery.iter().enumerate() {
+                    let sb = &sets[index_b];
+                    let j = set_jaccard(&hashes[index_a], &hashes[index_b]);
+                    let d = set_dice(&hashes[index_a], &hashes[index_b]);
+                    let expected_j = if sa.is_empty() && sb.is_empty() {
+                        1.0
+                    } else if sa.is_empty() || sb.is_empty() {
+                        0.0
+                    } else {
+                        let inter = sa.intersection(sb).count();
+                        inter as f64 / (sa.len() + sb.len() - inter) as f64
+                    };
+                    let expected_d = if sa.is_empty() && sb.is_empty() {
+                        1.0
+                    } else if sa.is_empty() || sb.is_empty() {
+                        0.0
+                    } else {
+                        let inter = sa.intersection(sb).count();
+                        2.0 * inter as f64 / (sa.len() + sb.len()) as f64
+                    };
                     assert!(
-                        (j - naive_jaccard(a, b, width)).abs() < 1e-12,
+                        (j - expected_j).abs() < 1e-12,
                         "jaccard/naive disagreement for {a:?} vs {b:?} at width {width}: {j}"
                     );
                     assert!(
-                        (d - naive_dice(a, b, width)).abs() < 1e-12,
+                        (d - expected_d).abs() < 1e-12,
                         "dice/naive disagreement for {a:?} vs {b:?} at width {width}: {d}"
                     );
                     assert!((0.0..=1.0).contains(&j));
                     assert!((0.0..=1.0).contains(&d));
+                }
+            }
+            for &index_a in &representative {
+                for &index_b in &representative {
+                    let j = shingle_jaccard(&battery[index_a], &battery[index_b], width);
+                    let d = shingle_dice(&battery[index_a], &battery[index_b], width);
+                    assert!(j.is_finite() && (0.0..=1.0).contains(&j));
+                    assert!(d.is_finite() && (0.0..=1.0).contains(&d));
+                    let expected_j = set_jaccard(&hashes[index_a], &hashes[index_b]);
+                    let expected_d = set_dice(&hashes[index_a], &hashes[index_b]);
+                    assert!((j - expected_j).abs() < 1e-12);
+                    assert!((d - expected_d).abs() < 1e-12);
                 }
             }
         }

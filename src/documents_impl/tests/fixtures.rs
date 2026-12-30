@@ -24,11 +24,12 @@ pub(super) const POLLUTED_HTML: &str = "<!DOCTYPE html>\
 </body></html>";
 
 /// A stored (method 0, no compression) zip of the given parts: the
-/// container identity without any deflate dependency. CRC-32 is
-/// computed bitwise for implementation independence from the crate's
-/// production checksum dependency; correctness matters only so the
-/// archive reads as well-formed to anydoc's package reader, which keys
-/// on part names, never on file content.
+/// container identity without any deflate dependency. CRC-32 is computed
+/// with a small table-driven implementation (independent of the crate's
+/// production checksum dependency) so the 65 MiB budget fixtures do not
+/// spend minutes in the bitwise loop under the debug test profile;
+/// correctness matters only so the archive reads as well-formed to anydoc's
+/// package reader, which keys on part names, never on file content.
 pub(super) fn zip_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
     let flagged: Vec<(&str, &[u8], u16)> = parts.iter().map(|(n, d)| (*n, *d, 0)).collect();
     zip_of_with_flags(&flagged)
@@ -38,16 +39,28 @@ pub(super) fn zip_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
 /// containers whose parts declare encryption or a data descriptor.
 pub(super) fn zip_of_with_flags(parts: &[(&str, &[u8], u16)]) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
+        const TABLE: [u32; 256] = {
+            let mut table = [0u32; 256];
+            let mut index = 0usize;
+            while index < 256 {
+                let mut value = index as u32;
+                let mut bit = 0;
+                while bit < 8 {
+                    value = if value & 1 != 0 {
+                        (value >> 1) ^ 0xEDB8_8320
+                    } else {
+                        value >> 1
+                    };
+                    bit += 1;
+                }
+                table[index] = value;
+                index += 1;
+            }
+            table
+        };
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
+            crc = (crc >> 8) ^ TABLE[((crc ^ byte as u32) & 0xFF) as usize];
         }
         !crc
     }

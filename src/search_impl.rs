@@ -3737,13 +3737,18 @@ mod tests {
         // Length-preserving in CHARACTERS; on this all-ASCII shape the
         // byte size is the input's too, so a short key cannot amplify and
         // the masked splice runs uncapped (the ceiling lives in
-        // splice_bounded for both unmasked lanes). 33 MiB in, 33 MiB out. The multibyte side —
-        // bytes may grow, bounded by 4 × chars — is pinned by
-        // masked_byte_length_is_bounded_by_four_times_the_chars.
-        let text = "a".repeat(MAX_OUTPUT_BYTES + 1);
+        // splice_bounded for both unmasked lanes). 33 MiB in, 33 MiB out.
+        // One match at the head is enough to exercise the masked splice on
+        // an over-ceiling input without paying 33M match iterations in the
+        // debug test profile (the every-character match shape is covered by
+        // masked_byte_length_is_bounded_by_four_times_the_chars below). The
+        // multibyte side — bytes may grow, bounded by 4 × chars — is pinned
+        // by masked_byte_length_is_bounded_by_four_times_the_chars.
+        let text = format!("a{}", "b".repeat(MAX_OUTPUT_BYTES));
         let masked = replace_many_masked(&text, &[("a", "x")], '*')
             .unwrap_or_else(|err| panic!("masked splice refused: {err}"));
         assert_eq!(masked.len(), text.len());
+        assert!(masked.starts_with('x'));
     }
 
     #[test]

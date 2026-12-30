@@ -230,6 +230,7 @@ jobs:
             exit 1
           fi
           lean_files=(
+            src/char_class_impl.rs
             src/pii_impl.rs
             src/secret_impl.rs
             src/scrub_impl.rs
