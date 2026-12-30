@@ -64,6 +64,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::json_shared_impl::{DecimalInt, drop_iteratively};
+
 /// The owned value tree the pyo3 walk produces under the GIL and this
 /// emitter consumes under `py.detach`. Every leaf is pre-materialized:
 /// strings as their Rust `String` content (the walk's `to_str` borrow,
@@ -104,9 +106,8 @@ pub enum Canon {
 
 /// The byte sink the single emitter feeds: the digest path updates
 /// SHA-256 incrementally (no intermediate canonical-form buffer, the whole
-/// point of the one-detach shape), and `canonical_bytes` collects into a
-/// `Vec` for the crate-side pins and the fuzz target's structural
-/// assertions.
+/// point of the one-detach shape), and the crate-side test collector gathers
+/// the literal pins into a `Vec`.
 trait Sink {
     fn emit(&mut self, bytes: &[u8]);
 }
@@ -117,6 +118,7 @@ impl Sink for Sha256 {
     }
 }
 
+#[cfg(test)]
 impl Sink for Vec<u8> {
     fn emit(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
@@ -231,27 +233,11 @@ fn emit_string<S: Sink>(s: &str, sink: &mut S) {
     sink.emit(b"\"");
 }
 
-/// Emits `i` as plain decimal digits into a fixed stack buffer (20 bytes
-/// covers every i64 including `i64::MIN`; no `format!` allocation -- this
-/// is the emission half of the i64 fast path).
+/// Emits `i` as plain decimal digits through the shared stack-buffer
+/// formatter (no `format!` allocation on the i64 fast path).
 fn emit_int<S: Sink>(i: i64, sink: &mut S) {
-    let mut buf = [0u8; 20];
-    let negative = i < 0;
-    let mut val = i.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (val % 10) as u8;
-        val /= 10;
-        if val == 0 {
-            break;
-        }
-    }
-    if negative {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    sink.emit(&buf[pos..]);
+    let decimal = DecimalInt::new(i);
+    sink.emit(decimal.as_bytes());
 }
 
 /// The pending work of the iterative emitter: a subtree to emit, a map key
@@ -263,35 +249,30 @@ enum Work<'a> {
     Token(&'static [u8]),
 }
 
-/// Tears a tree down ITERATIVELY: the default recursive `Drop` a deeply
-/// nested `Vec` chain gets would overflow the call stack at exactly the
-/// depths the iterative walk and emitter exist to support (measured: a
-/// 100k-deep tree's default teardown overflows an 8 MiB stack), so the
-/// teardown drains children into a work stack the same way the emitter
-/// does. Each `Drop` call handles one node's own fields (the enum shell,
-/// its `String`s); nesting never recurses.
+/// Tears a tree down ITERATIVELY through the shared crate-private teardown
+/// helper: the default recursive `Drop` a deeply nested `Vec` chain gets
+/// would overflow the call stack at exactly the depths the iterative walk
+/// and emitter exist to support (measured: a 100k-deep tree's default
+/// teardown overflows an 8 MiB stack). Each `Drop` call handles one node's
+/// own fields (the enum shell, its `String`s); nesting never recurses.
 impl Drop for Canon {
     fn drop(&mut self) {
-        let mut stack: Vec<Canon> = Vec::new();
-        match self {
+        drop_iteratively(self, |node, stack| match node {
             Canon::Seq(items) => stack.append(items),
             Canon::Map(pairs) => stack.extend(pairs.drain(..).map(|(_, value)| value)),
-            _ => {}
-        }
-        while let Some(mut node) = stack.pop() {
-            match &mut node {
-                Canon::Seq(items) => stack.append(items),
-                Canon::Map(pairs) => stack.extend(pairs.drain(..).map(|(_, value)| value)),
-                _ => {}
-            }
-        }
+            Canon::Null
+            | Canon::Bool(_)
+            | Canon::Int(_)
+            | Canon::BigInt(_)
+            | Canon::Float(_)
+            | Canon::Str(_) => {}
+        });
     }
 }
 
-/// The one emitter every consumer drives (the digest path and the
-/// byte-collecting path), iterative over an explicit work stack: no
-/// recursion, so tree depth costs heap (the stack of `Work` frames), never
-/// the call stack.
+/// The one emitter every consumer drives (the digest path and the crate-side
+/// test collector), iterative over an explicit work stack: no recursion, so
+/// tree depth costs heap (the stack of `Work` frames), never the call stack.
 fn emit_into<S: Sink>(tree: &Canon, sink: &mut S) {
     let mut stack: Vec<Work<'_>> = Vec::with_capacity(16);
     stack.push(Work::Node(tree));
@@ -334,9 +315,10 @@ fn emit_into<S: Sink>(tree: &Canon, sink: &mut S) {
 }
 
 /// The canonical form's bytes (the `json.dumps(..., sort_keys=True,
-/// separators=(",", ":"))` wire format): for the crate-side literal pins
-/// and the fuzz target's structural assertions (all-ASCII, determinism).
-pub fn canonical_bytes(tree: &Canon) -> Vec<u8> {
+/// separators=(",", ":"))` wire format) for the crate-side literal pins and
+/// structural assertions.
+#[cfg(test)]
+fn canonical_bytes(tree: &Canon) -> Vec<u8> {
     let mut out = Vec::new();
     emit_into(tree, &mut out);
     out

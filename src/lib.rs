@@ -636,9 +636,9 @@
 //! `encoding_impl`, `html_impl`, `html_table`, `utf8_impl`, `utf16_impl`,
 //! `utf32_impl`, `fence_impl`, `segmentation_impl`, `truncate_impl`, plus the
 //! crate-private `char_class_impl`, `deadline_impl`, `matching_fold_impl`,
-//! and `fusion_table` helpers) are enabled by each feature whose modules use
-//! them, so every feature above builds standalone and pulls only its own
-//! dependency cluster.
+//! `fusion_table`, and `json_shared_impl` helpers) are enabled by each feature
+//! whose modules use them, so every feature above builds standalone and pulls
+//! only its own dependency cluster.
 //! The `documents` surface shares `decode_impl`, `encoding_impl`, `html_impl`,
 //! `html_table`, `utf8_impl`, `utf16_impl`, and `utf32_impl`.
 //!
@@ -654,9 +654,11 @@
 // CPython-exact word/space classification and whitespace collapsing
 // (`char_class_impl`), the wall-clock deadline arithmetic (`deadline_impl`),
 // the matching-form fold shared by grounding and near-dup
-// (`matching_fold_impl`), and the dense fusion table shared by rank and
-// score fusion (`fusion_table`). Enabling any surface that needs a helper
-// compiles it without pulling another surface's optional dependencies.
+// (`matching_fold_impl`), the dense fusion table shared by rank and
+// score fusion (`fusion_table`), and the iterative teardown and decimal
+// i64 spelling shared by the two canonical JSON emitters
+// (`json_shared_impl`). Enabling any surface that needs a helper compiles it
+// without pulling another surface's optional dependencies.
 #[cfg(any(
     feature = "fold",
     feature = "redaction",
@@ -683,6 +685,10 @@ mod matching_fold_impl;
 // dense table widens no standalone dependency cluster.
 #[cfg(feature = "retrieval")]
 mod fusion_table;
+// The two JSON canonical emitters both sit behind `json`, so their shared
+// teardown and i64 decimal writer widen no standalone dependency cluster.
+#[cfg(feature = "json")]
+mod json_shared_impl;
 
 #[cfg(feature = "encoding")]
 pub mod b64_impl;

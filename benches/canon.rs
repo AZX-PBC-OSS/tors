@@ -74,10 +74,62 @@ fn record(i: usize, note: &str) -> Canon {
     ])
 }
 
+/// The canonical-form byte length of `tree` for `Throughput::Bytes`: the
+/// emitter's byte collector is crate-internal, so the bench sizes its
+/// corpora over the public `Canon` tree with its own length walk.
+fn canonical_len(tree: &Canon) -> usize {
+    fn escaped_len(ch: char) -> usize {
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) && code != 0x22 && code != 0x5C {
+            1
+        } else if ch == '"' || ch == '\\' || matches!(ch, '\u{08}' | '\t' | '\n' | '\u{0C}' | '\r')
+        {
+            2
+        } else if code < 0x10000 {
+            6
+        } else {
+            12
+        }
+    }
+
+    fn string_len(text: &str) -> usize {
+        2 + text.chars().map(escaped_len).sum::<usize>()
+    }
+
+    fn decimal_len(value: i64) -> usize {
+        let mut magnitude = value.unsigned_abs();
+        let mut digits = 1;
+        while magnitude >= 10 {
+            magnitude /= 10;
+            digits += 1;
+        }
+        digits + usize::from(value < 0)
+    }
+
+    match tree {
+        Canon::Null => 4,
+        Canon::Bool(true) => 4,
+        Canon::Bool(false) => 5,
+        Canon::Int(value) => decimal_len(*value),
+        Canon::BigInt(spelling) | Canon::Float(spelling) => spelling.len(),
+        Canon::Str(text) => string_len(text),
+        Canon::Seq(items) => {
+            2 + items.iter().map(canonical_len).sum::<usize>() + items.len().saturating_sub(1)
+        }
+        Canon::Map(pairs) => {
+            2 + pairs
+                .iter()
+                .map(|(key, value)| string_len(key) + 1 + canonical_len(value))
+                .sum::<usize>()
+                + pairs.len().saturating_sub(1)
+        }
+    }
+}
+
 /// The records document at `target_bytes` of canonical form: whole-record
 /// quantization, the same idiom `reference.content_object` uses.
 fn records_tree(target_bytes: usize, note: &str) -> Canon {
-    let unit = canon_impl::canonical_bytes(&record(0, note)).len() + 1;
+    let unit = canonical_len(&record(0, note)) + 1;
     let n = (target_bytes / unit).max(1);
     Canon::Map(vec![
         ("count".into(), Canon::Int(n as i64)),
@@ -109,7 +161,7 @@ fn bench_content_hash(c: &mut Criterion) {
     let note = format!("{PROSE_SENTENCE}{PROSE_SENTENCE}");
     for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024] {
         let tree = records_tree(target_bytes, &note);
-        let canonical_len = canon_impl::canonical_bytes(&tree).len();
+        let canonical_len = canonical_len(&tree);
         group.throughput(Throughput::Bytes(canonical_len as u64));
         group.bench_with_input(
             BenchmarkId::new("records", format!("{canonical_len}B")),
@@ -120,7 +172,7 @@ fn bench_content_hash(c: &mut Criterion) {
     let hot_note = codepoint_note(PROSE_SENTENCE.len() * 2);
     for target_bytes in [1024 * 1024, 12 * 1024 * 1024] {
         let tree = records_tree(target_bytes, &hot_note);
-        let canonical_len = canon_impl::canonical_bytes(&tree).len();
+        let canonical_len = canonical_len(&tree);
         group.throughput(Throughput::Bytes(canonical_len as u64));
         group.bench_with_input(
             BenchmarkId::new("escape_heavy", format!("{canonical_len}B")),
