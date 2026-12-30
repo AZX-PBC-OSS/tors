@@ -1,9 +1,12 @@
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyDict, PyList, PySequence, PyString};
+use pyo3::types::{PyAny, PyDict, PyList};
 
 use crate::lsh_impl;
-use crate::py::_borrow::{extract_index, validate_unit_interval};
+use crate::py::_borrow::{
+    MAX_BATCH_ITEMS, MAX_BATCH_ROWS, bounded_sequence_walk, bounded_u64_rows, extract_index,
+    too_many_items_err, validate_unit_interval,
+};
 
 /// The `bands`/`rows` extraction shared by all three LSH functions: the
 /// `__index__` protocol first (int-likes work, `bool` rejected), narrowed
@@ -21,99 +24,43 @@ fn extract_rows(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
     extract_band_param(obj, "rows")
 }
 
-/// One signature's extraction: a sequence of exact non-negative ints,
-/// each within 2^64 - 1 (the values `minhash_signature` returns). Batch
-/// elements are strict, the bytes-element surfaces' convention (`list[
-/// bytes]` refuses a bytearray): elements are exact ints, `bool`
-/// rejected, no per-element `__index__` dispatch (one dunder hop per
-/// element is an O(n * num_perm) interpreter cost no corpus-scale
-/// caller should buy; int-likes are the scalar-parameter courtesy,
-/// which `bands`/`rows` keep). A negative element is a `ValueError`
-/// (MinHash values are unsigned; a negative is a caller bug, the
-/// simhash-fingerprint convention) and an element past 2^64 - 1 raises
-/// `OverflowError` (the out-of-range-int pattern). A bare `str` is
-/// refused before the sequence cast (its characters would silently
-/// extract one by one, the `Vec` footgun); any other non-sequence is a
-/// `TypeError`.
+/// One signature's rows: the shared bounded strict-u64 row walk
+/// ([`bounded_u64_rows`], the element convention documented there) under
+/// this signature's `signatures[{position}]` subject label, capped at
+/// [`MAX_BATCH_ITEMS`] rows — the endless-inner-sequence class; the
+/// batch's total-rows bound lives on the outer walk.
 fn extract_signature(obj: &Bound<'_, PyAny>, position: usize) -> PyResult<Vec<u64>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(format!(
-            "signatures[{position}] must be a sequence of ints, not str"
-        )));
-    }
-    let seq = obj.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "signatures[{position}] must be a sequence of ints, not {}",
-            obj.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        ))
-    })?;
-    let mut rows: Vec<u64> = Vec::new();
-    for item in seq.try_iter()? {
-        let item = item?;
-        if item.is_instance_of::<PyBool>() {
-            return Err(PyTypeError::new_err(format!(
-                "signatures[{position}] elements must be ints, not bool"
-            )));
-        }
-        match item.extract::<u64>() {
-            Ok(value) => rows.push(value),
-            Err(_) => return Err(signature_element_error(&item, position)),
-        }
-    }
-    Ok(rows)
+    bounded_u64_rows(obj, &format!("signatures[{position}]"), MAX_BATCH_ITEMS)
 }
 
-/// The precise error for an element the fast u64 extraction refused:
-/// re-derive WHICH contract failed (negative, past 2^64 - 1, or not an
-/// int at all) instead of surfacing the generic conversion message.
-fn signature_element_error(item: &Bound<'_, PyAny>, position: usize) -> PyErr {
-    let type_name = item
-        .get_type()
-        .qualname()
-        .map(|q| q.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "object".into());
-    match item.extract::<i128>() {
-        Ok(value) if value < 0 => PyValueError::new_err(format!(
-            "signatures[{position}] elements must be non-negative ints: MinHash \
-             values are unsigned"
-        )),
-        Ok(value) => PyOverflowError::new_err(format!(
-            "signatures[{position}] element {value} is too large for a u64 MinHash \
-             value (max 2**64 - 1)"
-        )),
-        Err(_) => PyTypeError::new_err(format!(
-            "signatures[{position}] elements must be ints, not {type_name}"
-        )),
-    }
-}
-
-/// The `signatures` argument's extraction: one walk, each element one
-/// signature's `num_perm` rows (see [`extract_signature`]). The walk
-/// never reads `__len__` to pre-reserve (the lying-`__len__`
-/// capacity-overrun class the bounded walks exist for): the rows vectors
-/// grow by pushing.
+/// The `signatures` argument's extraction: one bounded walk
+/// ([`bounded_sequence_walk`]), each element one signature's rows (see
+/// [`extract_signature`]). The walk never reads `__len__` to pre-reserve
+/// (the lying-`__len__` capacity-overrun class the bounded walks exist
+/// for): the rows vectors grow by pushing. The grid is bounded on every
+/// axis — [`MAX_BATCH_ITEMS`] signatures, [`MAX_BATCH_ITEMS`] rows per
+/// signature, and [`MAX_BATCH_ROWS`] rows across the whole batch — so
+/// neither an endless outer sequence, nor an endless inner one, nor an
+/// unbounded 2D grid can hold the GIL growing the batch past the
+/// catchable "too many items" `ValueError`.
 fn extract_signatures(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u64>>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(
-            "signatures must be a sequence of int sequences, not str",
-        ));
-    }
-    let seq = obj.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "signatures must be a sequence of int sequences, not {}",
-            obj.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        ))
-    })?;
     let mut signatures: Vec<Vec<u64>> = Vec::new();
-    for (position, item) in seq.try_iter()?.enumerate() {
-        signatures.push(extract_signature(&item?, position)?);
-    }
+    let mut total_rows = 0usize;
+    bounded_sequence_walk(
+        obj,
+        "signatures",
+        "int sequences",
+        MAX_BATCH_ITEMS,
+        |item| {
+            let rows = extract_signature(item, signatures.len())?;
+            total_rows += rows.len();
+            if total_rows > MAX_BATCH_ROWS {
+                return Err(too_many_items_err("signatures"));
+            }
+            signatures.push(rows);
+            Ok(())
+        },
+    )?;
     Ok(signatures)
 }
 
@@ -176,8 +123,11 @@ fn validate_bands_rows(bands: i64, rows: i64) -> PyResult<usize> {
 /// bytes-element surfaces' convention: exact non-negative ints within
 /// 2**64 - 1 (negative: `ValueError`, past the range: `OverflowError`,
 /// non-int including bool: `TypeError`; no per-element `__index__`
-/// dispatch, so numpy int-likes convert first). An empty `signatures`
-/// list gives `{"pairs": []}`.
+/// dispatch, so numpy int-likes convert first). The `signatures` walk is
+/// bounded and never trusts a reported `__len__`: an outer or inner
+/// `Sequence` yielding past the shared batch bound aborts the call with
+/// a catchable `ValueError`, the same backstop the other batch walks
+/// carry. An empty `signatures` list gives `{"pairs": []}`.
 ///
 /// Cost: one pass, `O(n * num_perm)` band hashing plus pair emission
 /// ONLY inside shared buckets, which is O(output): nothing is quadratic

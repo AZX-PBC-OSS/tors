@@ -11485,7 +11485,10 @@ should compare raw agreement fractions instead. The variance is at most ~3x the 
 Both signatures must be equal-length and non-empty, else `ValueError`
 naming the lengths; row elements ride the strict int convention
 `lsh_candidates` spells (negative: `ValueError`, past `2**64 - 1`:
-`OverflowError`, non-int including `bool`: `TypeError`). The estimator
+`OverflowError`, non-int including `bool`: `TypeError`). Both row walks
+are bounded the same way and never trust a reported `__len__`: a
+`Sequence` yielding past the batch bound raises a catchable
+`ValueError`. The estimator
 reads the rows it is given: signatures from different engines,
 parameters, or seeds mixed in a call are a caller error nothing can
 detect (the rows are opaque), so the engine-compatibility contract in
@@ -11592,7 +11595,11 @@ the contract before any work runs; the two shape parameters ride the
 elements are STRICT, the bytes-element surfaces' convention: exact
 non-negative ints within `2**64 - 1` (a negative: `ValueError`, past the
 range: `OverflowError`, a non-int including `bool`: `TypeError`; no
-per-element `__index__` dispatch, so numpy int-likes convert first).
+per-element `__index__` dispatch, so numpy int-likes convert first). The
+`signatures` walk is bounded and never trusts a reported `__len__`: an
+outer or inner `Sequence` yielding past the shared batch bound aborts
+the call with a catchable `ValueError`, the same backstop the other
+batch walks carry.
 
 GIL: the `signatures` walk (one int extraction per element, the standard
 `O(n · num_perm)` arg-walk class) and the bounds validation under the
@@ -11793,7 +11800,9 @@ an ICWS signature; the rows are opaque, so signatures mixed across
 engines at coincident lengths are the documented undetectable caller
 error). The result is in [0.0, 1.0] and estimates
 `sum_k min(w_a, w_b) / sum_k max(w_a, w_b)` over the two token
-multisets. O(len(sig_a) / 2) integer comparisons: no detach, no `aio`
+multisets. The row walks are bounded and never trust a reported
+`__len__`: a `Sequence` yielding past the batch bound raises a
+catchable `ValueError`. O(len(sig_a) / 2) integer comparisons: no detach, no `aio`
 twin (the `lsh_probability` stay-sync class).
 
 ```python
