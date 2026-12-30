@@ -230,8 +230,9 @@
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
-use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::matching_fold_impl::matching_fold;
 
 /// The pathological-chunk cap: at most this many text tokens are scanned. A
 /// 16k-token cap covers a ~60k-character chunk at English average word
@@ -299,17 +300,6 @@ struct Token {
     norm: String,
 }
 
-/// A token's matching form: the segment's characters case-folded per
-/// character (`char::to_lowercase`, the full Unicode mapping), then
-/// canonicalized to NFC — `char::to_lowercase` alone does NOT make NFD
-/// "cafe\u{301}" equal NFC "café" (it leaves the decomposed form
-/// decomposed), and the normalization does, using the same
-/// `unicode-normalization` tables the `nfc` surface exposes.
-fn fold(segment: &str) -> String {
-    let folded: String = segment.chars().flat_map(char::to_lowercase).collect();
-    folded.nfc().collect()
-}
-
 /// Tokenize `text`: UAX #29 word segments (the `unicode-segmentation`
 /// crate), each kept as one token unless it contains CJK — see the module
 /// docs for the per-character CJK refinement and why it walks grapheme
@@ -355,7 +345,7 @@ fn tokenize(text: &str, limit: usize) -> Vec<Token> {
                             end: cp,
                             byte_start: tok_byte,
                             byte_end: byte,
-                            norm: fold(&norm),
+                            norm: matching_fold(&norm),
                         });
                         if out.len() >= limit {
                             return out;
@@ -377,7 +367,7 @@ fn tokenize(text: &str, limit: usize) -> Vec<Token> {
                     end: cp,
                     byte_start: tok_byte,
                     byte_end: byte,
-                    norm: fold(&norm),
+                    norm: matching_fold(&norm),
                 });
                 if out.len() >= limit {
                     return out;
@@ -389,7 +379,7 @@ fn tokenize(text: &str, limit: usize) -> Vec<Token> {
                 end: cp + seg_cps,
                 byte_start,
                 byte_end: byte_start + segment.len(),
-                norm: fold(segment),
+                norm: matching_fold(segment),
             });
             if out.len() >= limit {
                 return out;

@@ -18963,10 +18963,10 @@ def reference_minhash_tokens(text: str) -> list[str]:
 
 
 def reference_char_fold(text: str) -> str:
-    """The matching form shared by ``near_dup_impl::fold_text`` and
-    ``grounding_impl::fold``: every character lowercased independently
-    (Rust's ``char::to_lowercase``, so no Greek Final_Sigma context rule --
-    NEVER ``str.lower`` on the whole string), then NFC.
+    """The matching form shared by ``grounding_impl`` and ``near_dup_impl``
+    (``matching_fold_impl::matching_fold``): every character lowercased
+    independently (Rust's ``char::to_lowercase``, so no Greek Final_Sigma
+    context rule -- NEVER ``str.lower`` on the whole string), then NFC.
 
     Both halves ride tors: one ``apply_pipeline(..., lowercase=True)`` call
     over the character list yields the per-character fold (a one-character

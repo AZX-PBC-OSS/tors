@@ -53,26 +53,30 @@
 //!
 //! Shingles are WORD shingles: `width` consecutive tokens from the
 //! crate's one real-word-token walk (`segmentation_impl::
-//! real_word_segments`, the `tf_idf`/`bm25_rank`/`minhash` tokenizer:
-//! UAX #29 word segments, whitespace-only segments skipped), and word
+//! real_word_segments`, which skips whitespace-only segments), and word
 //! shingles are the recall-side unit for the same reason
-//! `minhash_impl` documents — near-duplicates preserve word sequence
+//! `minhash_impl` documents: near-duplicates preserve word sequence
 //! (a reflowed or lightly-edited paragraph keeps most of its word
 //! k-grams) where character k-grams shift wholesale.
 //!
-//! Every token is normalized before hashing with the grounding layer's
-//! exact matching form (`grounding_impl::fold`, mirrored token for
-//! token): each segment's characters case-folded with the full Unicode
-//! `char::to_lowercase` mapping, then canonicalized to NFC — lowercasing
-//! alone does NOT make NFD "cafe\u{301}" equal NFC "café", and the NFC
-//! pass does, so NFC-equivalent inputs produce IDENTICAL token streams
-//! and identical scores (pinned below). `dedup_near_dup`'s SimHash
-//! method fingerprints the whole folded text for the same reason: all
-//! three methods share the one normalization policy, so a method switch
-//! cannot silently change what "same text" means. (The raw
-//! `simhash64`/`simhash128` surfaces deliberately leave case folding to
-//! the caller — `segmentation_impl`'s own note — which is why the dedup
-//! core folds first rather than calling them on the raw input.)
+//! Near-dup walks those segments with its own matching fold, not with the
+//! `tf_idf`/`bm25_rank`/`minhash` tokenizer (`tokenize_impl::
+//! normalized_word_tokens`, whose default path lowercases each segment with
+//! contextual `str::to_lowercase` and applies no NFC normalization). The matching
+//! fold (`matching_fold_impl::matching_fold`, shared with `grounding_impl`)
+//! lowercases each scalar independently with the full Unicode
+//! `char::to_lowercase` mapping, then canonicalizes to NFC. The two
+//! policies differ observably: Greek word-final capital sigma folds to
+//! non-final `σ` here where `str::to_lowercase` produces final `ς`, and NFD
+//! input is composed to NFC here where that default path leaves it
+//! decomposed. NFC-equivalent inputs therefore produce IDENTICAL token
+//! streams and identical scores (pinned below). `dedup_near_dup`'s SimHash
+//! and MinHash methods fold the whole text before fingerprinting or signing
+//! for the same reason: all three methods share the one normalization
+//! policy, so a method switch cannot silently change what "same text"
+//! means. (The raw `simhash64`/`simhash128` surfaces deliberately leave
+//! case folding to the caller, `segmentation_impl`'s own note, which is why
+//! the dedup core folds first rather than calling them on the raw input.)
 //!
 //! Each shingle is hashed with the MinHash core's own shingle hash —
 //! `crate::minhash_impl::hash_tokens`, the injective length-prefixed
@@ -97,35 +101,18 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use unicode_normalization::UnicodeNormalization;
-
+use crate::matching_fold_impl::matching_fold;
 use crate::minhash_impl::hash_tokens;
 use crate::segmentation_impl::real_word_segments;
 use crate::simhash_impl::simhash64;
 
-/// The dedup fingerprints' token normalization: the grounding layer's
-/// matching form (see the module doc) applied to a whole text — every
-/// character lowercased, the result canonicalized to NFC. Public because
-/// the fuzz target's naive re-dedup oracle must normalize the way the
-/// sweep does (the pyo3 layer's str-in borrows feed the folded text
-/// through the same function inside [`dedup_near_dup`]).
-pub fn fold_text(text: &str) -> String {
-    let lowered: String = text.chars().flat_map(char::to_lowercase).collect();
-    lowered.nfc().collect()
-}
-
 /// The folded real-word tokens the shingle functions ride: one String per
-/// `real_word_segments` segment, each put through [`fold_text`]'s
-/// character-level form (lowercase, then NFC). Materialized because the
-/// sliding shingle window needs random access; O(tokens) is the input
-/// size, so nothing beyond the input is retained.
+/// `real_word_segments` segment, each put through `matching_fold`
+/// (lowercase each scalar, then NFC). Materialized because the sliding
+/// shingle window needs random access; O(tokens) is the input size, so
+/// nothing beyond the input is retained.
 fn folded_word_tokens(text: &str) -> Vec<String> {
-    real_word_segments(text)
-        .map(|segment| {
-            let lowered: String = segment.chars().flat_map(char::to_lowercase).collect();
-            lowered.nfc().collect()
-        })
-        .collect()
+    real_word_segments(text).map(matching_fold).collect()
 }
 
 /// The set of `width`-token shingle HASHES of `text` (the empty set when
@@ -337,9 +324,9 @@ enum Fingerprint {
 impl Fingerprint {
     fn compute(text: &str, method: DedupMethod) -> Self {
         match method {
-            DedupMethod::SimHash => Fingerprint::Sim(simhash64(&fold_text(text))),
+            DedupMethod::SimHash => Fingerprint::Sim(simhash64(&matching_fold(text))),
             DedupMethod::MinHash => Fingerprint::MinHash(crate::minhash_impl::signature(
-                &fold_text(text),
+                &matching_fold(text),
                 MINHASH_PERMS,
                 MINHASH_SHINGLE_SIZE,
                 MINHASH_SEED,
@@ -1087,6 +1074,38 @@ mod tests {
         assert_eq!(shingle_dice(nfc, third, 3), shingle_dice(nfd, third, 3));
         // Whitespace shape is invisible downstream of the segmenter.
         assert_eq!(shingle_jaccard("a b c d e", "a\nb\tc  d e", 3), 1.0);
+    }
+
+    #[test]
+    fn matching_fold_differs_from_retrieval_tokenizer_on_sigma_and_nfd() {
+        // Greek word-final capital sigma: per-scalar `char::to_lowercase`
+        // produces non-final σ, while the retrieval tokenizer's contextual
+        // `str::to_lowercase` produces final ς.
+        for (text, folded, tokenized) in [("ΌΣ", "όσ", "ός"), ("ΛΌΓΟΣ", "λόγοσ", "λόγος")]
+        {
+            assert_eq!(matching_fold(text), folded);
+            assert_eq!(folded_word_tokens(text), vec![folded.to_string()]);
+            assert_eq!(
+                crate::tokenize_impl::normalized_word_tokens(text, false, None, None),
+                vec![tokenized.to_string()]
+            );
+        }
+        // Canonical equivalence: near-dup composes NFD to NFC, while the
+        // default retrieval tokenizer leaves NFD decomposed.
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        assert_ne!(nfc, nfd);
+        assert_eq!(matching_fold(nfd), nfc);
+        assert_eq!(folded_word_tokens(nfd), vec![nfc.to_string()]);
+        assert_eq!(folded_word_tokens(nfc), folded_word_tokens(nfd));
+        assert_eq!(
+            crate::tokenize_impl::normalized_word_tokens(nfd, false, None, None),
+            vec![nfd.to_string()]
+        );
+        assert_eq!(
+            crate::tokenize_impl::normalized_word_tokens(nfc, false, None, None),
+            vec![nfc.to_string()]
+        );
     }
 
     #[test]
