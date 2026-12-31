@@ -182,8 +182,11 @@ lint: check-version
 	cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,documents,pdf-render-tests -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features fold -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings
+	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
 	# The lean WASM-safe graph (`redaction,utf16`) and the per-surface feature
 	# graphs: their crate inventories and the lean modules' wall-clock invariant
 	# live in the one shared script ci.yml's lint job also runs, so the local
