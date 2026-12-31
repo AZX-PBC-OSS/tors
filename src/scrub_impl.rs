@@ -150,14 +150,43 @@ use std::ops::{Deref, DerefMut};
 
 use memchr::{memchr, memchr_iter, memchr2_iter, memmem, memrchr};
 
-use crate::char_class_impl::{is_python_space, is_python_word, is_scheme_byte};
+use crate::char_class_impl::{is_python_space, is_python_word};
 use crate::fold_impl;
 use crate::limit_impl::{self, LimitPolicy};
 use crate::pii_impl::{ends_with_re_ci, starts_with_re_ci};
 use crate::redactor_error::RedactorError;
 use crate::secret_impl;
 
+mod lexical;
+mod names;
 mod serialized_headers;
+mod spans;
+
+use lexical::{
+    QuoteFrame, except_correlation_tokens, has_odd_preceding_backslashes,
+    has_odd_preceding_backslashes_since, is_ascii_word_byte, is_auth_value_byte,
+    is_auth_word_boundary_at, is_authority_hard_terminator, is_authority_log_delimiter,
+    is_b64token_byte, is_canonical_value_suffix, is_oauth_value_byte, quote_frame_at,
+    quote_frame_before, raw_string_wrapper_quote_frame, scheme_start, skip_hspace, skip_json_ws,
+    skip_quote_frame, skip_quote_frame_back, skip_serialized_json_ws, value_end,
+    wrapper_quote_frame,
+};
+use names::{
+    API_KEY_HEADER_NAMES, AUTH_HEADER_NAMES, AUTH_SCHEMES, BARE_AUTH_MIN_VALUE_BYTES,
+    COOKIE_HEADER_NAMES, EXTENDED_PARAM_NAMES, OAUTH_KEY_NAMES, PARAM_NAMES,
+    auth_header_scheme_suffix_start, extended_param_names_ending_at, is_api_key_header_name,
+    is_auth_header_name, is_cookie_header_name, is_oauth_key_name, oauth_key_names_ending_at,
+    shared_param_names_ending_at,
+};
+use spans::{
+    LaneIndices, merge_indexed_lanes, merge_overlapping_spans, merge_owned_lane_spans,
+    merge_span_cmp, push_lane, splice_edits,
+};
+
+pub(crate) use lexical::{is_host_byte, is_valid_host_prefix};
+pub use names::AUTH_HEADER_SCHEMES;
+pub(crate) use names::header_left_boundary_ok;
+pub(crate) use spans::{is_inside_exempt_region, merge_exempt_regions};
 
 use serialized_headers::{
     ArrayEncoding, ArrayLane, ProsePosition, SerializedArrayDriver, serialized_array_key_before,
@@ -1464,136 +1493,6 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
     splice_edits(text, &drop_detail_escaped_edits(text), "")
 }
 
-// The composed-token seam.
-//
-// `scrub_secrets` emits a correlation token (`<head>~<digest>`) for every
-// credential it redacts: the value that says which vendor row fired while the
-// secret itself is gone. A token is therefore already the redacted form, and a
-// value-masking lane that overwrites it destroys the correlation id the caller
-// composed the two calls to keep. Every lane below applies one of the two rules
-// in this block: drop a span that is exactly one token, or resume past a token
-// a lane's narrower value class would otherwise cut through.
-
-/// Drop the spans that are exactly one composed correlation token, leaving the
-/// value verbatim. A span holding a token AND other material is never dropped:
-/// the composite-container rule, `https://user:<token>@host` under
-/// `uri_userinfo_full` and multi-pair cookie values included. In place, so a
-/// span-heavy text pays no second allocation.
-fn except_correlation_tokens(text: &str, mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    spans.retain(|&(start, end)| !secret_impl::is_secret_correlation_token(&text[start..end]));
-    spans
-}
-
-/// Whether `rest` is the canonical trailing punctuation a masked (`***`) or
-/// preserved (correlation token) value may keep: one `,`/`;`, or one or more
-/// `)`/`]`/`}` closers optionally followed by one `,`/`;`.
-///
-/// The conninfo value class runs to whitespace or `&`, so it would swallow that
-/// punctuation from a repr or a comma-delimited record
-/// (`dict(password=***)`, `access_token=***, next=1`) and re-emit a different
-/// value on the next round. Anything else after the mask (`>`, a quote, a glued
-/// payload such as `***,next=1`) is value content, so the whole run masks and
-/// the pass fails closed.
-fn is_canonical_value_suffix(rest: &[u8]) -> bool {
-    match rest {
-        // The plain `***` fixed point itself.
-        [] => true,
-        [b',' | b';'] => true,
-        _ => {
-            let closers = rest
-                .iter()
-                .take_while(|&&b| matches!(b, b')' | b']' | b'}'))
-                .count();
-            closers > 0
-                && (rest.len() == closers
-                    || (rest.len() == closers + 1 && matches!(rest[closers], b',' | b';')))
-        }
-    }
-}
-
-/// The index of the scheme run's first letter for a `://` anchor at `anchor`,
-/// when that letter sits behind a Python `\b` word boundary: the backward
-/// scheme run, the letter candidates inside it, and the boundary rule are
-/// documented on [`mask_uri_userinfo_edits`]. Shared by both userinfo
-/// scanners, so the password and full-userinfo modes cannot disagree about
-/// which `://` is a scheme.
-fn scheme_start(text: &str, bytes: &[u8], anchor: usize) -> Option<usize> {
-    let mut run_start = anchor;
-    while run_start > 0 && is_scheme_byte(bytes[run_start - 1]) {
-        run_start -= 1;
-    }
-    (run_start..anchor).find(|&cand| {
-        bytes[cand].is_ascii_alphabetic()
-            && if cand == run_start {
-                run_start == 0
-                    || !text[..run_start]
-                        .chars()
-                        .next_back()
-                        .is_some_and(is_python_word)
-            } else {
-                matches!(bytes[cand - 1], b'+' | b'-' | b'.')
-            }
-    })
-}
-
-/// The unconditional authority terminator set: the RFC 3986 §3.2 authority
-/// terminators (`/`, `?`, `#`, and Python whitespace) plus the
-/// RFC 3986-illegal unencoded userinfo framing characters (`"`, `<`, `>`,
-/// `{`, `}`, `[`, `]`). An escaped `DETAIL:` marker is another conditional
-/// boundary the authority scans carry.
-///
-/// Because they are RFC 3986-illegal inside userinfo, the fail-safe direction
-/// is to leave such a password alone: `postgres://user:p[a]ss@host` ends the
-/// authority at the `[` before any `@` and stays unmasked. Percent-encode the
-/// character (`p%5Ba%5Dss`) as for a pre-colon delimiter. The alternative, not
-/// stopping at a framing character, is what let `https://[::1]:8080` read as
-/// a masked password.
-fn is_authority_hard_terminator(c: char) -> bool {
-    is_python_space(c) || matches!(c, '/' | '?' | '#' | '"' | '<' | '>' | '{' | '}' | '[' | ']')
-}
-
-/// The log/record delimiter set: the RFC 3986 `sub-delims` that separate the
-/// fields of a query string, a semicolon-delimited log line, a comma-delimited
-/// record, or a Python `repr`. They end an authority only before its first
-/// `:`, so a password keeps every sub-delimiter
-/// (`postgres://user:p&ss;w=d@host`) while a bare URL followed by a field
-/// (`url=https://example.test&email=ada@example.test`) does not swallow the
-/// next field's `@`.
-///
-/// Disclosed lexical boundary: an unencoded `&`/`;`/`,`/`'`/`(`/`)` in a
-/// username or a bare authority token is read as a log delimiter. A real
-/// credential carrying one before the `:` must percent-encode it (`%26`,
-/// `%3B`, and so on).
-///
-/// After the first `:` only a narrower set ends the authority: a canonical
-/// port followed immediately by `&`, `;`, or `,` and a `key=` field
-/// ([`post_port_log_boundary`]). The full set above is deliberately not reused
-/// there, so a password keeps `'`, `(`, and `)` and a single-quoted repr of a
-/// ported URL still fails closed.
-fn is_authority_log_delimiter(c: char) -> bool {
-    matches!(c, '&' | ';' | ',' | '\'' | '(' | ')')
-}
-
-/// A byte of the host class `[A-Za-z0-9._-]`. The shared spelling, so the
-/// ported-origin boundary below and the `url` rule's registered-name walk
-/// classify a host byte the same way.
-pub(crate) fn is_host_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-}
-
-/// Whether `slice` reads as the host part of an authority: non-empty, every
-/// byte a host byte, and at least one ASCII alphanumeric.
-///
-/// The alphanumeric requirement rejects punctuation-only runs (`.`, `-`, `._`)
-/// that no host can be, while the class admits single-label names
-/// (`localhost`, `pg_primary`), dotted names (`example.test`), IPv4 literals,
-/// punycode, and a trailing-dot FQDN.
-pub(crate) fn is_valid_host_prefix(slice: &[u8]) -> bool {
-    !slice.is_empty()
-        && slice.iter().all(|&b| is_host_byte(b))
-        && slice.iter().any(u8::is_ascii_alphanumeric)
-}
-
 /// Whether `rest` begins with an ASCII field key immediately followed by `=`
 /// (`[A-Za-z_][A-Za-z0-9_.-]*=`), with no whitespace skipped: the immediate
 /// right context that makes a post-port `&`/`;`/`,` a `key=value` log field
@@ -2044,245 +1943,6 @@ fn mask_uri_userinfo_with_passwordless(text: &str) -> Cow<'_, str> {
 // the non-secret frame (header name, scheme, key, delimiter) verbatim while
 // replacing only the value with `***`, so a masked log line still says which
 // credential to rotate.
-
-/// The `[A-Za-z0-9_]` left-anchor class the protocol rules spell: a
-/// candidate may not start in the middle of an identifier.
-fn is_ascii_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Start of an [`AUTH_HEADER_SCHEMES`] word ending at `region_end` inside
-/// `text[region_start..region_end]`, using the same CPython-IGNORECASE folds
-/// as the legacy scheme parser. The scheme must start at `region_start` or
-/// behind a non-word, non-hyphen separator, so a longer word cannot be
-/// mistaken for a scheme suffix.
-fn auth_header_scheme_suffix_start(
-    text: &str,
-    region_start: usize,
-    region_end: usize,
-) -> Option<usize> {
-    let bytes = text.as_bytes();
-    AUTH_HEADER_SCHEMES.iter().find_map(|scheme| {
-        let scheme_start = ends_with_re_ci(text, region_end, scheme.as_bytes())?;
-        if scheme_start < region_start {
-            return None;
-        }
-        (scheme_start == region_start
-            || is_auth_word_boundary_at(bytes, scheme_start, region_start))
-        .then_some(scheme_start)
-    })
-}
-
-/// `[ \t]*` forward: the horizontal whitespace these grammars allow
-/// (never a newline, so no arm crosses a line).
-fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
-    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-        i += 1;
-    }
-    i
-}
-
-/// Horizontal whitespace plus, when `allow_escaped_ws` is set, the two-byte
-/// repr whitespace escapes (`\n`, `\r`, `\t`) that flattened pretty JSON uses
-/// between tokens inside a repr-wrapped record.
-fn skip_json_ws(bytes: &[u8], mut i: usize, allow_escaped_ws: bool) -> usize {
-    loop {
-        match bytes.get(i) {
-            Some(b' ' | b'\t') => i += 1,
-            Some(b'\\')
-                if allow_escaped_ws && matches!(bytes.get(i + 1), Some(b'n' | b'r' | b't')) =>
-            {
-                i += 2;
-            }
-            _ => return i,
-        }
-    }
-}
-
-/// JSON whitespace inside a serialized string. Outer serializer levels can
-/// spell one decoded newline with different backslash-run lengths; a run at
-/// or below the structural quote's own arity is an outer escape. Mixed
-/// JSON/repr wrappers can double whitespace beyond that quote arity, so their
-/// power-of-two runs are outer escapes too.
-fn skip_serialized_json_ws(bytes: &[u8], mut i: usize, arity: usize) -> usize {
-    loop {
-        match bytes.get(i) {
-            Some(b' ' | b'\t') => i += 1,
-            Some(b'\\') => {
-                let run_start = i;
-                while bytes.get(i) == Some(&b'\\') {
-                    i += 1;
-                }
-                let slashes = i - run_start;
-                let outer_escape = slashes <= arity || (arity > 0 && slashes.is_power_of_two());
-                if outer_escape && matches!(bytes.get(i), Some(b'n' | b'r' | b't')) {
-                    i += 1;
-                } else {
-                    return run_start;
-                }
-            }
-            _ => return i,
-        }
-    }
-}
-
-/// The quote class at a key or value boundary: a plain `"`/`'` or a singly
-/// escaped `\"`/`\'` (the JSON/repr spellings).
-///
-/// In `bare_bearer`, matching opening and closing frames widens post-quote
-/// boundary acceptance to enclosing outer quotes (`'"Bearer token"'`,
-/// `"\"Bearer token\""`) and distinguishes framed padded tokens from unframed
-/// KV pairs (`"Bearer dG9rZW4=" next` vs `Bearer dG9rZW4=" next`); a matching
-/// opening frame is not a precondition for closing at ordinary clean
-/// boundaries (such as `{"msg": "failed Bearer dG9rZW4="}`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteFrame {
-    Plain(u8),
-    Escaped(u8),
-}
-
-/// Whether `pos` is preceded (down to `floor`) by an odd run of `\` bytes.
-fn has_odd_preceding_backslashes_since(bytes: &[u8], pos: usize, floor: usize) -> bool {
-    let mut count = 0usize;
-    let mut i = pos;
-    while i > floor && bytes[i - 1] == b'\\' {
-        count += 1;
-        i -= 1;
-    }
-    count % 2 == 1
-}
-
-/// The quote frame starting at `index` with the bytes it spans: a plain
-/// `"`/`'` (length 1) or a singly escaped `\"`/`\'` (length 2). A
-/// double-escaped `\\"` returns `None`.
-fn quote_frame_at(bytes: &[u8], index: usize) -> Option<(QuoteFrame, usize)> {
-    match bytes.get(index) {
-        Some(&quote) if matches!(quote, b'"' | b'\'') => Some((QuoteFrame::Plain(quote), 1)),
-        Some(b'\\') if matches!(bytes.get(index + 1), Some(b'"' | b'\'')) => {
-            Some((QuoteFrame::Escaped(bytes[index + 1]), 2))
-        }
-        _ => None,
-    }
-}
-
-/// The quote frame ending at `at` (bounded below by `floor`) with the bytes it
-/// spans: `Plain` (length 1) when an even number of backslashes precede the
-/// quote (including `\\"`), or `Escaped` (length 2) when an odd number of
-/// backslashes precede it (such as `\"` or `\\\"`).
-fn quote_frame_before(bytes: &[u8], at: usize, floor: usize) -> Option<(QuoteFrame, usize)> {
-    if at <= floor {
-        return None;
-    }
-    let quote = bytes[at - 1];
-    if !matches!(quote, b'"' | b'\'') {
-        return None;
-    }
-    if has_odd_preceding_backslashes_since(bytes, at - 1, floor) {
-        Some((QuoteFrame::Escaped(quote), 2))
-    } else {
-        Some((QuoteFrame::Plain(quote), 1))
-    }
-}
-
-/// An optional quote frame `(?:\\?["'])?` after a key or separator: the
-/// index past it. The JSON/repr spellings put the key or value in quotes,
-/// and an escaped repr puts a literal backslash in front of them.
-fn skip_quote_frame(bytes: &[u8], i: usize) -> usize {
-    quote_frame_at(bytes, i).map_or(i, |(_, len)| i + len)
-}
-
-/// The quote frame backwards, bounded by `floor` (the scan cursor): the
-/// index of the key's last byte.
-fn skip_quote_frame_back(bytes: &[u8], at: usize, floor: usize) -> usize {
-    quote_frame_before(bytes, at, floor).map_or(at, |(_, len)| at - len)
-}
-
-/// The quote that wraps a whole header before its name, unless the name
-/// already has its own closing quote (the JSON/repr key frame).
-fn wrapper_quote_frame(
-    bytes: &[u8],
-    name_start: usize,
-    key_had_closing_quote: bool,
-) -> Option<QuoteFrame> {
-    if key_had_closing_quote {
-        return None;
-    }
-    let (frame, len) = quote_frame_before(bytes, name_start, 0)?;
-    (name_start == len || !is_ascii_word_byte(bytes[name_start - len - 1])).then_some(frame)
-}
-
-/// The quote that wraps a whole header after a Python raw-string prefix
-/// (`r'...'`, `R"..."`). The prefix letter is a word byte, so this wrapper is
-/// not a key quote frame; it still bounds the header value scan.
-fn raw_string_wrapper_quote_frame(
-    bytes: &[u8],
-    name_start: usize,
-    key_had_closing_quote: bool,
-) -> Option<QuoteFrame> {
-    if key_had_closing_quote || name_start < 2 {
-        return None;
-    }
-    let quote = bytes[name_start - 1];
-    let prefix = name_start - 2;
-    (matches!(quote, b'"' | b'\'')
-        && matches!(bytes[prefix], b'r' | b'R')
-        && (prefix == 0 || !is_ascii_word_byte(bytes[prefix - 1])))
-    .then_some(QuoteFrame::Plain(quote))
-}
-
-/// The `Authorization` value class: everything up to whitespace or the
-/// structural punctuation that ends a header value.
-fn is_auth_value_byte(c: char) -> bool {
-    !(is_python_space(c) || matches!(c, ',' | ';' | '"' | '\'' | '\\'))
-}
-
-/// The OAuth token value class: as [`is_auth_value_byte`], plus `&` (the
-/// query-string separator that would otherwise be swallowed as token
-/// material). Backslashes are escapes, not delimiters — see
-/// [`oauth_value_span`].
-fn is_oauth_value_byte(c: char) -> bool {
-    is_auth_value_byte(c) && c != '&'
-}
-
-/// The span of a non-empty value run at `i`, or `None` when the class does
-/// not accept the first char (an empty value is not a mask).
-fn value_end(text: &str, i: usize, accepts: fn(char) -> bool) -> Option<(usize, usize)> {
-    let start = i;
-    let mut end = i;
-    while let Some(c) = text[end..].chars().next() {
-        if !accepts(c) {
-            break;
-        }
-        end += c.len_utf8();
-    }
-    (end > start).then_some((start, end))
-}
-
-/// The three schemes an `Authorization` header may carry, and the heads a
-/// standalone credential may open with. Behind the header name the scheme
-/// alone is enough; standalone, ordinary prose ("token revocation",
-/// "bearer of bad news") is the common case, so the value must also clear
-/// [`BARE_AUTH_MIN_VALUE_BYTES`] and carry an ASCII digit.
-const AUTH_SCHEMES: [&[u8]; 3] = [b"Bearer", b"Token", b"Basic"];
-
-/// The shortest value a bare `<scheme> <value>` run may mask: a real
-/// credential is long and carries a digit, while the words that follow a
-/// scheme word in prose are neither.
-const BARE_AUTH_MIN_VALUE_BYTES: usize = 16;
-
-/// The header spellings the auth-header family frames, longest first. Shared
-/// by [`auth_header_value`] and every delimiter-driven auth lane, so those
-/// lanes cannot disagree about which names are credentials.
-/// `proxy_authorization` is the flattened dump's underscore spelling of
-/// `Proxy-Authorization`; its last 13 bytes are `authorization`, so the
-/// longest-first order is what keeps the full name the one that matches.
-/// Never `WWW-Authenticate`, `Proxy-Authenticate`, or `Authentication-Info`:
-/// those carry a challenge or metadata, not a caller's credential.
-const AUTH_HEADER_NAMES: [&str; 3] = [
-    "proxy-authorization",
-    "proxy_authorization",
-    "authorization",
-];
 
 /// The left-boundary rule a header spelling keeps.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3559,12 +3219,6 @@ fn mask_auth_headers_edits(text: &str, anchors: PreservedAnchors) -> Vec<(usize,
     driver.finish(text, None)
 }
 
-/// An RFC 6750 §2.1 `b64token` byte other than its trailing `=` padding:
-/// `ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/"`.
-fn is_b64token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
-}
-
 /// Whether the byte at `pos` opens a literal escaped whitespace spelling:
 /// `\n`, `\r`, or `\t`, the way a flattened repr or JSON dump carries a line
 /// break or a tab. Only `\n`, `\r`, and `\t` count (never a general `\`), so
@@ -3944,46 +3598,6 @@ fn mask_bare_bearer_strict_edits(text: &str) -> Vec<(usize, usize)> {
         value_spans(text, |pos| bare_bearer_strict_value(text, pos)),
     )
 }
-
-/// The known HTTP authentication scheme table the `auth_headers_extended`
-/// and `auth_headers_strict` lanes recognize, in canonical display casing,
-/// matched ASCII case-insensitively and stored in longest-first scanner order.
-/// Its nineteen entries combine the fourteen IANA HTTP Authentication Scheme
-/// registry entries (RFC 9110 §16.4.1) and five non-IANA de facto schemes seen
-/// in telemetry (`AWS4-HMAC-SHA256`, `ApiKey`, `Token`, `NTLM`, `Hawk`).
-/// The default `auth_headers` lane recognizes known `Bearer`, `Token`, and
-/// `Basic` plus the eligible unknown-scheme arm. A known-table scheme keeps
-/// its prefix in every non-strict lane, while an unknown opaque-shaped
-/// candidate outside the table fails closed across the whole value. There is
-/// deliberately no per-scheme parser table: the value grammar is structural
-/// for every entry (RFC 9110 §11.4).
-///
-/// Published, not private: it is the single source of the scheme table every
-/// surface spells (the Python `AUTH_HEADER_SCHEMES` tuple and the TypeScript
-/// `AUTH_HEADER_SCHEMES` constant are checked against this one at runtime),
-/// and `&[&str]` rather than a fixed-size array so extending the table is not
-/// a breaking Rust change.
-pub const AUTH_HEADER_SCHEMES: &[&str] = &[
-    "AWS4-HMAC-SHA256",
-    "SCRAM-SHA-256",
-    "PrivateToken",
-    "SCRAM-SHA-1",
-    "Concealed",
-    "Negotiate",
-    "Bearer",
-    "Digest",
-    "ApiKey",
-    "Mutual",
-    "OAuth",
-    "Basic",
-    "Token",
-    "vapid",
-    "DPoP",
-    "GNAP",
-    "HOBA",
-    "NTLM",
-    "Hawk",
-];
 
 /// The shortest scheme-less opaque token this lane masks. Below it the branch
 /// would mask log-frame words; above it a run that also carries a credential
@@ -10454,31 +10068,6 @@ fn prose_tail_clean_end(
         });
     }
     result.ok()
-}
-
-/// Whether `i` sits just past a literal whitespace escape atom that began at
-/// or after `start`, so the atom's trailing letter is not a word byte.
-fn preceded_by_literal_whitespace_atom(bytes: &[u8], i: usize, start: usize) -> bool {
-    if i == 0 || i <= start || !matches!(bytes[i - 1], b't' | b'n' | b'r') {
-        return false;
-    }
-    let letter = i - 1;
-    if letter == 0 || bytes[letter - 1] != b'\\' {
-        return false;
-    }
-    let mut run_start = letter - 1;
-    while run_start > start && bytes[run_start - 1] == b'\\' {
-        run_start -= 1;
-    }
-    (letter - run_start) % 2 == 1
-}
-
-/// Whether byte `i` starts a word after `start`, treating a preceding literal
-/// whitespace escape as whitespace rather than a word byte.
-fn is_auth_word_boundary_at(bytes: &[u8], i: usize, start: usize) -> bool {
-    i == start
-        || preceded_by_literal_whitespace_atom(bytes, i, start)
-        || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.' | b'-'))
 }
 
 /// A landing-tail classification for guarded acceptance arms.
@@ -17384,29 +16973,6 @@ fn split_list_exempt_elements(
     split
 }
 
-/// Merge exempt element spans into disjoint, ascending intervals so a lane-span
-/// containment check costs one binary search.
-pub(crate) fn merge_exempt_regions(mut regions: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    regions.retain(|&(start, end)| start < end);
-    regions.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(regions.len());
-    for (start, end) in regions {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    merged
-}
-
-pub(crate) fn is_inside_exempt_region(span: (usize, usize), regions: &[(usize, usize)]) -> bool {
-    let position = regions.partition_point(|&(start, _)| start <= span.0);
-    position > 0 && span.1 <= regions[position - 1].1
-}
-
 /// Subtract preserved exempt regions from one span, keeping the non-exempt
 /// pieces so a fallback can never mask a preserved list element while still
 /// covering any credential outside it.
@@ -17520,20 +17086,6 @@ fn checked_list_element_span(
         checked_comma_ows_list_span(text, span)
     }
 }
-
-/// The six header names `api_key_headers` frames, longest first (matched ASCII
-/// case-insensitively) so `x-goog-api-key` is not claimed by `api-key`. The
-/// `-` and `_` spellings are the HTTP header and flattened-dump spellings of
-/// the same credential; the `header_left_boundary_ok` rule is
-/// what keeps `my_api_key: val` from being a frame.
-const API_KEY_HEADER_NAMES: [&str; 6] = [
-    "x-goog-api-key",
-    "x_goog_api_key",
-    "x-api-key",
-    "x_api_key",
-    "api-key",
-    "api_key",
-];
 
 /// The end of an already-redacted value prefix at `start`: an exact `***` or
 /// a `scrub_secrets` correlation token that closes at a value boundary, so it
@@ -22386,18 +21938,6 @@ fn anchor_prefix_end(
     Some(end)
 }
 
-fn is_auth_header_name(name: &[u8]) -> bool {
-    AUTH_HEADER_NAMES
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
-}
-
-fn is_api_key_header_name(name: &[u8]) -> bool {
-    API_KEY_HEADER_NAMES
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
-}
-
 /// Whether the horizontal-whitespace run at `i` opens a following boundary
 /// that a bare strict value must stop before:
 ///
@@ -22413,206 +21953,6 @@ fn is_strict_field_start(
 ) -> bool {
     let name_start = skip_hspace(text.as_bytes(), i);
     is_strict_field_or_delegable_anchor_at(text, name_start, anchors, query_field, memo)
-}
-
-fn is_cookie_header_name(name: &[u8]) -> bool {
-    COOKIE_HEADER_NAMES
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
-}
-
-fn is_oauth_key_name(name: &[u8]) -> bool {
-    OAUTH_KEY_NAMES
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
-}
-
-/// Canonical companion-span ordering: start ascending, end descending.
-fn merge_span_cmp(a: (usize, usize), b: (usize, usize)) -> std::cmp::Ordering {
-    a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1))
-}
-
-/// Upper bound on lane streams passed to one k-way merge: the canonical
-/// chain can emit at most one lane per log-rule family plus its split
-/// provenance lanes. Keeping the cursor and reference scratch on the stack
-/// avoids heap allocations on the merge hot path.
-const MAX_MERGE_LANES: usize = 32;
-
-/// A bounded set of lane indices into one owned lane buffer, used for the
-/// provenance groups of [`RuleSet::spans_with_allowlist`].
-#[derive(Clone, Copy)]
-struct LaneIndices {
-    indices: [usize; MAX_MERGE_LANES],
-    len: usize,
-}
-
-impl LaneIndices {
-    const fn new() -> Self {
-        Self {
-            indices: [0; MAX_MERGE_LANES],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, index: usize) {
-        debug_assert!(
-            self.len < MAX_MERGE_LANES,
-            "lane provenance exceeds merge bound"
-        );
-        self.indices[self.len] = index;
-        self.len += 1;
-    }
-
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.indices[..self.len].iter().copied()
-    }
-}
-
-#[inline]
-fn push_lane(lanes: &mut Vec<Vec<(usize, usize)>>, lane: Vec<(usize, usize)>) -> usize {
-    let index = lanes.len();
-    lanes.push(lane);
-    index
-}
-
-/// Merge start-ordered lane span streams for [`RuleSet::spans`]: each output
-/// position is the lane head with the smallest `(start asc, end desc, lane
-/// asc)` key, so the result is start-ordered, longest-first at a shared
-/// start, and deterministic on a tie. Exact duplicate spans across lanes are
-/// emitted once (a single lane is one scanner's own non-overlapping output).
-/// Overlapping spans stay separate: a consumer resolving overlaps unions them,
-/// and an adjacency such as `https://` beside `'` is two distinct redactions.
-///
-/// Each lane is start-ordered; the linear scan for the smallest head is
-/// O(active lanes) per emitted span and the lane count is bounded by the
-/// twenty log rules, so the merge is linear in the buffered spans.
-fn merge_lane_spans(lanes: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
-    for lane in lanes {
-        debug_assert!(
-            lane.iter().all(|&(start, end)| start <= end)
-                && lane.windows(2).all(|pair| pair[0].0 <= pair[1].0),
-            "lane spans must be valid and start-ordered"
-        );
-    }
-    let mut non_empty: [&[(usize, usize)]; MAX_MERGE_LANES] = [&[]; MAX_MERGE_LANES];
-    let mut lane_count = 0usize;
-    for lane in lanes {
-        if !lane.is_empty() {
-            debug_assert!(
-                lane_count < MAX_MERGE_LANES,
-                "lane count exceeds merge bound"
-            );
-            non_empty[lane_count] = lane;
-            lane_count += 1;
-        }
-    }
-    if lane_count == 0 {
-        return Vec::new();
-    }
-    if lane_count == 1 {
-        return non_empty[0].to_vec();
-    }
-    let total: usize = non_empty[..lane_count].iter().map(|lane| lane.len()).sum();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(total);
-    let mut cursors = [0usize; MAX_MERGE_LANES];
-    loop {
-        let mut next: Option<(usize, (usize, usize))> = None;
-        for (lane, spans) in non_empty[..lane_count].iter().enumerate() {
-            let Some(&span) = spans.get(cursors[lane]) else {
-                continue;
-            };
-            let better = next.is_none_or(|(_, current)| merge_span_cmp(span, current).is_lt());
-            if better {
-                next = Some((lane, span));
-            }
-        }
-        let Some((lane, span)) = next else { break };
-        cursors[lane] += 1;
-        if merged.last() != Some(&span) {
-            merged.push(span);
-        }
-    }
-    merged
-}
-
-/// Merge owned lane buffers, moving a single non-empty lane out without a
-/// copy (the common single-rule builtin path).
-fn merge_owned_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
-    lanes.retain(|lane| !lane.is_empty());
-    if lanes.len() <= 1 {
-        return lanes.pop().unwrap_or_default();
-    }
-    let mut refs: [&[(usize, usize)]; MAX_MERGE_LANES] = [&[]; MAX_MERGE_LANES];
-    debug_assert!(
-        lanes.len() <= MAX_MERGE_LANES,
-        "lane count exceeds merge bound"
-    );
-    for (index, lane) in lanes.iter().enumerate() {
-        refs[index] = lane.as_slice();
-    }
-    merge_lane_spans(&refs[..lanes.len()])
-}
-
-/// Merge a selected subset of owned lane buffers by index without cloning the
-/// lane buffers themselves.
-fn merge_indexed_lanes(
-    lanes: &[Vec<(usize, usize)>],
-    indices: &LaneIndices,
-) -> Vec<(usize, usize)> {
-    let mut refs: [&[(usize, usize)]; MAX_MERGE_LANES] = [&[]; MAX_MERGE_LANES];
-    let mut count = 0usize;
-    for index in indices.iter() {
-        let lane = lanes[index].as_slice();
-        if !lane.is_empty() {
-            debug_assert!(count < MAX_MERGE_LANES, "lane count exceeds merge bound");
-            refs[count] = lane;
-            count += 1;
-        }
-    }
-    if count == 0 {
-        Vec::new()
-    } else {
-        merge_lane_spans(&refs[..count])
-    }
-}
-
-/// Merge start-sorted, non-overlapping span lists in O(total spans), unioning
-/// strictly overlapping spans (`span.0 < last.1`) while keeping adjacent spans
-/// (`span.0 == last.1`) distinct. A k-way merge over a bounded number of scan
-/// lists so a lane combination never folds pairwise.
-fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
-    for list in lists {
-        debug_assert!(
-            list.iter().all(|&(s, e)| s <= e) && list.windows(2).all(|w| w[0].1 <= w[1].0),
-            "spans must be valid, start-sorted, and non-overlapping"
-        );
-    }
-    let total: usize = lists.iter().map(|list| list.len()).sum();
-    if total == 0 {
-        return Vec::new();
-    }
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(total);
-    let mut cursors = vec![0usize; lists.len()];
-    loop {
-        let mut next: Option<(usize, (usize, usize))> = None;
-        for (index, list) in lists.iter().enumerate() {
-            if let Some(&span) = list.get(cursors[index])
-                && next.is_none_or(|best| span.0 < best.1.0)
-            {
-                next = Some((index, span));
-            }
-        }
-        let Some((index, span)) = next else { break };
-        cursors[index] += 1;
-        if let Some(last) = merged.last_mut()
-            && span.0 < last.1
-        {
-            last.1 = last.1.max(span.1);
-            continue;
-        }
-        merged.push(span);
-    }
-    merged
 }
 
 /// The span lists one auth-lane scan contributes, plus the strict lane's
@@ -23026,42 +22366,11 @@ fn mask_auth_lanes(text: &str, auth: AuthLanes) -> Cow<'_, str> {
     }
 }
 
-/// The HTTP cookie header names, longest first (matched ASCII
-/// case-insensitively).
-const COOKIE_HEADER_NAMES: [&str; 2] = ["set-cookie", "cookie"];
-
 /// RFC 6265 leading `<cookie-name>` token alphabet (`[A-Za-z0-9_.\-$~+]`).
 /// Stops immediately on the first non-token byte so prose misses never scan
 /// to end of line and `Cookie: ***` stays a strict 1-round fixed point.
 fn is_cookie_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'$' | b'~' | b'+')
-}
-
-/// Whether `pos` is preceded by an odd run of `\` bytes.
-///
-/// Called only on delimiter-anchored header candidates whose non-`\` header-name
-/// bytes strictly separate distinct `pos` values, so the backward `\` runs
-/// are pairwise disjoint and total backward steps stay <= `bytes.len()`.
-fn has_odd_preceding_backslashes(bytes: &[u8], pos: usize) -> bool {
-    has_odd_preceding_backslashes_since(bytes, pos, 0)
-}
-
-/// Left boundary for a header name in the cookie, `auth_headers`
-/// (`HeaderBoundary::HeaderName`), extended/strict auth, and API-key lanes:
-/// rejects ASCII word bytes and `-` (blocking `my-cookie:`, `X-Cookie:`,
-/// `X-Authorization:`, `accept_cookie:`, and preventing a failed
-/// `Set-Cookie:` from re-matching `Cookie:`), while recognizing repr/JSON-escaped
-/// line breaks and tabs (`\n`, `\r`, `\t` with odd backslash parity) as header
-/// boundaries in flattened HTTP dumps.
-pub(crate) fn header_left_boundary_ok(bytes: &[u8], name_start: usize) -> bool {
-    if name_start == 0 {
-        return true;
-    }
-    let prev = bytes[name_start - 1];
-    if !(is_ascii_word_byte(prev) || prev == b'-') {
-        return true;
-    }
-    matches!(prev, b'n' | b'r' | b't') && has_odd_preceding_backslashes(bytes, name_start - 1)
 }
 
 #[derive(Clone, Copy)]
@@ -24053,66 +23362,6 @@ fn mask_cookie_headers_edits_into(
 
 fn mask_cookie_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_cookie_headers_edits(text), "***")
-}
-
-/// The OAuth/OIDC credential-parameter names, longest first: RFC 6749's
-/// `access_token`/`refresh_token`, OpenID Connect's `id_token`, RFC 6749
-/// §2.3.1's `client_secret`, RFC 7523 §2.2's `client_assertion`, and the
-/// camelCase spellings that JSON APIs (and JSON-shaped log lines) use.
-const OAUTH_KEY_NAMES: [&str; 10] = [
-    "client_assertion",
-    "clientAssertion",
-    "refresh_token",
-    "client_secret",
-    "refreshToken",
-    "access_token",
-    "clientSecret",
-    "accessToken",
-    "id_token",
-    "idToken",
-];
-
-/// The `OAUTH_KEY_NAMES` entries whose final literal byte folds to `n`,
-/// preserving the table's longest-first order.
-const OAUTH_KEY_NAMES_BY_FINAL_N: [&str; 8] = [
-    "client_assertion",
-    "clientAssertion",
-    "refresh_token",
-    "refreshToken",
-    "access_token",
-    "accessToken",
-    "id_token",
-    "idToken",
-];
-
-/// The `OAUTH_KEY_NAMES` entries whose final literal byte folds to `t`,
-/// preserving the table's longest-first order.
-const OAUTH_KEY_NAMES_BY_FINAL_T: [&str; 2] = ["client_secret", "clientSecret"];
-
-/// The OAuth names worth testing at a delimiter whose candidate key ends at
-/// `name_end`. ASCII final bytes select a pre-bucketed slice; non-ASCII final
-/// bytes fall back to the full table because Unicode case folding can map them
-/// to an ASCII literal (for example `K` or `ſ`).
-#[inline]
-fn oauth_key_names_ending_at(
-    bytes: &[u8],
-    name_end: usize,
-    cursor: usize,
-) -> &'static [&'static str] {
-    if name_end <= cursor {
-        return &[];
-    }
-    let Some(&last) = bytes.get(name_end - 1) else {
-        return &[];
-    };
-    if last >= 0x80 {
-        return &OAUTH_KEY_NAMES;
-    }
-    match last.to_ascii_lowercase() {
-        b'n' => &OAUTH_KEY_NAMES_BY_FINAL_N,
-        b't' => &OAUTH_KEY_NAMES_BY_FINAL_T,
-        _ => &[],
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25702,189 +24951,6 @@ fn mask_presigned_url_sigs_edits(text: &str) -> Vec<(usize, usize)> {
 
 fn mask_presigned_url_sigs(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_presigned_url_sigs_edits(text), "***")
-}
-
-/// The shared credential parameter names, lowercased. Matching is
-/// CASE-INSENSITIVE (libpq parameter names are case-insensitive, and
-/// psql, ORMs and operator-typed DSNs echo back whatever casing was
-/// written, so exact lowercase matching would miss mixed-case keys). Suffix
-/// overlap: `password` is a trailing substring of `sslpassword` — the
-/// scanner resolves a candidate `=` by the longest name first, which is
-/// the live chain's leftmost-match preference (the longer name's match
-/// starts earlier; the shorter suffix can never fire when the longer
-/// one's anchor fails, the char between them being a word char by
-/// construction). No name is a PREFIX of another and they diverge by the
-/// 6th char at the latest (`pwd` diverges at the 2nd, `passphrase` at
-/// the 5th, `password` vs `passwd` at the 6th), so at most one name can
-/// match at any one position and the order among equals is free.
-///
-/// Case folding is ASCII-only (`eq_ignore_ascii_case`), matching the
-/// reference oracle's `(?a:...)`-scoped name alternations: Unicode case
-/// folds such as `ſ` (U+017F), `İ` (U+0130), `ı` (U+0131), and `K`
-/// (U+212A) do not match credential parameter names.
-const PARAM_NAMES: [&str; 6] = [
-    "aws_secret_access_key",
-    "sslpassword",
-    "passphrase",
-    "password",
-    "passwd",
-    "pwd",
-];
-
-/// The EXTENDED credential-key set for the `uri_query_creds_extended`
-/// rule: the six shared names plus the ops-standard query-parameter
-/// names (the module docs carry the sources and the judicious cuts).
-/// Longest first, the same discipline `PARAM_NAMES` keeps — the set's
-/// suffix overlaps (`key` inside `api_key`/`access_key`/`private_key`/
-/// `account_key`/`secret_key`/`shared_key`, `token` inside
-/// `sas_token`/`access_token`/`refresh_token`/`oauth_token`/`auth_token`/
-/// `bearer_token`/`session_token`/`aws_session_token`, `password` inside
-/// `sslpassword`, and `secret_access_key`/`access_key` inside
-/// `aws_secret_access_key`)
-/// resolve to the longest name at each `=`, whose anchor check then
-/// decides; a shorter suffix's anchor position would sit on a name char
-/// (a word byte) and fail either anchor's check anyway. The reference
-/// regex's alternation is spelled in this same longest-first order (it
-/// backtracks either way, but the order keeps each documented prefix
-/// pair's longer name tried first — `pwd` before its prefix `pw`,
-/// `secret_access_key`/`secret_key` before their prefix `secret`,
-/// `auth_token` before its prefix `auth`, `signing_secret` before its
-/// prefix `sig` — the detect-secrets `pw`/`pwd` spelling the set's
-/// oldest pair). No OTHER name is a prefix of another.
-const EXTENDED_PARAM_NAMES: [&str; 33] = [
-    "aws_secret_access_key",
-    "aws_session_token",
-    "secret_access_key",
-    "client_assertion",
-    "signing_secret",
-    "webhook_secret",
-    "client_secret",
-    "session_token",
-    "refresh_token",
-    "access_token",
-    "bearer_token",
-    "oauth_token",
-    "private_key",
-    "account_key",
-    "sslpassword",
-    "passphrase",
-    "access_key",
-    "secret_key",
-    "shared_key",
-    "auth_token",
-    "sas_token",
-    "password",
-    "api_key",
-    "passkey",
-    "apikey",
-    "secret",
-    "passwd",
-    "token",
-    "auth",
-    "key",
-    "sig",
-    "pwd",
-    "pw",
-];
-
-/// Final-byte buckets for `PARAM_NAMES`, each preserving the table's
-/// longest-first order.
-const PARAM_NAMES_BY_FINAL_D: [&str; 4] = ["sslpassword", "password", "passwd", "pwd"];
-const PARAM_NAMES_BY_FINAL_E: [&str; 1] = ["passphrase"];
-const PARAM_NAMES_BY_FINAL_Y: [&str; 1] = ["aws_secret_access_key"];
-
-/// Final-byte buckets for `EXTENDED_PARAM_NAMES`, each preserving the
-/// table's longest-first order.
-const EXTENDED_PARAM_NAMES_BY_FINAL_D: [&str; 4] = ["sslpassword", "password", "passwd", "pwd"];
-const EXTENDED_PARAM_NAMES_BY_FINAL_E: [&str; 1] = ["passphrase"];
-const EXTENDED_PARAM_NAMES_BY_FINAL_G: [&str; 1] = ["sig"];
-const EXTENDED_PARAM_NAMES_BY_FINAL_H: [&str; 1] = ["auth"];
-const EXTENDED_PARAM_NAMES_BY_FINAL_N: [&str; 10] = [
-    "aws_session_token",
-    "client_assertion",
-    "session_token",
-    "refresh_token",
-    "access_token",
-    "bearer_token",
-    "oauth_token",
-    "auth_token",
-    "sas_token",
-    "token",
-];
-const EXTENDED_PARAM_NAMES_BY_FINAL_T: [&str; 4] = [
-    "signing_secret",
-    "webhook_secret",
-    "client_secret",
-    "secret",
-];
-const EXTENDED_PARAM_NAMES_BY_FINAL_W: [&str; 1] = ["pw"];
-const EXTENDED_PARAM_NAMES_BY_FINAL_Y: [&str; 11] = [
-    "aws_secret_access_key",
-    "secret_access_key",
-    "private_key",
-    "account_key",
-    "access_key",
-    "secret_key",
-    "shared_key",
-    "api_key",
-    "passkey",
-    "apikey",
-    "key",
-];
-
-/// Shared credential names bucketed by the candidate key's final ASCII byte;
-/// non-ASCII final bytes fall back to the full table for Unicode case folds.
-#[inline]
-fn shared_param_names_ending_at(
-    bytes: &[u8],
-    name_end: usize,
-    cursor: usize,
-) -> &'static [&'static str] {
-    if name_end <= cursor {
-        return &[];
-    }
-    let Some(&last) = bytes.get(name_end - 1) else {
-        return &[];
-    };
-    if last >= 0x80 {
-        return &PARAM_NAMES;
-    }
-    match last.to_ascii_lowercase() {
-        b'd' => &PARAM_NAMES_BY_FINAL_D,
-        b'e' => &PARAM_NAMES_BY_FINAL_E,
-        b'y' => &PARAM_NAMES_BY_FINAL_Y,
-        _ => &[],
-    }
-}
-
-/// Extended credential names bucketed by the candidate key's final ASCII byte;
-/// non-ASCII final bytes fall back to the full table for Unicode case folds.
-#[inline]
-fn extended_param_names_ending_at(
-    bytes: &[u8],
-    name_end: usize,
-    cursor: usize,
-) -> &'static [&'static str] {
-    if name_end <= cursor {
-        return &[];
-    }
-    let Some(&last) = bytes.get(name_end - 1) else {
-        return &[];
-    };
-    if last >= 0x80 {
-        return &EXTENDED_PARAM_NAMES;
-    }
-    match last.to_ascii_lowercase() {
-        b'd' => &EXTENDED_PARAM_NAMES_BY_FINAL_D,
-        b'e' => &EXTENDED_PARAM_NAMES_BY_FINAL_E,
-        b'g' => &EXTENDED_PARAM_NAMES_BY_FINAL_G,
-        b'h' => &EXTENDED_PARAM_NAMES_BY_FINAL_H,
-        b'n' => &EXTENDED_PARAM_NAMES_BY_FINAL_N,
-        b't' => &EXTENDED_PARAM_NAMES_BY_FINAL_T,
-        b'w' => &EXTENDED_PARAM_NAMES_BY_FINAL_W,
-        b'y' => &EXTENDED_PARAM_NAMES_BY_FINAL_Y,
-        _ => &[],
-    }
 }
 
 /// Is `c` in the lookbehind class `[A-Za-z0-9_]` — explicitly ASCII (the
@@ -27614,28 +26680,6 @@ fn quoted_value_end(bytes: &[u8], open: usize) -> Option<usize> {
     last_pair.map(|pair| pair + 1)
 }
 
-/// Splice one pass's sorted, non-overlapping byte spans, replacing each
-/// with `replacement`: the single splice every rule pass performs, so each
-/// pass's scanner only has to report the spans it redacts.
-fn splice_edits<'a>(text: &'a str, edits: &[(usize, usize)], replacement: &str) -> Cow<'a, str> {
-    if edits.is_empty() {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    for &(start, end) in edits {
-        debug_assert!(
-            start >= cursor && start <= end && end <= text.len(),
-            "edits must be in-bounds, valid, sorted, and non-overlapping"
-        );
-        out.push_str(&text[cursor..start]);
-        out.push_str(replacement);
-        cursor = end;
-    }
-    out.push_str(&text[cursor..]);
-    Cow::Owned(out)
-}
-
 /// The most whole-chain rounds one [`scrub_log_text`] call may run. Each
 /// round is one complete chain over the current text, so a firing input is
 /// bounded to this many chains' worth of work; the deepest documented
@@ -27939,6 +26983,7 @@ fn secret_spans(text: &str, rules: crate::secret_impl::SecretRules) -> Vec<(usiz
 
 #[cfg(test)]
 mod tests {
+    use super::spans::merge_lane_spans;
     use super::*;
 
     fn scrub(text: &str, rules: RuleSet) -> String {
