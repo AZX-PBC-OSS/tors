@@ -43,7 +43,8 @@ measurement instead of restating the pattern:
   box cannot judge a wall ratio at all (99-100% "blocked" is the freeze's
   signature, not evidence).
 - ``advisory_band_verdict``: the shared magnitude-gated advisory-band
-  verdict used by the responsiveness path and the score-fusion aio twin.
+  verdict the responsiveness path runs for advisory-class cells (the
+  fusion aio twins among them).
 - ``gap_was_starved`` and ``budget_misses``: the public starvation/control
   discriminator and the shared budget-miss predicate.
 - ``first_clean``: the generic retry discipline for cells whose clean
@@ -653,8 +654,9 @@ async def advisory_band_verdict(
     band_ratio_top: float | None,
     regression: str,
 ) -> None:
-    """The one advisory-band verdict shared by the responsiveness path, the
-    find_patterns dense cell, and the score-fusion aio twin.
+    """The one advisory-band verdict, shared by every advisory-class cell
+    through the responsiveness path (the find_patterns dense cell and the
+    fusion aio twins included).
 
     The magnitude gate is authoritative for lost-detach shapes: in-band
     GIL-signature strikes (``_strikes_within_band``) are excused as the
