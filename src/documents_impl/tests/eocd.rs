@@ -776,6 +776,7 @@ fn sparse_central_signature_index_is_exact_across_stride_boundaries() {
             );
         }
     }
+    assert!(index.sparse_central_sigs.is_some());
 }
 
 #[test]
@@ -795,7 +796,7 @@ fn dense_central_signature_flood_stays_exact_with_bounded_index_memory() {
     }
 
     let candidates = eocd_candidates(&bytes);
-    let (_index, retained) = measure_retained(|| {
+    let (index, retained) = measure_retained(|| {
         let mut index = EocdScanIndex::new(&bytes, 0);
         for &pos in &candidates {
             assert!(
@@ -806,6 +807,21 @@ fn dense_central_signature_flood_stays_exact_with_bounded_index_memory() {
         }
         index
     });
+    let (stride, sigs) = index
+        .sparse_central_sigs
+        .as_ref()
+        .expect("multi-decoy gap misses must engage sparse_central_sigs");
+    assert_eq!(*stride, CENTRAL_SIG_STRIDE);
+    assert!(
+        !sigs.is_empty(),
+        "the dense flood must index central signatures"
+    );
+    assert!(
+        sigs.len() <= bytes.len() / CENTRAL_SIG_STRIDE + 1,
+        "sparse_central_sigs kept {} entries for {} bytes",
+        sigs.len(),
+        bytes.len()
+    );
     assert!(
         retained.live_bytes <= bytes.len() / 8,
         "dense flood retained {} live bytes for {} bytes",
@@ -863,6 +879,16 @@ fn dense_zip64_flood_targeting_one_locator_deduplicates_and_preserves_hard_rejec
             resolved.is_none(),
             "{label}: first matching record must hard-reject the candidate"
         );
+        let map = index
+            .zip64_first_match
+            .as_ref()
+            .expect("forced-indexed pass must populate zip64_first_match");
+        assert_eq!(
+            map.len(),
+            1,
+            "{label}: 200 records targeting one locator must deduplicate to 1 map entry"
+        );
+        assert_eq!(map.get(&locator_at), Some(&0));
         assert_eq!(assert_indexed_matches_reference(label, &bytes), (1, 0));
     }
 }
@@ -929,13 +955,21 @@ fn normal_and_single_decoy_scans_allocate_neither_eocd_index() {
         ("zip64", zip64.as_slice()),
     ] {
         let candidates = eocd_candidates(bytes);
-        let (_index, retained) = measure_retained(|| {
+        let (index, retained) = measure_retained(|| {
             let mut index = EocdScanIndex::new(bytes, 0);
             for &pos in &candidates {
                 let _ = resolve_eocd(&mut index, pos).expect("normal scan must not error");
             }
             index
         });
+        assert!(
+            index.sparse_central_sigs.is_none(),
+            "{label}: normal scan must not build sparse_central_sigs"
+        );
+        assert!(
+            index.zip64_first_match.is_none(),
+            "{label}: normal scan must not build zip64_first_match"
+        );
         assert_eq!(
             retained.live_bytes, 0,
             "{label}: normal scan retained fallback-index memory"
@@ -951,7 +985,10 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
     let prepended_zip32 = [vec![b'x'; 2048].as_slice(), &zip32].concat();
     let zip64 = zip64_of(&parts);
 
-    for (label, archive) in [("prepended_zip32", prepended_zip32), ("zip64", zip64)] {
+    for (label, archive, expect_sparse, expect_zip64_map) in [
+        ("prepended_zip32", prepended_zip32, true, false),
+        ("zip64", zip64, false, true),
+    ] {
         let base = archive.len() - 4096;
         assert!(base > 0, "{label}: test requires a nonzero window base");
         let window = &archive[base..];
@@ -970,7 +1007,7 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
                     .map(|found| (found.records, found.base, found.delta))
             })
             .collect();
-        let (_forced_index, retained) = measure_retained(|| {
+        let (forced_index, retained) = measure_retained(|| {
             let mut forced_index = EocdScanIndex {
                 direct_central_scan_bytes: window.len(),
                 direct_zip64_scan_bytes: window.len(),
@@ -990,6 +1027,16 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
         assert!(
             retained.live_bytes > 0,
             "{label}: forced-index path must build its bounded fallback index"
+        );
+        assert_eq!(
+            forced_index.sparse_central_sigs.is_some(),
+            expect_sparse,
+            "{label}: sparse_central_sigs engagement mismatch"
+        );
+        assert_eq!(
+            forced_index.zip64_first_match.is_some(),
+            expect_zip64_map,
+            "{label}: zip64_first_match engagement mismatch"
         );
 
         let whole_parts: Vec<(Vec<u8>, u16, u64)> =

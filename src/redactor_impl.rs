@@ -809,6 +809,14 @@ impl IndexBuf {
         }
     }
 
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Packed(table) => table.capacity(),
+            Self::Wide(table) => table.capacity(),
+        }
+    }
+
     fn get(&self, index: usize) -> usize {
         match self {
             Self::Packed(table) => table.get(index).map_or(NO_INDEX, |&value| unpack(value)),
@@ -19801,16 +19809,23 @@ mod tests {
         // then proves the dense table answers the whole run without a
         // per-position sparse walk.
         let cases = [
+            // Dense run table (~4N) plus the overlap suffix count table (~4N).
             (
+                "overlap",
                 "-".repeat(100_000),
                 compiled_delimited(b'-', &Charset::Token, 2, None, 1, Some(4), false),
+                7usize,
             ),
+            // Dense run table (~4N), disjoint nodes (~4N), ends (~4N), and
+            // one chain_last entry per two input bytes (~2N).
             (
+                "disjoint",
                 "a/".repeat(50_000),
                 compiled_delimited(b'/', &Charset::PathSeg, 2, None, 1, None, false),
+                13usize,
             ),
         ];
-        for (text, seg) in cases {
+        for (label, text, seg, minimum_alloc_factor) in cases {
             let bytes = text.as_bytes();
             let charsets = [delimited_charset(&seg)];
             let positions: Vec<usize> = (0..=text.len()).step_by(997).collect();
@@ -19832,6 +19847,8 @@ mod tests {
                 }
             });
             #[cfg(not(feature = "python"))]
+            let _ = minimum_alloc_factor;
+            #[cfg(not(feature = "python"))]
             for (&pos, &want) in positions.iter().zip(&expected) {
                 assert_eq!(
                     seg.match_end(bytes, pos, &mut memo),
@@ -19841,8 +19858,55 @@ mod tests {
             }
             #[cfg(feature = "python")]
             assert!(
-                dense_build.bytes >= text.len(),
-                "the default budget never built its dense delimited table: {dense_build:?}"
+                dense_build.bytes >= minimum_alloc_factor * text.len(),
+                "{label}: dense build allocated only {} bytes for {} input bytes; \
+                 expected at least {minimum_alloc_factor} bytes per input byte: {dense_build:?}",
+                dense_build.bytes,
+                text.len()
+            );
+            let (_, slot) = memo
+                .delimited
+                .first()
+                .expect("the budget-crossing probe must create a delimited slot");
+            match slot {
+                DelimitedSlot::Overlap(dense) => assert!(
+                    dense.count.capacity() <= text.len() + 1,
+                    "{label}: overlap suffix over-allocated {} for {} bytes",
+                    dense.count.capacity(),
+                    text.len()
+                ),
+                DelimitedSlot::Disjoint(dense) => {
+                    assert!(
+                        dense.node.capacity() <= text.len() + 1,
+                        "{label}: disjoint node table over-allocated {} for {} bytes",
+                        dense.node.capacity(),
+                        text.len()
+                    );
+                    assert!(
+                        dense.ends.capacity() <= text.len(),
+                        "{label}: disjoint ends table over-allocated {} for {} bytes",
+                        dense.ends.capacity(),
+                        text.len()
+                    );
+                    assert!(
+                        dense.chain_last.capacity() <= text.len() + 1,
+                        "{label}: disjoint chain_last table over-allocated {} for {} bytes",
+                        dense.chain_last.capacity(),
+                        text.len()
+                    );
+                }
+                DelimitedSlot::Sparse { .. } => {
+                    panic!("{label}: the budget-crossing probe must promote the delimited slot")
+                }
+            }
+            let dense_run = memo.runs.slots[0]
+                .dense()
+                .expect("the budget-crossing probe must promote the run table");
+            assert!(
+                dense_run.capacity() <= text.len() + 1,
+                "{label}: dense run table over-allocated {} for {} bytes",
+                dense_run.capacity(),
+                text.len()
             );
             #[cfg(feature = "python")]
             let ((), dense_reuse) = crate::counting_alloc::measure_allocations(|| {
@@ -19946,6 +20010,26 @@ mod tests {
                         seg.match_end(bytes, pos, &mut memo),
                         delimited_oracle(seg, text, pos),
                         "{text:?}@{pos} with {seg:?}"
+                    );
+                }
+                if let Some((_, DelimitedSlot::Disjoint(dense))) = memo.delimited.first() {
+                    assert!(
+                        dense.ends.capacity() <= text.len(),
+                        "geometric growth over-allocates {text:?} with {seg:?}"
+                    );
+                    assert!(
+                        dense.node.capacity() <= text.len() + 1,
+                        "node table over-allocates {text:?} with {seg:?}"
+                    );
+                    assert!(
+                        dense.chain_last.capacity() <= text.len() + 1,
+                        "chain_last table over-allocates {text:?} with {seg:?}"
+                    );
+                }
+                if let Some((_, DelimitedSlot::Overlap(dense))) = memo.delimited.first() {
+                    assert!(
+                        dense.count.capacity() <= text.len() + 1,
+                        "count table over-allocates {text:?} with {seg:?}"
                     );
                 }
             }

@@ -7611,11 +7611,34 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         while let Some(end) = pem_match_at(bytes, pos, &mut index, false) {
             ends.push(end);
             pos = end;
+            let bucket = index
+                .as_ref()
+                .expect("a matched block builds the index")
+                .buckets
+                .get(b"K".as_slice())
+                .expect("every parsed END is bucketed by its words");
+            let expected_cursor = if ends.len() == 1 {
+                UNUSABLE
+            } else {
+                UNUSABLE + ends.len() - 1
+            };
+            assert_eq!(
+                bucket.cursor, expected_cursor,
+                "cursor must advance one candidate per block after skipping the flood"
+            );
         }
         let expected_ends: Vec<usize> = (1..=BLOCKS)
             .map(|count| flood.len() + count * block.len())
             .collect();
         assert_eq!(ends, expected_ends);
+        let bucket = index
+            .as_ref()
+            .expect("a matched block builds the index")
+            .buckets
+            .get(b"K".as_slice())
+            .expect("every parsed END is bucketed by its words");
+        assert_eq!(bucket.pairs.len(), UNUSABLE + BLOCKS);
+        assert_eq!(bucket.cursor, UNUSABLE + BLOCKS - 1);
         let expected = format!(
             "{flood}{}",
             format!("PEM~{}", digest("", &block)).repeat(BLOCKS)

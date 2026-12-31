@@ -693,10 +693,15 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
 in their published order, and each round-trips through `rules=`:
 
 ```python
-tors.PII_RULES_DEFAULT = ("contact_email", "contact_phone", "api_keys")
-tors.PII_RULES_STRUCTURED = ("iban", "credit_card", "us_ssn", "ipv4")
-tors.PII_RULES_ALL = ("api_keys", "contact_email", "iban", "credit_card",
-                      "us_ssn", "ipv4", "contact_phone")
+import tors
+
+tors.PII_RULES_DEFAULT
+# ('contact_email', 'contact_phone', 'api_keys')
+tors.PII_RULES_STRUCTURED
+# ('iban', 'credit_card', 'us_ssn', 'ipv4')
+tors.PII_RULES_ALL
+# ('api_keys', 'contact_email', 'iban', 'credit_card', 'us_ssn', 'ipv4',
+#  'contact_phone')
 ```
 
 `rules=None` is `PII_RULES_DEFAULT`. The four structured rules are

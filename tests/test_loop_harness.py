@@ -1,29 +1,31 @@
-"""The harness's own teeth, proved mechanically (the suite's red-side
-discipline): every helper in tests/loop_harness.py must FAIL on a
-deliberately dirty op, so a future refactor of the harness cannot silently
-disarm the cells that lean on it.
+"""Red-side and contract proofs for the shared timing harness.
 
-- ``assert_loop_stays_responsive`` / ``assert_heartbeat_clean`` red side:
-  a GIL-held whole-text C call (``re.sub`` over a large string, the suite's
-  documented red side) blocks the loop for its whole duration, reads ratio
-  ~1.0, and must fail the assert in every sample.
-- ``assert_bounded`` red side: a deliberately slow op (a sleep-injected
-  call, the scratch-copy regression injection) blows the ceiling in every
-  sample and must fail; the same op with the sleep removed passes, proving
-  the failure is the wall, not the wrapper.
-- ``first_clean`` red side: a check that never passes fails with every
-  sample's detail; a check that passes on a later sample returns that
-  sample's result (the retry discipline itself).
-- ``min_thread_cpu_ms``: descheduled wall time must not move the reading,
-  while four times the on-CPU work must, so the primitive cannot silently
-  degrade into a wall measurement.
-- The all-samples-dirty verdict's tiers: a window that held its ratio
-  budget and missed only the ceiling is a wall pin; a window the loop
-  thread spent runnable-but-unrun (runner starvation) is excused; a window
-  it spent futex-blocked while the worker burned the CPU (the GIL) is
-  convicted through the advisory-band magnitude gate or the idle-loop
-  control; ceiling-only cells disable the saturation excuse; all branches
-  are pinned below through the public verdict entry points.
+The live measurement primitives and gates are pinned here without sleeps
+where possible, with the timing-marked cells covering wall and CPU
+measurement directly:
+
+- ``min_thread_cpu_ms`` and ``min_thread_cpu_pair_ms``: doubled-clock tests
+  pin teardown order, descheduling independence, equal-span repetition, and
+  argument-order symmetry; a timing cell shows descheduled wall time does not
+  move the thread-CPU reading while four times the on-CPU work does.
+- ``min_process_cpu_ms``: a timing cell pins worker-thread CPU capture and
+  wall-clock sleep exclusion.
+- ``assert_loop_stays_responsive`` / ``assert_heartbeat_clean``: a GIL-held
+  whole-text C call blocks the loop for its whole duration and must fail;
+  canned measurement samples in this module pin the all-samples-dirty
+  verdict's wall-pin, runner-starvation, GIL/advisory-band, idle-loop-control,
+  and ceiling-only tiers through the public verdict entry points.
+- ``assert_bounded``: a deliberately slow op blows the ceiling in every
+  sample and must fail, while the removed sleep passes; unexpected exceptions
+  propagate immediately.
+- ``first_clean`` / ``first_clean_ratio``: a check that never passes fails
+  with every sample's detail; retry, unstable-runner warning, stable-regression
+  conviction, and nested-measurement rejection are pinned here.
+- ``assert_grows_within``, ``assert_growth_within``, and
+  ``assert_linear_growth``: superlinear pairs fail and linear or
+  shared-slowdown pairs pass on a doubled clock. The scaling-gate red proofs
+  for ``assert_grows_linearly``, ``assert_process_cpu_grows_linearly``, and
+  ``assert_linear_sweep`` live in ``tests/test_scaling_pins.py``.
 """
 
 from __future__ import annotations
@@ -52,7 +54,6 @@ from loop_harness import (
     min_process_cpu_ms,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
-    min_wall_pair_ms,
 )
 
 
@@ -769,40 +770,6 @@ def test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_slee
     assert sleep_process_ms < 5.0, (
         f"30ms wall-clock sleep should burn negligible process CPU, got {sleep_process_ms:.2f}ms"
     )
-
-
-def test_pair_wall_repeats_the_short_side_to_the_long_side_span(monkeypatch) -> None:
-    """The equal-span contract, pinned on a doubled clock (the harness's
-    measurement boundary): the shorter side's contiguous sample block covers
-    the longer side's measured span, and the returned small wall is its
-    per-call average, so a caller's growth ratio is the ops' cost ratio
-    rather than the repeat count times it."""
-    clock = _FakeClock()
-    monkeypatch.setattr(loop_harness, "time", clock)
-    small, large, events = _span_ops(
-        clock, field="now", first_cost=0.002, second_cost=0.008
-    )
-
-    small_ms, large_ms = min_wall_pair_ms(small, large, samples=1)
-
-    assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
-    _assert_pair_blocks_cover_equal_spans(events)
-
-
-def test_pair_wall_repeats_the_second_side_when_it_is_shorter(monkeypatch) -> None:
-    """Equal-span measurement does not depend on argument order: when the
-    second operation is faster, its measured block matches the first op's
-    span while both returned walls remain per-call costs."""
-    clock = _FakeClock()
-    monkeypatch.setattr(loop_harness, "time", clock)
-    small, large, events = _span_ops(
-        clock, field="now", first_cost=0.008, second_cost=0.002
-    )
-
-    small_ms, large_ms = min_wall_pair_ms(small, large, samples=1)
-
-    assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
-    _assert_pair_blocks_cover_equal_spans(events)
 
 
 def test_thread_cpu_pair_repeats_the_short_side_to_the_long_side_span(

@@ -729,12 +729,36 @@ class _Execution:
     expectations: list[Expectation] = field(default_factory=list)
     checks: int = 0
     expressions: dict[int, str] = field(default_factory=dict)
+    checked: set[int] = field(default_factory=set)
 
     def add_expectation(self, expectation: Expectation, expression: str) -> int:
         index = len(self.expectations)
         self.expectations.append(expectation)
         self.expressions[index] = expression
         return index
+
+    def _record_check(self, index: int) -> None:
+        self.checks += 1
+        self.checked.add(index)
+
+    def finish(self) -> int:
+        unchecked = [
+            (index, expectation)
+            for index, expectation in enumerate(self.expectations)
+            if index not in self.checked
+        ]
+        if unchecked:
+            details = "\n".join(
+                f"  code line {self.block.line + expectation.line - 1} "
+                f"for `{self.expressions.get(index, '')}`: "
+                f"{expectation.raw_text.strip()!r}"
+                for index, expectation in unchecked
+            )
+            raise AssertionError(
+                f"{self.block.block_id}: documented output was never checked "
+                f"because its statement did not run:\n{details}"
+            )
+        return self.checks
 
     def check_value(self, actual: Any, index: int) -> None:
         expectation = self.expectations[index]
@@ -749,7 +773,7 @@ class _Execution:
                 f"  documented: {expectation.raw_text.strip()!r}\n"
                 f"  actual:     {_source_of(actual)!r}"
             )
-        self.checks += 1
+        self._record_check(index)
 
     def check_print(self, call: Any, index: int) -> None:
         expectation = self.expectations[index]
@@ -770,7 +794,7 @@ class _Execution:
                 f"  documented: {expectation.raw_text.strip()!r}\n"
                 f"  actual:     {actual_text.strip()!r}"
             )
-        self.checks += 1
+        self._record_check(index)
 
     def check_raises(self, call: Any, index: int) -> None:
         expectation = self.expectations[index]
@@ -787,7 +811,7 @@ class _Execution:
                     f"  documented: {expectation.raw_text.strip()!r}\n"
                     f"  {reason}"
                 ) from error
-            self.checks += 1
+            self._record_check(index)
             return
         raise AssertionError(
             f"{self.block.block_id}: expected {expectation.type_name} at code line "
@@ -1059,7 +1083,7 @@ def execute_block(block: DocBlock, namespace: dict[str, Any]) -> int:
                 namespace.pop(name, None)
             else:
                 namespace[name] = value
-    return execution.checks
+    return execution.finish()
 
 
 def is_declaration_block(block: DocBlock) -> bool:

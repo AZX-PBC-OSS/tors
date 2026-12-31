@@ -441,6 +441,25 @@ def test_output_with_explanatory_suffix_is_checked() -> None:
         execute_block(mismatching, {})
 
 
+def test_untaken_branch_documented_output_is_rejected() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code=(
+            "if False:\n"
+            '    answer = "actual"\n'
+            '    # "actual"\n'
+            'else:\n'
+            '    answer = "other"\n'
+            '    # "other"'
+        ),
+    )
+
+    with pytest.raises(AssertionError, match="documented output was never checked"):
+        execute_block(block, {})
+
+
 def test_inline_output_with_explanatory_suffix_is_checked() -> None:
     matching = DocBlock(
         source="example.md",

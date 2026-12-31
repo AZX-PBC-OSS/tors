@@ -55,12 +55,7 @@ measurement instead of restating the pattern:
   one or more flat ``(small, large)`` pairs, judging each pair
   independently and excusing only pairs whose own draws swing past the
   judgeable spread across samples.
-- ``min_wall_ms``: min-of-N wall after warmup, the suite's standard
-  load-fair measurement primitive.
-- ``min_wall_pair_ms``: min-of-N wall for a ``(small, large)`` pair with
-  the faster side repeated to match the slower side's wall, so shared
-  preemption inflates both sides together.
-- ``min_thread_cpu_ms``: the same min-of-N measurement over the calling
+- ``min_thread_cpu_ms``: the min-of-N measurement over the calling
   thread's CPU time, for a single-threaded CPU-bound call: a saturated
   runner stretches the wall several times over without touching the work,
   so a growth pin measured this way is judgeable with no retry verdict.
@@ -1005,23 +1000,11 @@ def _require_scalar_draws(draws: Sequence[float], label: str) -> None:
         raise ValueError(f"{label}: expected a nonempty sequence of (small, large) pairs")
 
 
-def min_wall_ms(
-    fn: Callable[..., object], *args: object, samples: int = 3, warmup: int = 1
-) -> float:
-    """Min-of-``samples`` wall in milliseconds after ``warmup`` calls: the
-    fastest of several draws approximates the uncontended cost, the suite's
-    standard load-fair measurement primitive. Return values are discarded
-    inside the timed window, so caller-side teardown is included."""
-    for _ in range(warmup):
-        fn(*args)
-    return _min_wall_seconds(lambda: fn(*args), samples) * 1000.0
-
-
 def min_thread_cpu_ms(
     fn: Callable[..., object], *args: object, samples: int = 3, warmup: int = 1
 ) -> float:
     """Min-of-``samples`` THREAD CPU time in milliseconds after ``warmup``
-    calls: ``min_wall_ms``' load-independent twin, for a call that is
+    calls: the load-independent measurement for a call that is
     single-threaded CPU work.
 
     ``time.thread_time()`` counts only the time the calling thread RAN, so a
@@ -1081,7 +1064,7 @@ def min_thread_cpu_pair_ms(
     sides span the same thread-CPU duration: ``(small_ms_per_call,
     large_ms_per_call)``.
 
-    ``min_thread_cpu_ms``'s equal-span twin to ``min_wall_pair_ms``: thread
+    ``min_thread_cpu_ms``'s equal-span twin for pairs at two sizes: thread
     CPU already excludes runner descheduling, and repeating the shorter side
     to the longer side's CPU span equalises exposure to frequency shifts and
     per-call overhead so a shared effect inflates both sides together. The
@@ -1279,70 +1262,6 @@ def assert_linear_sweep[T](
         assert_linear_growth(cpus[0], cpus[1], 2, gate, label)
 
     first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
-
-
-def _min_wall_seconds(fn: Callable[[], object], samples: int) -> float:
-    """Min-of-``samples`` wall in seconds, no warmup: the shared core of
-    ``min_wall_ms`` and ``min_wall_pair_ms`` (return values are discarded
-    inside the timed window)."""
-    best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        fn()
-        best = min(best, time.monotonic() - started)
-    return best
-
-
-def min_wall_pair_ms(
-    small: Callable[[], object],
-    large: Callable[[], object],
-    *,
-    samples: int = 3,
-) -> tuple[float, float]:
-    """Min-of-``samples`` walls (milliseconds) for two ops of one work class
-    at different sizes, the faster one repeated per sample so both sides span
-    the same wall: ``(small_ms_per_call, large_ms)``.
-
-    A ratio between a short call and a long one is duration-asymmetric: under
-    co-tenant load every slice the longer side runs is another chance to
-    catch a preemption the shorter side never had, so the ratio inflates even
-    though neither side's cost class changed. Measured on a saturated runner:
-    a pair whose clean growth is ~2.1x read up to 11x with the sizes measured
-    separately, and 1.9-2.1x once the short side repeated to the long side's
-    wall. Repeating equalises the exposure, so a shared slowdown inflates both
-    together: the doctrine's "both sides inflate together" rule applied to
-    duration instead of size.
-
-    The repeat counts come from warm calibration draws of each side (two
-    draws, minimum: one draw is still cold -- a coverage DP's first call pays
-    its scratch allocation, which can read as large as the big side's and
-    silently collapse the repeat count to 1, turning the ratio into a
-    like-for-like comparison that under-reports growth). Calibration feeds
-    only the repeat counts, never the reported sample walls. Each returned
-    wall is divided by its repeats, so callers compare per-call costs exactly
-    as in a separately measured pair. Return values are discarded inside the
-    timed window, so caller-side teardown is included."""
-    small()
-    large()
-    small_s = _min_wall_seconds(small, 2)
-    large_s = _min_wall_seconds(large, 2)
-    small_repeats = large_repeats = 1
-    if small_s > 0.0 and large_s > 0.0:
-        if small_s <= large_s:
-            small_repeats = max(1, round(large_s / small_s))
-        else:
-            large_repeats = max(1, round(small_s / large_s))
-    small_best = large_best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        for _ in range(small_repeats):
-            small()
-        small_best = min(small_best, (time.monotonic() - started) / small_repeats)
-        started = time.monotonic()
-        for _ in range(large_repeats):
-            large()
-        large_best = min(large_best, (time.monotonic() - started) / large_repeats)
-    return small_best * 1000.0, large_best * 1000.0
 
 
 def assert_bounded[T](
