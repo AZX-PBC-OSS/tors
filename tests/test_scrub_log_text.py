@@ -12142,6 +12142,89 @@ class TestProtocolComposition:
             assert scrub_log_text(slug, ["secret_tokens"]) is slug
 
 
+def _expected_auth_header_boundary_output(
+    key: str,
+    after_colon: str,
+    value_quote: str,
+    scheme: str,
+    separator: str,
+    value: str,
+    tail: str,
+) -> str:
+    text = f"{key}:{after_colon}{value_quote}{scheme}{separator}{value}{tail}"
+    if separator == "\n":
+        return text
+    base = f"{key}:{after_colon}{value_quote}{scheme}{separator}"
+    if value == "":
+        if tail in ("", '\\"'):
+            return text
+        if tail == ",next":
+            return base + "***"
+        return base + " ***"
+    if value == "SECRETMARK" and tail in ('\\"', " tail"):
+        return base + "***" + tail
+    return base + "***"
+
+
+def _expected_oauth_boundary_output(
+    key: str,
+    key_quote: str,
+    before: str,
+    delim: str,
+    after: str,
+    value_quote: str,
+    value: str,
+    tail: str,
+) -> str:
+    framed_key = key_quote.format(key)
+    prefix = f"{framed_key}{before}{delim}{after}"
+    if value_quote == "":
+        if value:
+            rel = "***" + ("&b" if "&" in value else "") + tail
+        else:
+            rel = " ***" if tail == " tail" else tail
+    elif value:
+        if value_quote == '\\"':
+            rel = value_quote + "***" + ("&b" if "&" in value else "") + tail
+        elif "&" in value:
+            rel = value_quote + "***&b" + tail
+        elif tail == '\\"':
+            rel = value_quote + "***"
+        else:
+            rel = value_quote + "***" + tail
+    elif tail == '\\"' and value_quote in ('"', "'", "\\'"):
+        rel = value_quote + "***"
+    else:
+        rel = value_quote + tail
+    return prefix + rel
+
+
+def _expected_presigned_boundary_output(
+    name: str, prefix: str, value: str, tail: str
+) -> str:
+    text = f"{prefix}{name}={value}{tail}"
+    rejected_prefix = prefix in ("x", "_") and name in (
+        "signature",
+        "sig",
+        "X-Amz-Security-Token",
+    )
+    if rejected_prefix or value == "é":
+        return text
+    base = f"{prefix}{name}="
+    if value == "":
+        return base + "***" if tail == "+tail" else text
+    if tail in ("&x=1", ";x=1"):
+        return base + "***" + tail
+    return base + "***"
+
+
+def _assert_protocol_boundary_output(
+    text: str, selection: str, expected: str, got: str
+) -> None:
+    assert got == expected, (text, expected, got)
+    assert_one_round_stable(text, selection, expected=expected)
+
+
 class TestProtocolBoundaryClaims:
     """Model-free claim properties for protocol scanner boundary neighborhoods.
 
@@ -12173,15 +12256,11 @@ class TestProtocolBoundaryClaims:
             ["", '\\"', ",next", " tail"],
         ):
             text = f"{key}:{after_colon}{value_quote}{scheme}{separator}{value}{tail}"
-            out = scrub_log_text(text, AUTH)
-            assert key in out, text
-            if separator == "\n":
-                assert out == text, text
-            else:
-                assert scheme in out, text
-                if value:
-                    assert "SECRETMARK" not in out, text
-            assert_one_round_stable(text, "auth_headers", expected=out)
+            expected = _expected_auth_header_boundary_output(
+                key, after_colon, value_quote, scheme, separator, value, tail
+            )
+            got = scrub_log_text(text, AUTH)
+            _assert_protocol_boundary_output(text, "auth_headers", expected, got)
 
     @given(
         frame=st.sampled_from(("raw", "json", "repr", "escaped", "wrapper", "embedded")),
@@ -12229,12 +12308,11 @@ class TestProtocolBoundaryClaims:
         ):
             framed_key = key_quote.format(key)
             text = f"{framed_key}{before}{delim}{after}{value_quote}{value}{tail}"
-            out = scrub_log_text(text, OAUTH)
-            assert framed_key in out, text
-            if value:
-                assert "SECRETMARK" not in out, text
-                assert "***" in out, text
-            assert_one_round_stable(text, "oauth_tokens", expected=out)
+            expected = _expected_oauth_boundary_output(
+                key, key_quote, before, delim, after, value_quote, value, tail
+            )
+            got = scrub_log_text(text, OAUTH)
+            _assert_protocol_boundary_output(text, "oauth_tokens", expected, got)
 
     @given(
         first=st.text(
@@ -12282,18 +12360,49 @@ class TestProtocolBoundaryClaims:
             ["", "&x=1", ";x=1", "+tail"],
         ):
             text = f"{prefix}{name}={value}{tail}"
-            out = scrub_log_text(text, PRESIGNED)
-            assert name in out, text
-            assert_one_round_stable(text, "presigned_url_sigs", expected=out)
-            rejected_prefix = prefix in ("x", "_") and name in (
-                "signature",
-                "sig",
-                "X-Amz-Security-Token",
+            expected = _expected_presigned_boundary_output(name, prefix, value, tail)
+            got = scrub_log_text(text, PRESIGNED)
+            _assert_protocol_boundary_output(text, "presigned_url_sigs", expected, got)
+
+    def test_protocol_boundary_outputs_reject_dropped_tails_and_siblings(self) -> None:
+        auth_text = "Authorization: Bearer SECRETMARK tail"
+        auth_expected = _expected_auth_header_boundary_output(
+            "Authorization", " ", "", "Bearer", " ", "SECRETMARK", " tail"
+        )
+        assert auth_expected == "Authorization: Bearer *** tail"
+        assert_expected_got = scrub_log_text(auth_text, AUTH)
+        _assert_protocol_boundary_output(
+            auth_text, "auth_headers", auth_expected, assert_expected_got
+        )
+        with pytest.raises(AssertionError):
+            _assert_protocol_boundary_output(
+                auth_text, "auth_headers", auth_expected, "Authorization: Bearer ***"
             )
-            if rejected_prefix or (not value and tail != "+tail") or value == "é":
-                assert out == text, (text, out)
-            elif "SECRETMARK" in text:
-                assert "SECRETMARK" not in out, text
+
+        oauth_text = "access_token=SECRETMARK&next=2"
+        oauth_expected = _expected_oauth_boundary_output(
+            "access_token", "{}", "", "=", "", "", "SECRETMARK", "&next=2"
+        )
+        assert oauth_expected == "access_token=***&next=2"
+        assert scrub_log_text(oauth_text, OAUTH) == oauth_expected
+        with pytest.raises(AssertionError):
+            _assert_protocol_boundary_output(
+                oauth_text, "oauth_tokens", oauth_expected, "access_token=***"
+            )
+
+        presigned_text = "X-Amz-Signature=SECRETMARK&x=1"
+        presigned_expected = _expected_presigned_boundary_output(
+            "X-Amz-Signature", "", "SECRETMARK", "&x=1"
+        )
+        assert presigned_expected == "X-Amz-Signature=***&x=1"
+        assert scrub_log_text(presigned_text, PRESIGNED) == presigned_expected
+        with pytest.raises(AssertionError):
+            _assert_protocol_boundary_output(
+                presigned_text,
+                "presigned_url_sigs",
+                presigned_expected,
+                "X-Amz-Signature=***",
+            )
 
     @pytest.mark.parametrize(
         ("text", "rules"),

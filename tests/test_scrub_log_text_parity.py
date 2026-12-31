@@ -1274,14 +1274,13 @@ class TestBracketGrammarMatrix:
                                     wrapper,
                                 )
                                 executed += 1
-        assert executed == (
-            len(_BRACKET_PREFIXES)
-            * len(_BRACKET_ROLES)
-            * len(_BRACKET_SEAMS)
-            * len(_BRACKET_AMP_COUNTS)
-            * len(_BRACKET_EMPTY_QUOTES)
-            * len(_BRACKET_WRAPPERS)
-        )
+        assert len(_BRACKET_PREFIXES) == 11
+        assert len(_BRACKET_ROLES) == 5
+        assert len(_BRACKET_SEAMS) == 2
+        assert len(_BRACKET_AMP_COUNTS) == 4
+        assert len(_BRACKET_EMPTY_QUOTES) == 5
+        assert len(_BRACKET_WRAPPERS) == 5
+        assert executed == 11_000
 
     def test_clean_bracket_prefixes_survive(self) -> None:
         cases = (
@@ -2998,24 +2997,50 @@ _QUOTE_SWEEP_CLAIMING_COUNT = 635
 _QUOTE_SWEEP_CANARY = "Zq9QuotedCanary42"
 
 
-def _quote_sweep_texts() -> list[str]:
+def _expected_quoted_value_output(
+    anchor: str, prefix: str, body: str, suffix: str
+) -> str:
+    if body == "a b":
+        closes_frame = (prefix == "'" and suffix in ("'", "''")) or (
+            prefix == '"' and suffix == '"'
+        )
+        tail = "" if closes_frame else f" b{suffix}"
+    else:
+        tail = suffix if suffix in ("&x=1", " x") else ""
+    return f"{anchor}password=***{tail}"
+
+
+def _quote_sweep_cells() -> list[tuple[str, str]]:
     """Built lazily: the per-PR lanes never execute this sweep, so paying for
-    the list at import time is pure cost on every non-sweep run."""
-    return [
-        f"{anchor}password={open_run}{_QUOTE_SWEEP_CANARY}{close_run}"
+    the list at import time is pure cost on every non-sweep run. Each cell
+    carries its independent expected literal output derived from the fields."""
+    cells: list[tuple[str, str]] = [
+        (
+            f"{anchor}password={open_run}{_QUOTE_SWEEP_CANARY}{close_run}",
+            f"{anchor}password=***",
+        )
         for anchor in ("", "?", "host=db ")
         for open_run in ("'" * n for n in range(0, 5))
         for close_run in ("'" * n for n in range(0, 5))
-    ] + [
-        f"{anchor}password={prefix}{body.replace('a', _QUOTE_SWEEP_CANARY, 1)}{suffix}"
-        for anchor in ("", "?")
-        for prefix in ("'", '"', "''", "\\'", '\\"')
-        for body in ("a", "a'b", 'a"b', "a\\'b", "a b", "a\\", "a'", 'a"')
-        for suffix in ("'", '"', "''", "\\'", "", "&x=1", " x")
     ]
+    for anchor in ("", "?"):
+        for prefix in ("'", '"', "''", "\\'", '\\"'):
+            for body in ("a", "a'b", 'a"b', "a\\'b", "a b", "a\\", "a'", 'a"'):
+                for suffix in ("'", '"', "''", "\\'", "", "&x=1", " x"):
+                    planted = body.replace("a", _QUOTE_SWEEP_CANARY, 1)
+                    text = f"{anchor}password={prefix}{planted}{suffix}"
+                    cells.append(
+                        (
+                            text,
+                            _expected_quoted_value_output(anchor, prefix, body, suffix),
+                        )
+                    )
+    return cells
 
 
-def _assert_quoted_sweep_cell(text: str, got: str) -> None:
+def _assert_quoted_sweep_cell(text: str, expected: str, got: str) -> None:
+    assert _QUOTE_SWEEP_CANARY in text, text
+    assert got == expected, (text, expected, got)
     assert _QUOTE_SWEEP_CANARY not in got, (text, got)
     assert "password=" in got, (text, got)
     assert "***" in got, (text, got)
@@ -3025,13 +3050,13 @@ def _assert_quoted_sweep_cell(text: str, got: str) -> None:
 @pytest.mark.sweep
 class TestQuotedValueSweep:
     def test_quoted_value_canary_predicate(self) -> None:
-        texts = _quote_sweep_texts()
+        cells = _quote_sweep_cells()
         executed = 0
         claiming = 0
-        for text in texts:
+        for text, expected in cells:
             got = tors.scrub_log_text(text)
-            _assert_quoted_sweep_cell(text, got)
-            if _QUOTE_SWEEP_CANARY not in got:
+            _assert_quoted_sweep_cell(text, expected, got)
+            if expected != text:
                 claiming += 1
             executed += 1
         assert executed == _QUOTE_SWEEP_TEXT_COUNT, (
@@ -3049,10 +3074,10 @@ class TestQuotedValueSweep:
 # backslash runs, and the `&` boundary. Empty values are identity controls.
 _OAUTH_ESCAPE_ALPHABET = ["\\", '"', "'", "x", "&", "u", "0", "}", "]"]
 _OAUTH_ESCAPE_FRAMINGS = (
-    "access_token={}&x=1",
-    '"access_token": "{}", "expires_in": 3600',
-    "'client_secret': '{}', 'scope': 'read'",
-    '\\"client_assertion\\": \\"{}\\"',
+    ("access_token={}&x=1", "unquoted", None, True),
+    ('"access_token": "{}", "expires_in": 3600', "quoted", '"', False),
+    ("'client_secret': '{}', 'scope': 'read'", "quoted", "'", False),
+    ('\\"client_assertion\\": \\"{}\\"', "escaped", '"', False),
 )
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
 _OAUTH_ESCAPE_SWEEP_CLAIMING_COUNT = 29_520
@@ -3060,26 +3085,494 @@ _OAUTH_ESCAPE_SWEEP_EMPTY_COUNT = 4
 _OAUTH_ESCAPE_CANARY = "Zq9OauthCanary42"
 
 
-def _oauth_escape_sweep_cells() -> list[tuple[str, bool]]:
-    """Built lazily: 29,524 cells that only the sweep lane consumes."""
-    cells: list[tuple[str, bool]] = []
+# Independent expected-output predictor for the OAuth value grammar. It models
+# the documented frame and escape rules over the cell fields and never calls
+# the scanner, so every sweep cell pins the full literal mask and preserved
+# closer, suffix, and sibling bytes.
+def _oauth_sweep_skip_hspace(text: str, start: int) -> int:
+    while start < len(text) and text[start] in " \t":
+        start += 1
+    return start
+
+
+def _oauth_sweep_value_byte(char: str) -> bool:
+    return char not in " \t\r\n\v\f,;'\"\\&"
+
+
+def _oauth_sweep_non_anchor_logfmt(text: str, start: int) -> bool:
+    if start >= len(text) or not (text[start].isalpha() or text[start] == "_"):
+        return False
+    end = start
+    while end < len(text) and (text[end].isalnum() or text[end] in "_-"):
+        end += 1
+    return (
+        end + 1 < len(text)
+        and text[end] == "="
+        and not text[end + 1].isspace()
+    )
+
+
+def _oauth_sweep_json_sibling(text: str, start: int) -> bool:
+    if start >= len(text) or text[start] not in "\"'":
+        return False
+    quote = text[start]
+    cursor = start + 1
+    while cursor < len(text):
+        if text[cursor] == "\\":
+            cursor += 2
+            continue
+        if text[cursor] == quote:
+            break
+        cursor += 1
+    if cursor >= len(text):
+        return False
+    cursor = _oauth_sweep_skip_hspace(text, cursor + 1)
+    if cursor >= len(text) or text[cursor] != ":":
+        return False
+    cursor = _oauth_sweep_skip_hspace(text, cursor + 1)
+    if cursor >= len(text):
+        return False
+    if text[cursor] in "\"'":
+        quote = text[cursor]
+        cursor += 1
+        while cursor < len(text):
+            if text[cursor] == "\\":
+                cursor += 2
+                continue
+            if text[cursor] == quote:
+                return True
+            cursor += 1
+        return False
+    value_start = cursor
+    while cursor < len(text) and text[cursor] not in " \t\r\n,}])":
+        cursor += 1
+    return cursor > value_start
+
+
+def _oauth_sweep_classify_even(
+    text: str, quote_pos: int, quote: str, query_field: bool
+) -> str:
+    after = quote_pos + 1
+    if after >= len(text):
+        return "close"
+    char = text[after]
+    if char in "\r\n":
+        return "close"
+    if char == ",":
+        nxt = _oauth_sweep_skip_hspace(text, after + 1)
+        if _oauth_sweep_json_sibling(text, nxt):
+            return "close"
+        if (
+            nxt >= len(text)
+            or text[nxt] in "\r\n"
+            or _oauth_sweep_non_anchor_logfmt(text, nxt)
+        ):
+            return "defer"
+        return "content"
+    if char in "}])":
+        cursor = after
+        while cursor < len(text) and text[cursor] in "}])":
+            cursor += 1
+        nxt = _oauth_sweep_skip_hspace(text, cursor)
+        if nxt >= len(text) or text[nxt] in "\r\n":
+            return "close"
+        other_quote = "'" if quote == '"' else '"'
+        if text[nxt] == other_quote and (
+            nxt + 1 >= len(text) or text[nxt + 1] in "\r\n}]) ,\t"
+        ):
+            return "close"
+        if _oauth_sweep_non_anchor_logfmt(text, nxt):
+            return "defer"
+        return "content"
+    if char in ">;":
+        nxt = _oauth_sweep_skip_hspace(text, after + 1)
+        if (
+            nxt >= len(text)
+            or text[nxt] in "\r\n"
+            or _oauth_sweep_non_anchor_logfmt(text, nxt)
+        ):
+            return "defer"
+        return "content"
+    if char == "&":
+        if (
+            query_field
+            or after + 1 >= len(text)
+            or text[after + 1] in "\r\n"
+            or _oauth_sweep_non_anchor_logfmt(text, after + 1)
+        ):
+            return "defer"
+        return "content"
+    if char in " \t":
+        nxt = _oauth_sweep_skip_hspace(text, after)
+        if (
+            nxt >= len(text)
+            or text[nxt] in "\r\n"
+            or _oauth_sweep_non_anchor_logfmt(text, nxt)
+        ):
+            return "defer"
+        return "content"
+    return "content"
+
+
+def _oauth_sweep_scan_unquoted(text: str) -> int:
+    limit = len(text)
+    end = 0
+    deferred: int | None = None
+    while end < limit:
+        char = text[end]
+        if char in "\r\n":
+            break
+        if char == "\\":
+            run_start = end
+            while end < limit and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= limit:
+                end = limit - 1 if slashes % 2 == 1 else limit
+                break
+            next_char = text[end]
+            if next_char in "\"'":
+                if slashes % 2 == 1:
+                    end -= 1
+                    break
+                decision = _oauth_sweep_classify_even(text, end, next_char, True)
+                if decision == "close":
+                    deferred = None
+                    break
+                if decision == "defer":
+                    quote_pos = end
+                    end += 1
+                    if next_char in text[end:]:
+                        deferred = end
+                        break
+                    deferred = quote_pos
+                    continue
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                if text[end] in "\r\n":
+                    end -= 1
+                    break
+                end += 1
+            continue
+        if char == "&":
+            break
+        if not _oauth_sweep_value_byte(char):
+            break
+        end += 1
+    return deferred if deferred is not None else end
+
+
+def _oauth_sweep_scan_quoted(text: str, quote: str, query_field: bool) -> int:
+    limit = len(text)
+    end = 0
+    deferred: int | None = None
+    escaped_content = False
+    while end < limit:
+        char = text[end]
+        if char in "\r\n":
+            break
+        if char == "\\":
+            run_start = end
+            while end < limit and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= limit:
+                end = limit - 1 if slashes % 2 == 1 else limit
+                break
+            next_char = text[end]
+            if next_char == quote:
+                if slashes % 2 == 1:
+                    escaped_content = True
+                    end += 1
+                    continue
+                if (
+                    end + 1 < limit
+                    and text[end + 1] == quote
+                    and (end + 2 >= limit or text[end + 2] in "\r\n")
+                ):
+                    deferred = None
+                    break
+                decision = _oauth_sweep_classify_even(text, end, quote, query_field)
+                if decision == "close":
+                    deferred = None
+                    break
+                if decision == "defer":
+                    deferred = end
+                    escaped_content = False
+                    end += 1
+                    continue
+                escaped_content = True
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                if text[end] in "\r\n":
+                    end += 1
+                    continue
+                end += 1
+            continue
+        if char == quote:
+            deferred = None
+            break
+        if not escaped_content and not _oauth_sweep_value_byte(char):
+            break
+        end += 1
+    return deferred if deferred is not None else end
+
+
+def _oauth_sweep_scan_escaped(text: str, quote: str, query_field: bool) -> int:
+    limit = len(text)
+    end = 0
+    structural_close: int | None = None
+    escaped_content = False
+    fail_closed = False
+    while end < limit:
+        char = text[end]
+        if char in "\r\n":
+            break
+        if fail_closed:
+            if char == "\\":
+                run_start = end
+                while end < limit and text[end] == "\\":
+                    end += 1
+                if (
+                    end < limit
+                    and text[end] == quote
+                    and (end - run_start) % 4 == 1
+                    and end + 1 < limit
+                    and text[end + 1] == quote
+                    and (end + 2 >= limit or text[end + 2] in "\r\n")
+                ):
+                    end -= 1
+                    break
+                continue
+            if char == quote and (end + 1 >= limit or text[end + 1] in "\r\n"):
+                break
+            end += 1
+            continue
+        if structural_close is not None and char in " \t,;&":
+            nxt = (
+                _oauth_sweep_skip_hspace(text, end)
+                if char in " \t"
+                else _oauth_sweep_skip_hspace(text, end + 1)
+            )
+            if nxt >= limit or text[nxt] in "\r\n":
+                return structural_close
+            if _oauth_sweep_non_anchor_logfmt(text, nxt):
+                end = nxt
+                continue
+            structural_close = None
+            fail_closed = True
+            continue
+        if structural_close is not None and char in "}])":
+            quote_pos = structural_close + 1
+            if end > quote_pos + 1:
+                nxt = end
+                while nxt < limit and text[nxt] in "}])":
+                    nxt += 1
+                nxt = _oauth_sweep_skip_hspace(text, nxt)
+                if nxt >= limit or text[nxt] in "\r\n":
+                    clean = True
+                elif text[nxt] == quote:
+                    clean = (
+                        _oauth_sweep_classify_even(text, nxt, quote, query_field)
+                        == "close"
+                    )
+                elif text[nxt] == ",":
+                    following = _oauth_sweep_skip_hspace(text, nxt + 1)
+                    clean = _oauth_sweep_non_anchor_logfmt(text, following)
+                else:
+                    clean = _oauth_sweep_non_anchor_logfmt(text, nxt)
+                if clean:
+                    return structural_close
+                structural_close = None
+                fail_closed = True
+                continue
+            nxt = quote_pos + 1
+            while nxt < limit and text[nxt] in "}])":
+                nxt += 1
+            nxt = _oauth_sweep_skip_hspace(text, nxt)
+            if nxt < limit and text[nxt] == quote:
+                end = nxt
+                continue
+            decision = _oauth_sweep_classify_even(text, quote_pos, quote, query_field)
+            if decision == "close":
+                return structural_close
+            if decision == "defer":
+                end = nxt
+                continue
+            structural_close = None
+            fail_closed = True
+            continue
+        if structural_close is not None and char in "\"'":
+            decision = _oauth_sweep_classify_even(text, end, char, query_field)
+            if decision == "close":
+                return structural_close
+            if decision == "content":
+                structural_close = None
+                fail_closed = True
+            end += 1
+            continue
+        if structural_close is not None and char == "\\":
+            structural_close = None
+            fail_closed = True
+            continue
+        if char == "\\":
+            run_start = end
+            while end < limit and text[end] == "\\":
+                end += 1
+            slashes = end - run_start
+            if end >= limit:
+                end = limit - 1 if slashes % 2 == 1 else limit
+                break
+            next_char = text[end]
+            if next_char == quote:
+                remainder = slashes % 4
+                if remainder == 1 and slashes == 1:
+                    structural_close = None
+                    if _escaped_quote_is_closing(text, end + 1):
+                        if end - 1 <= 0:
+                            return 0
+                        decision = _oauth_sweep_classify_even(
+                            text, end, quote, query_field
+                        )
+                        if end + 1 < limit and text[end + 1] in "\"'":
+                            decision = _oauth_sweep_classify_even(
+                                text, end + 1, text[end + 1], query_field
+                            )
+                            if decision == "content":
+                                fail_closed = True
+                                end += 1
+                                continue
+                        if decision == "close":
+                            end -= 1
+                            break
+                        if decision == "defer":
+                            structural_close = end - 1
+                            escaped_content = False
+                        else:
+                            escaped_content = True
+                        end += 1
+                        continue
+                    if end + 1 < limit and text[end + 1] in "}])":
+                        structural_close = end - 1
+                        escaped_content = False
+                    else:
+                        escaped_content = True
+                    end += 1
+                    continue
+                if remainder == 1:
+                    decision = _oauth_sweep_classify_even(
+                        text, end, quote, query_field
+                    )
+                    if decision != "content":
+                        structural_close = None
+                        end -= 1
+                        break
+                    if end + 1 < limit and text[end + 1] in "}])":
+                        structural_close = end - 1
+                        escaped_content = False
+                    else:
+                        structural_close = None
+                        escaped_content = True
+                    end += 1
+                    continue
+                if remainder == 3:
+                    decision = _oauth_sweep_classify_even(
+                        text, end, quote, query_field
+                    )
+                    if decision == "close":
+                        structural_close = None
+                        end -= 1
+                        break
+                    structural_close = end - 1 if decision == "defer" else None
+                    escaped_content = decision == "content"
+                    end += 1
+                    continue
+                structural_close = None
+                decision = _oauth_sweep_classify_even(text, end, quote, query_field)
+                if decision == "close":
+                    break
+                escaped_content = decision == "content"
+                end += 1
+                continue
+            if slashes % 2 == 1:
+                end += 1
+                continue
+            continue
+        if char == quote:
+            if escaped_content and not (
+                end + 1 >= limit or text[end + 1] in "\r\n"
+            ):
+                fail_closed = True
+                end += 1
+                continue
+            break
+        if not escaped_content and not _oauth_sweep_value_byte(char):
+            break
+        end += 1
+    if fail_closed:
+        return end
+    return structural_close if structural_close is not None else end
+
+
+def _escaped_quote_is_closing(text: str, after: int) -> bool:
+    if after >= len(text):
+        return True
+    char = text[after]
+    return char in " \t\r\n\v\f,;&\"'"
+
+
+def _oauth_sweep_preserved_tail(
+    text: str, mode: str, quote: str | None, query_field: bool
+) -> str:
+    if mode == "unquoted":
+        end = _oauth_sweep_scan_unquoted(text)
+    elif mode == "quoted":
+        assert quote is not None
+        end = _oauth_sweep_scan_quoted(text, quote, query_field)
+    else:
+        assert quote is not None
+        end = _oauth_sweep_scan_escaped(text, quote, query_field)
+    return text[end:]
+
+
+def _oauth_escape_sweep_cells() -> list[tuple[str, str, bool]]:
+    """Built lazily: 29,524 cells that only the sweep lane consumes. Each
+    non-empty cell carries its independent expected literal output."""
+    cells: list[tuple[str, str, bool]] = []
     for length in range(5):
         for tup in itertools.product(_OAUTH_ESCAPE_ALPHABET, repeat=length):
             suffix = "".join(tup)
-            for framing in _OAUTH_ESCAPE_FRAMINGS:
+            for template, mode, quote, query_field in _OAUTH_ESCAPE_FRAMINGS:
+                head, tail = template.split("{}")
                 if suffix == "":
-                    cells.append((framing.format(""), True))
+                    text = template.format("")
+                    cells.append((text, text, True))
                 else:
-                    cells.append((framing.format(_OAUTH_ESCAPE_CANARY + suffix), False))
+                    value = _OAUTH_ESCAPE_CANARY + suffix
+                    text = template.format(value)
+                    expected = (
+                        head
+                        + "***"
+                        + _oauth_sweep_preserved_tail(
+                            value + tail, mode, quote, query_field
+                        )
+                    )
+                    cells.append((text, expected, False))
     return cells
 
 
 def _assert_oauth_escape_sweep_cell(
-    text: str, got: str, *, empty: bool
+    text: str, expected: str, got: str, *, empty: bool
 ) -> None:
     if empty:
+        assert _OAUTH_ESCAPE_CANARY not in text, text
+        assert got == expected, (text, expected, got)
         assert got == text, (text, got)
         return
+    assert _OAUTH_ESCAPE_CANARY in text, text
+    assert got == expected, (text, expected, got)
     assert _OAUTH_ESCAPE_CANARY not in got, (text, got)
     assert "***" in got, (text, got)
     assert tors.scrub_log_text(got, ["oauth_tokens"]) == got, (text, got)
@@ -3092,12 +3585,12 @@ class TestOauthEscapeSweep:
         executed = 0
         claiming = 0
         empty_controls = 0
-        for text, is_empty in cells:
+        for text, expected, is_empty in cells:
             got = tors.scrub_log_text(text, ["oauth_tokens"])
-            _assert_oauth_escape_sweep_cell(text, got, empty=is_empty)
+            _assert_oauth_escape_sweep_cell(text, expected, got, empty=is_empty)
             if is_empty:
                 empty_controls += 1
-            elif _OAUTH_ESCAPE_CANARY not in got:
+            elif expected != text:
                 claiming += 1
             executed += 1
         assert executed == _OAUTH_ESCAPE_SWEEP_TEXT_COUNT, (
@@ -3120,20 +3613,42 @@ class TestSweepPredicatesRejectUnderRedaction:
         assert expected == "?pwd=***"
         with pytest.raises(AssertionError):
             _assert_param_sweep_cell(text, text)
+        sibling_text = "?pwd=@&x=1"
+        sibling_expected, sibling_claimed = _predicted_param_sweep_output(sibling_text)
+        assert sibling_claimed
+        assert sibling_expected == "?pwd=***&x=1"
+        with pytest.raises(AssertionError):
+            _assert_param_sweep_cell(sibling_text, "?pwd=***")
 
     def test_quoted_value_sweep_predicate_rejects_under_redacted_value(self) -> None:
         text = f"?password='{_QUOTE_SWEEP_CANARY}'"
-        assert tors.scrub_log_text(text) != text
+        expected = _expected_quoted_value_output("?", "'", "a", "'")
+        assert expected == "?password=***"
+        assert tors.scrub_log_text(text) == expected
         with pytest.raises(AssertionError):
-            _assert_quoted_sweep_cell(text, text)
+            _assert_quoted_sweep_cell(text, expected, text)
+        sibling_text = f"?password='{_QUOTE_SWEEP_CANARY}&x=1"
+        sibling_expected = _expected_quoted_value_output("?", "'", "a", "&x=1")
+        assert sibling_expected == "?password=***&x=1"
+        assert tors.scrub_log_text(sibling_text) == sibling_expected
+        with pytest.raises(AssertionError):
+            _assert_quoted_sweep_cell(sibling_text, sibling_expected, "?password=***")
 
     def test_oauth_escape_sweep_predicate_rejects_under_redacted_value(self) -> None:
         text = f"access_token={_OAUTH_ESCAPE_CANARY}&x=1"
+        expected = "access_token=***&x=1"
+        assert tors.scrub_log_text(text, ["oauth_tokens"]) == expected
         with pytest.raises(AssertionError):
-            _assert_oauth_escape_sweep_cell(text, text, empty=False)
+            _assert_oauth_escape_sweep_cell(text, expected, text, empty=False)
+        with pytest.raises(AssertionError):
+            _assert_oauth_escape_sweep_cell(
+                text, expected, "access_token=***", empty=False
+            )
         empty_text = "access_token=&x=1"
         with pytest.raises(AssertionError):
-            _assert_oauth_escape_sweep_cell(empty_text, "access_token=***&x=1", empty=True)
+            _assert_oauth_escape_sweep_cell(
+                empty_text, empty_text, "access_token=***&x=1", empty=True
+            )
 
 
 # --- the timing-lane CPU cells: the needle-chain linearity contract ---------------------
@@ -3268,13 +3783,19 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
 def test_protocol_scanners_stay_within_cpu_ceiling_on_near_miss_floods(
     rule: str, unit: str
 ) -> None:
-    """The new scanners' linearity contract as a calling-thread CPU ceiling: a
-    repeated near-miss head that never completes (``Authorization`` with no
-    colon, ``Bearer`` with no value, a bare ``eyJ`` run, a ``;sig=`` with an empty
-    value, an ``xkey=v&`` flood whose longest-first name walk fails the ``[?&]``
-    anchor, an unterminated PEM header) must cost one pass, not a rescan per
-    candidate. Each lane scrubs 200KB and 400KB of the unit under its own rule
-    inside 60ms of thread CPU. No RATIO is asserted: sub-millisecond samples sit
+    """The scanners' linearity contract as a calling-thread CPU ceiling:
+    repeated near-miss heads that never complete (``Authorization`` with no
+    colon, ``Bearer`` with no value, a bare ``eyJ`` run, a ``;sig=`` with an
+    empty value, an ``xkey=v&`` flood whose longest-first name walk fails the
+    ``[?&]`` anchor) must cost one pass, not a rescan per candidate, and the
+    OAuth ``:``/``=`` head floods and unterminated PEM header flood that do
+    claim and redact must also stay linear. Each lane scrubs 200KB and 400KB
+    of the unit under its own rule inside 60ms of thread CPU. Measured min-of-7
+    calling-thread CPU in this build is ~0.15-3.1ms at 200KB and ~0.3-6.1ms at
+    400KB, a ~10-390x margin only a complexity regression can reach; a
+    quadratic rescan-per-candidate pass on 200KB costs ~100-500ms on these
+    repeated ``Authorization``, ``Bearer``, ``eyJ``, ``=``, ``:``, ``;`` and
+    unterminated-PEM shapes. No RATIO is asserted: sub-millisecond samples sit
     on the frequency-ramp/cache cliff, where the linear baseline drifts past any
     fixed ratio band under scheduler load, while the thread-CPU ceiling is
     independent of ambient descheduling and still separates the two complexity
@@ -3396,8 +3917,11 @@ def test_auth_anchor_preservation_flood_stays_linear(
 )
 def test_cookie_headers_stays_within_cpu_ceiling_on_accepted_shapes(unit: str) -> None:
     """Accepted-shape linearity gate for ``cookie_headers`` across bare,
-    JSON-embedded, quoted, and escaped-quoted streams (200KB and 400KB inside
-    60ms of calling-thread CPU)."""
+    JSON-embedded, quoted, and escaped-quoted streams. Each lane scrubs 200KB
+    and 400KB inside 60ms of calling-thread CPU; measured min-of-7 on this
+    build is ~0.35-0.9ms at 200KB and ~0.7-1.8ms at 400KB, so the linear
+    doubling sits ~33-170x under the ceiling while a quadratic rescan per
+    record would grow ~4x over that span and trip it."""
     text = unit * (200_000 // len(unit))
     large = text + text
     assert min_thread_cpu_ms(

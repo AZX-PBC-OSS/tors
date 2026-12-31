@@ -611,6 +611,23 @@ def test_hmac_sha256_hex_beats_the_fastest_stdlib_hmac_spelling(
     )
 
 
+def test_scrub_log_text_stays_within_the_cpu_ceiling_at_1kib() -> None:
+    """The scrub CPU cell at the small routine error-path size: a 1 KiB
+    exception message is the per-call overhead shape where rebuilding or
+    revalidating rule state on every call would add tens of milliseconds.
+    Measured in this worktree's build (min-of-7 calling-thread CPU after
+    warmup) the corpus scrubs in ~0.044ms, so the 5ms ceiling is a ~110x
+    sanity margin that catches fixed per-call cost while leaving debug and CI
+    builds ample room. Thread CPU ignores scheduler descheduling, so a loaded
+    runner cannot stretch the pass past the ceiling."""
+    corpus = scrub_corpus(1024)
+    cpu_ms = min_thread_cpu_ms(tors.scrub_log_text, corpus, samples=7)
+    assert cpu_ms < 5.0, (
+        f"scrub_log_text 1KiB: {cpu_ms:.3f}ms of calling-thread CPU exceeds "
+        "the 5ms ceiling: the scrub pass regressed or pays fixed per-call cost"
+    )
+
+
 def test_scrub_log_text_stays_within_the_cpu_ceiling_at_100kib() -> None:
     """The scrub CPU cell at the size the consumer's error path actually pays:
     a single failed job scrubs a message and a traceback at up to ~100 KiB
