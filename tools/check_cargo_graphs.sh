@@ -93,9 +93,11 @@ check_lean() {
     src/pii_impl.rs
     src/secret_impl.rs
     src/scrub_impl.rs
+    src/scrub_impl/framing.rs
     src/scrub_impl/lexical.rs
     src/scrub_impl/names.rs
     src/scrub_impl/rules.rs
+    src/scrub_impl/scan_state.rs
     src/scrub_impl/serialized_headers.rs
     src/scrub_impl/spans.rs
     src/utf16_impl.rs
