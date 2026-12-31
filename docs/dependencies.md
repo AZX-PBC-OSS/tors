@@ -95,7 +95,7 @@ remain non-optional within the host-only test/bench dependency table.
 | encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | one crate, four consumers: the `Encoding` type chardetng's guess returns (named directly to call `.name()` on it, since chardetng does not re-export it), `decode_auto`'s tier-3 decode, the `.msg` engine's text decoding (`src/msg_impl.rs`: UTF-16LE for `PtypString`, the Windows codepage map for `PtypString8`, windows-1252 as the unassigned-id fallback), and the HTML lane's BOM sniffing, WHATWG `<meta>` charset lookup, and byte-boundary decoding (`encoding` and `documents`); already pulled in transitively by chardetng, so no new package in the tree (the BSD-3-Clause conjunct is the WHATWG Encoding Standard data files' grant, inside the gate's BSD-3 allowance) |
 | rust-stemmers | 1.2.0 | MIT OR BSD-3-Clause | tf_idf's/bm25_rank's opt-in Snowball stemmer= knob (18 languages): pulls in serde/serde_derive as a non-optional dependency (an `Algorithm` enum derive, unused by tors's own call sites); recorded here because it is the one real transitive-weight addition in this table |
 | rphonetic | 4.0.3 | Apache-2.0 | soundex/metaphone's phonetic-code algorithms (an Apache Commons Codec port): pulls in regex (a non-optional dependency of its Beider-Morse module, used even though tors only calls the simple encoders, so standalone `phonetic` carries `regex` transitively), enum-iterator/enum-iterator-derive (0BSD, the license-gate addition noted above), nom, serde, and thiserror; tors pre-filters every input to ASCII letters before calling into it, working around a real, verified panic in the crate's own Soundex/DoubleMetaphone encoders on ordinary accented input (see the API docs) |
-| jsonschema | 0.65.0 | MIT | json_repair's schema-guided validation engine: the mature Rust JSON Schema validator (drafts 4-2020-12), maintained by a core maintainer of Python's own jsonschema; local `#/...` refs only (default-features off: its remote-$ref resolvers would pull a TLS stack); 0.64 dropped its former `fraction`/`num` transitive dependency tree |
+| jsonschema | 0.68.0 | MIT | json_repair's schema-guided validation engine: the mature Rust JSON Schema validator (drafts 4-2020-12), maintained by a core maintainer of Python's own jsonschema; local `#/...` refs only (default-features off: its remote-$ref resolvers would pull a TLS stack); 0.64 dropped its former `fraction`/`num` transitive dependency tree; 0.68 drops the getrandom 0.3 WASI tail and adds the diesel subtree (via email_address 0.3.1), darling subtree, downcast-rs, dsl_auto_type, ident_case, and sqlstate to the lock |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | the JSON interchange type the validator works over; already in the tree as criterion's transitive, so the direct edge adds no new package (the aho-corasick/encoding_rs precedent) |
 | regex | 1 | MIT OR Apache-2.0 | two consumers: json_repair's single-number extraction grammars (tier-3 prose/currency/percent tokens and the tier-4 separator readings), and `tors.CompiledRegex`'s caller-supplied pattern engine (`src/regex_impl.rs`: the compiled pattern, linear-time searches, the 10 MiB program and 2 MiB DFA-cache ceilings); already in the tree transitively (aho-corasick/memchr elect it via other consumers, and rphonetic's Beider-Morse module makes it a transitive dependency of standalone `phonetic`), so the direct edge adds no new package |
 | jiff | 1.1.1 | MIT OR Unlicense | three consumers: json_repair's date/time normalization engine (`format: date`/`date-time`/`time`), the xlsx structure decoder's calendar authority (civil-date arithmetic and ISO-8601 duration rendering), and the `.msg` engine (`src/msg_impl.rs`: the checked 1601→1970 FILETIME tick subtraction lands in `jiff::Timestamp`, whose range is the representable-window check — why `documents` names `dep:jiff`); default-features off, std only, no TZDB backend: none of the consumers need one, and promoting the already-locked crate to `documents` added no new package |
@@ -238,29 +238,28 @@ remain non-optional within the host-only test/bench dependency table.
 
 ## Transitive closure
 
-At the current lock state (372 `Cargo.lock` entries including tors-core
-itself, i.e. 371 dependency packages incl. dev and the documents engine
+At the current lock state (382 `Cargo.lock` entries including tors-core
+itself, i.e. 381 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
-181 `MIT OR Apache-2.0`, 70 MIT (fastcdc, strsim, anydoc, imagesize, and
-twox-hash among them), 29
+189 `MIT OR Apache-2.0`, 72 MIT (fastcdc, strsim, anydoc, imagesize, and
+twox-hash among them), 30
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
 8 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
-and 4 `Unlicense/MIT` (csv, csv-core, same-file, walkdir), 9 `MIT/Apache-2.0`
+and 4 `Unlicense/MIT` (csv, csv-core, same-file, walkdir), 10 `MIT/Apache-2.0`
 (version_check, winapi) plus 2 `Apache-2.0/MIT`
 (rs_merkle, bytecount) and 1 `Apache-2.0 / MIT` (fnv), three more spellings
 of the same dual grant, 9 Apache-2.0 (rphonetic, legible, among them), 6 BSD-3-Clause (the brotli
 alloc-no-stdlib/alloc-stdlib pairs, both majors, and tiny-skia/
-tiny-skia-path), 2 `Apache-2.0 WITH LLVM-exception
-OR Apache-2.0 OR MIT` (wasip2, wit-bindgen), 3 `Zlib OR Apache-2.0 OR MIT`
+tiny-skia-path), 3 `Zlib OR Apache-2.0 OR MIT`
 (tinyvec, bytemuck), 2 `MIT OR Apache-2.0 OR Zlib` (the zune image crates)
 and 2 `MIT OR Zlib OR Apache-2.0` (miniz_oxide, both
 versions), 3 Zlib (foldhash, slotmap, zlib-rs: engine-tree arrivals), 2
 `BSD-2-Clause OR Apache-2.0 OR MIT` (zerocopy), 2 `BSD-3-Clause OR
-Apache-2.0` (moxcms, pxfm, the engines' color management), 2 `MIT OR
+Apache-2.0` (moxcms, pxfm, the engines' color management), 1 `MIT OR
 Apache-2.0 OR LGPL-2.1-or-later` (r-efi,
-both major versions, the tri-license noted above), 2 `0BSD`
+the tri-license noted above), 2 `0BSD`
 (enum-iterator/enum-iterator-derive, rphonetic's own dependencies: the
 license-gate addition above), 2 `(MIT OR Apache-2.0) AND Unicode-3.0`
 (unicode-ident, unicode-properties), 2 `BSD-3-Clause/MIT`
@@ -279,8 +278,10 @@ direct dependency), `CC0-1.0` (tiny-keccak, the documents-tree addition),
 (rust-stemmers, a fourth spelling of the same dual-grant idea). Every one
 satisfies the allowlist.
 
-The count above is the current lock state, json_repair and the documents
-engine tree both in, plus the JCS surface's one new entry: `ryu-js` 1.0.4,
+The count above is the current lock state: json_repair, the documents
+engine tree, and the jsonschema 0.68 bump's diesel and darling subtrees all
+in (0.68 dropped the getrandom 0.3 WASI tail: wasip2, wit-bindgen, and r-efi
+5), plus the JCS surface's one new entry: `ryu-js` 1.0.4,
 a zero-dependency leaf that grew the runtime closure by exactly one
 package (the direct edge is owned by `json`, so the lean and WASM graphs are
 unchanged). The json_repair port's four direct dependencies grew the
@@ -301,7 +302,7 @@ uuid) grew the lock by ZERO packages — every one was already resolved as a
 dev-tree (criterion) or engine-tree transitive, the serde_json precedent
 applied four times over. What grew is the base wheel's runtime closure, by
 exactly five crates (rand, rand_core, rand_chacha, ppv-lite86, uuid;
-getrandom 0.3 was already in the base runtime graph via jsonschema's ahash),
+getrandom 0.4 was already in the base runtime graph via jsonschema's ahash),
 all of them `MIT OR Apache-2.0`/`Apache-2.0 OR MIT` and all already
 license-gated in their dev/engine positions.
 
@@ -318,7 +319,7 @@ base features also enable, such as `memchr`, `chardetng`, `encoding_rs`, and
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 372 entries carry
+root lock's 382 entries carry
 pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/url/legible/data-url/imagesize/flate2/cfb/crc32fast
 and their transitive trees, resolution is metadata-only (nothing links), and
 the check passes over all of them.
