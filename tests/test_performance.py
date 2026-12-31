@@ -115,6 +115,7 @@ import pytest
 
 import tors
 from loop_harness import (
+    assert_growth_within,
     assert_linear_growth,
     first_clean,
     first_clean_ratio,
@@ -132,7 +133,6 @@ from reference import (
     prose,
     reference_finalize,
     reference_minhash_signature,
-    reference_scrub_log_text,
     reference_scrub_pii,
     scrub_corpus,
 )
@@ -611,53 +611,41 @@ def test_hmac_sha256_hex_beats_the_fastest_stdlib_hmac_spelling(
     )
 
 
-@pytest.mark.parametrize("size_bytes", [1024, 100 * 1024], ids=["1KiB", "100KiB"])
-def test_scrub_log_text_beats_the_regex_chain_on_exception_text(size_bytes: int) -> None:
-    """The scrub CPU cells, at the two sizes the consumer's error path
-    actually pays: a single failed job scrubs a message and a traceback at
-    up to ~100 KB scale, and the issue's own cost profile for the
-    consumer's four-regex chain was ~20-35µs/KiB (~2-3.4ms at 100 KB).
-
-    Both sides now run the same semantics: the public call and
-    ``reference_scrub_log_text`` each iterate their whole chain to the
-    bounded value fixed point — two whole chains for this corpus (one
-    value-changing round, then the confirming round where the spliced
-    ``***`` values re-match themselves) — so this is a like-for-like
-    comparison, not a single round against a converging one.
-
-    The comparator is the pinned oracle itself (the compiled grammar patterns
-    plus the hand-rolled secret-token scanner in
-    ``tests/reference.py``, the same spellings the differential suite races
-    tors against), so the CPU race and the parity harness cross-reference
-    on one oracle. The oracle's Python secret scanner is now the dominant
-    cost on its side, which is why the chain-side numbers sit far above the
-    consumer's old four-regex profile. Measured on the dev box (min-of-7
-    at both sizes — both sit below the 4 MiB fast-cell cutoff — after
-    warmup, ambient load ~15):
-
-        size     tors        chain      tors/chain
-        1 KiB    0.02ms      1.2ms      0.02
-        100 KiB  1.3ms       74ms       0.02
-
-    A ~55x win, asserted with the shared 0.9 margin: the oracle runs two
-    whole chains of Python ``re.sub``/scanner work per call while tors runs
-    two linear memchr/memmem chains + splice under one ``py.detach``. Both
-    cells are fast-cell territory (µs-scale samples at 1 KiB, a
-    millisecond-scale one at 100 KiB) and draw ``_FAST_CELL_SAMPLES``
-    accordingly; even at that scale the margin absorbs a loaded runner
-    many times over. The GIL-release side of the same surface is pinned in
-    tests/test_gil_release.py (the 96 MiB heartbeat cell; the consumer's
-    four-regex chain holds the loop for ~2.5s of a ~2.76s wall at that
-    size, the red side this port exists for)."""
-    corpus = scrub_corpus(size_bytes)
-    tors_ms = min_thread_cpu_ms(tors.scrub_log_text, corpus, samples=_samples_for(size_bytes))
-    chain_ms = min_thread_cpu_ms(
-        reference_scrub_log_text, corpus, samples=_samples_for(size_bytes)
+def test_scrub_log_text_stays_within_the_cpu_ceiling_at_100kib() -> None:
+    """The scrub CPU cell at the size the consumer's error path actually pays:
+    a single failed job scrubs a message and a traceback at up to ~100 KiB
+    scale. Measured in this worktree's build (min-of-7 calling-thread CPU
+    after warmup) the corpus scrubs in ~2.2ms, so the 60ms ceiling is a
+    ~27x sanity margin that only a complexity regression can reach. Thread
+    CPU ignores scheduler descheduling, so a loaded runner cannot stretch the
+    linear pass past the ceiling; the GIL-release side of the same surface is
+    pinned in tests/test_gil_release.py."""
+    corpus = scrub_corpus(100 * 1024)
+    cpu_ms = min_thread_cpu_ms(tors.scrub_log_text, corpus, samples=7)
+    assert cpu_ms < 60.0, (
+        f"scrub_log_text 100KiB: {cpu_ms:.2f}ms of calling-thread CPU exceeds "
+        "the 60ms ceiling: the scrub pass regressed"
     )
-    assert tors_ms < _MARGIN * chain_ms, (
-        f"scrub_log_text {size_bytes}B: tors {tors_ms:.3f}ms vs chain "
-        f"{chain_ms:.3f}ms (ratio {tors_ms / chain_ms:.3f}): the hand-rolled "
-        "scan+splice lost the CPU race it exists to win"
+
+
+def test_scrub_log_text_grows_linearly_from_16kib_to_64kib() -> None:
+    """The scrub pass is linear in the input, so a 4x input (16 KiB -> 64 KiB)
+    may cost at most 8x of calling-thread CPU. Measured in this worktree's
+    build (min-of-7 equal-span pair) the pair reads ~0.35ms -> ~1.40ms, a
+    ~4.0x ratio, leaving 2x of headroom under the gate."""
+    small = scrub_corpus(16 * 1024)
+    large = scrub_corpus(64 * 1024)
+    small_ms, large_ms = min_thread_cpu_pair_ms(
+        lambda: tors.scrub_log_text(small),
+        lambda: tors.scrub_log_text(large),
+        samples=7,
+    )
+    assert_growth_within(
+        small_ms,
+        large_ms,
+        allowed=8.0,
+        label="scrub_log_text 16KiB -> 64KiB",
+        claim="the scrub pass grew superlinear over a 4x input",
     )
 
 

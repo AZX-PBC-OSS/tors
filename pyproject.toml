@@ -177,7 +177,6 @@ select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
 known-first-party = [
     "tors",
     "reference",
-    "strict_auth_reference",
     "documents",
     "docs_examples",
     "loop_harness",
