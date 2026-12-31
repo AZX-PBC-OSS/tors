@@ -95,6 +95,7 @@ check_lean() {
     src/scrub_impl.rs
     src/scrub_impl/lexical.rs
     src/scrub_impl/names.rs
+    src/scrub_impl/rules.rs
     src/scrub_impl/serialized_headers.rs
     src/scrub_impl/spans.rs
     src/utf16_impl.rs
