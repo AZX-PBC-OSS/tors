@@ -590,6 +590,18 @@
       "must_not_contain": ["CustomSchemeSignature", "token=secret"],
       "must_preserve": ["Authorization: Bearer X-Authorization: "],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "auth-headers-strict-preserved-marker-masks-trailing-tail",
+      "domain": "headers",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers_strict"],
+      "input": "Authorization: *** trailing",
+      "options": {},
+      "expected_text": "Authorization: *** ***",
+      "must_not_contain": ["trailing"],
+      "must_preserve": ["Authorization: *** "],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

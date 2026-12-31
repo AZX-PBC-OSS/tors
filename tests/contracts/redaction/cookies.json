@@ -38,6 +38,30 @@
       "must_not_contain": [],
       "must_preserve": ["Cookie: enabled"],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "cookie-quoted-comma-list-masks-whole",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Cookie: theme=\"dark\", session=SEC%%RETVALUE",
+      "options": {},
+      "expected_text": "Cookie: ***",
+      "must_not_contain": ["SEC%%RETVALUE", "dark"],
+      "must_preserve": ["Cookie: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "cookie-literal-newline-keeps-following-header",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Cookie: theme=\"dark\"\r\nHost: example.com",
+      "options": {},
+      "expected_text": "Cookie: ***\r\nHost: example.com",
+      "must_not_contain": ["dark"],
+      "must_preserve": ["Cookie: ", "\r\nHost: example.com"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

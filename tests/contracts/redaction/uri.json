@@ -74,6 +74,54 @@
       "must_not_contain": ["TOPSECRET123"],
       "must_preserve": ["postgres://", "@db/app"],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-userinfo-email-shaped-username-masks-password",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "postgresql://user@contoso.com:p&ss%%word@host",
+      "options": {},
+      "expected_text": "postgresql://user@contoso.com:***@host",
+      "must_not_contain": ["p&ss%%word"],
+      "must_preserve": ["postgresql://user@contoso.com:", "@host"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-userinfo-unencoded-at-in-password-masks-whole",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "postgresql://user:p@ss%%word@host",
+      "options": {},
+      "expected_text": "postgresql://user:***@host",
+      "must_not_contain": ["p@ss%%word"],
+      "must_preserve": ["postgresql://user:", "@host"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "presigned-signature-raw-base64-masks-whole",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["presigned_url_sigs"],
+      "input": "?X-Amz-Signature=ab+cd/e%%f==&x=1",
+      "options": {},
+      "expected_text": "?X-Amz-Signature=***&x=1",
+      "must_not_contain": ["ab+cd/e%%f==", "ab+cd"],
+      "must_preserve": ["?X-Amz-Signature=", "&x=1"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-query-creds-bare-leading-parameter-masks",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_query_creds_bare"],
+      "input": "access_token=TOP%%SECRET123&x=1",
+      "options": {},
+      "expected_text": "access_token=***&x=1",
+      "must_not_contain": ["TOP%%SECRET123", "SECRET123"],
+      "must_preserve": ["access_token=", "&x=1"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

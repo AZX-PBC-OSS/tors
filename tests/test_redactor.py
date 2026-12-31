@@ -37,6 +37,17 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import tors
+from scrub_support import (
+    API_KEY_HEADER_NAMES,
+    AUTH_HEADER_NAMES,
+    CRED_PARAM_NAMES,
+    CRED_PARAM_NAMES_EXTENDED,
+    OAUTH_KEY_NAMES,
+    assert_fixed_point,
+    assert_one_round_stable,
+    assert_span_splice,
+    one_round_redactor,
+)
 
 DEFAULT_SALT = "tors/compiled_redactor/v1"
 ESCAPED_JSON = json.dumps(json.dumps({"password": "secret"}))[1:-1]
@@ -9452,6 +9463,136 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
     # `TypeError`, every content refusal is its `ValueError`.
     with pytest.raises((TypeError, ValueError)):
         tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))
+
+
+def test_every_log_lane_and_preset_has_a_non_vacuous_one_round_parity_case() -> None:
+    one_round_cases = [
+        case
+        for case in REDACTOR_RULE_PARITY["cases"]
+        if case["name"].startswith("one-round-log-")
+    ]
+    by_name = {case["name"]: case for case in one_round_cases}
+    assert len(by_name) == len(one_round_cases), "duplicate one-round case names"
+    for lane in ("default", "all", *tors.LOG_RULES_ALL):
+        name = f"one-round-log-{lane}"
+        assert name in by_name, f"missing one-round parity case {name}"
+        case = by_name[name]
+        assert case.get("max_rounds") == 1, name
+        assert case.get("scrub") != case.get("text"), name
+        rules = case["rules"]
+        assert len(rules) == 1 and rules[0].get("builtin") == f"log:{lane}", name
+        redactor = tors.CompiledRedactor(
+            rules, **_redactor_parity_options(case)
+        )
+        spans = redactor.find_spans(case["text"])
+        assert spans, name
+        assert redactor.scrub(case["text"]) == case["scrub"], name
+    for case in one_round_cases:
+        assert case.get("max_rounds") == 1, case["name"]
+        assert case.get("scrub") != case.get("text"), case["name"]
+        redactor = tors.CompiledRedactor(
+            case["rules"], **_redactor_parity_options(case)
+        )
+        assert redactor.find_spans(case["text"]), case["name"]
+
+
+def test_scrub_support_one_round_redactor_guardrails() -> None:
+    for selection in ("uri_userinfo", "log:uri_userinfo"):
+        redactor = one_round_redactor(selection)
+        assert (
+            redactor.scrub("postgres://user:SECRETPW123@db/app")
+            == "postgres://user:***@db/app"
+        )
+
+    detail_text = "ok\nDETAIL:  Key (id)=(SECRETROW) exists.\nnext"
+    for selection in ("pg_detail_lines", "log:pg_detail_lines"):
+        redactor = one_round_redactor(selection)
+        assert redactor.scrub(detail_text) == "ok\n\nnext"
+        assert "SECRETROW" not in redactor.scrub(detail_text)
+
+    preset_text = "Authorization: Bearer Cookie: sid=SECRET123"
+    for selection in ("default", "log:default"):
+        assert (
+            one_round_redactor(selection).scrub(preset_text)
+            == "Authorization: Bearer Cookie: ***"
+        )
+    for selection in ("all", "log:all"):
+        assert (
+            one_round_redactor(selection).scrub(preset_text)
+            == "Authorization: Bearer Cookie: ***"
+        )
+
+    for selection in (
+        ["uri_userinfo", "pg_detail_lines"],
+        ("uri_userinfo",),
+        [],
+        None,
+        42,
+    ):
+        with pytest.raises(TypeError, match="single lane or preset"):
+            one_round_redactor(selection)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown lane or preset"):
+        one_round_redactor("log:none")
+
+
+def test_scrub_support_vocabulary_is_published_and_unique() -> None:
+    for names in (
+        API_KEY_HEADER_NAMES,
+        OAUTH_KEY_NAMES,
+        AUTH_HEADER_NAMES,
+        CRED_PARAM_NAMES,
+        CRED_PARAM_NAMES_EXTENDED,
+    ):
+        assert names
+        assert len(names) == len(set(names))
+    assert set(CRED_PARAM_NAMES) < set(CRED_PARAM_NAMES_EXTENDED)
+    assert {"authorization", "proxy-authorization", "proxy_authorization"} == set(
+        AUTH_HEADER_NAMES
+    )
+    assert {"x-api-key", "x-goog-api-key", "api_key", "x_goog_api_key"} <= set(
+        API_KEY_HEADER_NAMES
+    )
+    assert {"access_token", "refresh_token", "client_secret", "id_token"} <= set(
+        OAUTH_KEY_NAMES
+    )
+
+
+def test_scrub_support_assertion_helpers_observe_public_contracts() -> None:
+    assert (
+        assert_fixed_point(
+            "Authorization: Bearer TOPSECRET123",
+            ["auth_headers"],
+            "Authorization: Bearer ***",
+        )
+        == "Authorization: Bearer ***"
+    )
+    assert (
+        assert_one_round_stable(
+            "postgres://user:SECRETPW123@db/app",
+            "uri_userinfo",
+            expected="postgres://user:***@db/app",
+        )
+        == "postgres://user:***@db/app"
+    )
+    assert (
+        assert_one_round_stable(
+            "Authorization: Bearer Cookie: sid=SECRET123",
+            "default",
+            expected="Authorization: Bearer Cookie: ***",
+        )
+        == "Authorization: Bearer Cookie: ***"
+    )
+
+    text = "Authorization: Bearer TOPSECRET123"
+    spans = assert_span_splice(text, one_round_redactor("auth_headers"))
+    assert [text[span["start"] : span["end"]] for span in spans] == ["TOPSECRET123"]
+
+    detail_text = "ok\nDETAIL:  Key (id)=(SECRETROW) exists.\nnext"
+    assert assert_span_splice(
+        detail_text,
+        one_round_redactor("pg_detail_lines"),
+        replacement="",
+    )
 
 
 @pytest.mark.parametrize(
