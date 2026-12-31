@@ -1,8 +1,8 @@
 """Shared serializer-container fixtures for the log-scrubbing tests.
 
 Used by both ``tests/test_scrub_log_text_handoffs.py`` (unit shapes) and
-``tests/test_scrub_log_text_parity.py`` (differential sweeps) so the wrapped
-JSON / repr spellings and their sibling assertions cannot drift.
+``tests/test_scrub_log_text_parity.py`` (independent contract sweeps) so the
+wrapped JSON / repr spellings and their sibling assertions cannot drift.
 """
 
 from __future__ import annotations

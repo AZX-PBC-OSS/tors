@@ -362,6 +362,7 @@ class TestCorpusIdentityAndDiagnostics:
             text = scrub_corpus(size)
             got = assert_fixed_point(text)
             for canary in ("S3cr3t-x9", "fallback", "customer-4417-a3f2"):
+                assert canary in text, (size, canary)
                 assert canary not in got, (size, canary)
             assert tors.scrub_log_text(text, []) == text
 

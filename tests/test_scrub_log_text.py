@@ -11726,6 +11726,50 @@ class TestJwtTokens:
         ]:
             assert scrub_log_text(text, JWT) is text, text
 
+    def test_each_jws_segment_has_an_inclusive_ten_byte_floor(self) -> None:
+        valid = f"eyJ{'a' * 10}.eyJ{'b' * 10}.{'c' * 10}"
+        assert scrub_log_text(valid, JWT) == "***"
+        for text in (
+            f"eyJ{'a' * 9}.eyJ{'b' * 10}.{'c' * 10}",
+            f"eyJ{'a' * 10}.eyJ{'b' * 9}.{'c' * 10}",
+            f"eyJ{'a' * 10}.eyJ{'b' * 10}.{'c' * 9}",
+        ):
+            assert scrub_log_text(text, JWT) is text, text
+
+    @pytest.mark.parametrize(
+        ("third", "suffix", "expected"),
+        [
+            ("abcdefghij-x", "", "***"),
+            ("abcdefghij-", "", "***-"),
+            ("abcdefghij--", "", "***--"),
+            ("-abcdefghij", "", "***"),
+            ("abcdefghij", "-tail", "***"),
+            ("abcdefghij", "_tail", "***"),
+            ("abcdefghij", "é", None),
+            ("abcdefghij", "-é", "***é"),
+            ("abcdefghij-", "!", "***-!"),
+        ],
+        ids=[
+            "interior-hyphen",
+            "trailing-hyphen",
+            "repeated-trailing-hyphen",
+            "leading-hyphen",
+            "hyphenated-suffix",
+            "word-suffix",
+            "unicode-word-suffix",
+            "hyphen-before-unicode-word",
+            "hyphen-before-punctuation",
+        ],
+    )
+    def test_the_jws_signature_backtracks_to_its_trailing_word_boundary(
+        self, third: str, suffix: str, expected: str | None
+    ) -> None:
+        text = f"eyJ{'a' * 10}.eyJ{'b' * 10}.{third}{suffix}"
+        if expected is None:
+            assert scrub_log_text(text, JWT) is text
+        else:
+            assert scrub_log_text(text, JWT) == expected
+
     def test_a_word_char_glued_to_the_head_kills_the_boundary(self) -> None:
         text = f"x{JWT_TOKEN}"
         assert scrub_log_text(text, JWT) is text
