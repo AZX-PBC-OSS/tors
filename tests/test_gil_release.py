@@ -5628,19 +5628,25 @@ def test_chunk_to_budget_sub_interval_counter_avoids_gil_switch_livelock() -> No
     )
 
 
+_TRUNCATE_CORPUS_BYTES = 48 * _MIB
+_TRUNCATE_CUT_BYTES = _TRUNCATE_CORPUS_BYTES // 2
+
+
 @pytest.mark.parametrize(
     "op",
     [
-        lambda corpus: tors.truncate_to_bounds(corpus, 6 * _MIB, boundary="word"),
+        lambda corpus: tors.truncate_to_bounds(
+            corpus, _TRUNCATE_CUT_BYTES, boundary="word"
+        ),
         lambda corpus: tors.truncate_to_bytes(
-            corpus, 6 * _MIB, boundary="word", ellipsis="\u2026"
+            corpus, _TRUNCATE_CUT_BYTES, boundary="word", ellipsis="\u2026"
         ),
         lambda corpus: tors.truncate_suffix_to_bounds(corpus, 1000, boundary="sentence"),
     ],
     ids=[
-        "truncate_to_bounds-12MiB",
-        "truncate_to_bytes-12MiB",
-        "truncate_suffix_to_bounds-12MiB",
+        "truncate_to_bounds-48MiB",
+        "truncate_to_bytes-48MiB",
+        "truncate_suffix_to_bounds-48MiB",
     ],
 )
 def test_truncate_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
@@ -5650,17 +5656,22 @@ def test_truncate_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     ``detached_transform`` (``py.detach``), leaving only the argument borrow
     and O(output) string marshalling on the GIL.
 
-    On 12 MiB ASCII prose, ``truncate_to_bounds`` at ``max_chars=6 MiB``
-    ``"word"`` walks ~6 MiB of graphemes and words (~115ms wall),
-    ``truncate_to_bytes`` at ``max_bytes=6 MiB`` ``"word"`` runs the same
-    6 MiB prefix walk with the budget measured in bytes, and
+    On 48 MiB ASCII prose, ``truncate_to_bounds`` at ``max_chars=24 MiB``
+    (half the corpus) ``"word"`` walks the prefix of graphemes and words,
+    ``truncate_to_bytes`` at ``max_bytes=24 MiB`` ``"word"`` runs the same
+    prefix walk with the budget measured in bytes, and
     ``truncate_suffix_to_bounds`` at ``max_chars=1000`` ``"sentence"`` walks
-    the full 12 MiB prose forward (~150ms wall; pure-ASCII ``"word"`` slices
-    near the tail and finishes under the 10ms ping floor, where a held call
-    would be invisible). Every wall clears the 10ms ping floor by >10x so
-    both shared budgets (0.30 ratio, 100ms ceiling) discriminate a detach
-    regression cleanly."""
-    corpus = prose(12 * _MIB)
+    the full 48 MiB prose forward. The corpus is sized so every operation's
+    wall clears the 10ms heartbeat floor by a wide margin even on fast CI
+    CPUs: at 12 MiB a fast truncate wall is only a few times the floor, so
+    the floor's own worst-case gap can approach the 0.30 ratio budget and
+    flake independent of any regression, while 48 MiB pushes the wall into
+    the hundreds of milliseconds and leaves wide ratio margin while a lost
+    detach still holds the whole wall at ratio ~1.0. Pure-ASCII ``"word"``
+    suffix truncation slices near the tail and finishes under the floor,
+    where a held call would be invisible, which is why the suffix leg uses
+    ``"sentence"`` and walks the full corpus."""
+    corpus = prose(_TRUNCATE_CORPUS_BYTES)
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op, corpus)))
 
 
