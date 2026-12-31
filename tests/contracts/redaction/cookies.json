@@ -62,6 +62,30 @@
       "must_not_contain": ["dark"],
       "must_preserve": ["Cookie: ", "\r\nHost: example.com"],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "cookie-quoted-inner-quote-comma-masks-whole",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Cookie: a=\"foo', bar\", b=TOP%%SECRET42",
+      "options": {},
+      "expected_text": "Cookie: ***",
+      "must_not_contain": ["foo'", "TOP%%SECRET42", "SECRET42"],
+      "must_preserve": ["Cookie: ***"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "cookie-quoted-key-record-boundary-keeps-sibling",
+      "domain": "cookies",
+      "operation": "scrub_log_text",
+      "spec": ["cookie_headers"],
+      "input": "Cookie: theme=\"dark\", \"user\": \"ada\"",
+      "options": {},
+      "expected_text": "Cookie: ***, \"user\": \"ada\"",
+      "must_not_contain": ["dark"],
+      "must_preserve": ["Cookie: ***", "\"user\": \"ada\""],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

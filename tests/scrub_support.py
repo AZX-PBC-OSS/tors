@@ -172,8 +172,8 @@ def assert_span_splice(
     for span in spans:
         start = span["start"]
         end = span["end"]
-        assert cursor <= start <= end <= len(text), (
-            f"span {span!r} is unordered or out of bounds for {text!r}"
+        assert cursor <= start < end <= len(text), (
+            f"span {span!r} is empty, unordered, or out of bounds for {text!r}"
         )
         parts.append(text[cursor:start])
         parts.append(replacement)

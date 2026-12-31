@@ -122,6 +122,102 @@
       "must_not_contain": ["TOP%%SECRET123", "SECRET123"],
       "must_preserve": ["access_token=", "&x=1"],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-canonical-port-keeps-glued-log-field",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "url=https://example.test:8080&email=ada@example.test",
+      "options": {},
+      "expected_text": "url=https://example.test:8080&email=ada@example.test",
+      "must_not_contain": ["***"],
+      "must_preserve": ["url=https://example.test:8080&email=ada@example.test"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-passwordless-canonical-port-keeps-glued-field",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo_passwordless"],
+      "input": "https://token@host:8080&email=ada@example.test",
+      "options": {},
+      "expected_text": "https://***@host:8080&email=ada@example.test",
+      "must_not_contain": ["token"],
+      "must_preserve": ["https://***@host:8080&email=", "ada@example.test"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-userinfo-framing-char-fails-closed",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "postgres://user:p[a]ss@host",
+      "options": {},
+      "expected_text": "postgres://user:p[a]ss@host",
+      "must_not_contain": ["***"],
+      "must_preserve": ["postgres://user:p[a]ss@host"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-userinfo-percent-encoded-framing-char-masks",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "postgres://user:p%5Ba%5Dss@host",
+      "options": {},
+      "expected_text": "postgres://user:***@host",
+      "must_not_contain": ["p%5Ba%5Dss"],
+      "must_preserve": ["postgres://user:***@host"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-userinfo-ipv6-host-preserved",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "http://u:p@[::1]:8080/x",
+      "options": {},
+      "expected_text": "http://u:***@[::1]:8080/x",
+      "must_not_contain": ["u:p@"],
+      "must_preserve": ["http://u:***@[::1]:8080/x"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-default-authority-inline-escaped-detail-fails-closed",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": "default",
+      "input": "pg://u:hunter2\\nDETAIL:x@h')",
+      "options": {},
+      "expected_text": "pg://u:***')",
+      "must_not_contain": ["hunter2", "DETAIL"],
+      "must_preserve": ["pg://u:", "')"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-userinfo-pre-colon-delimiter-stops-before-escaped-detail",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_userinfo"],
+      "input": "pg://u&x:hunter2\\nDETAIL:y@h",
+      "options": {},
+      "expected_text": "pg://u&x:hunter2\\nDETAIL:y@h",
+      "must_not_contain": ["***"],
+      "must_preserve": ["pg://u&x:hunter2\\nDETAIL:y@h"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "uri-query-creds-unquoted-at-value-masks-whole",
+      "domain": "uri",
+      "operation": "scrub_log_text",
+      "spec": ["uri_query_creds"],
+      "input": "?password=TOP%%SECRET42@b&x=1",
+      "options": {},
+      "expected_text": "?password=***&x=1",
+      "must_not_contain": ["TOP%%SECRET42", "SECRET42", "@b"],
+      "must_preserve": ["?password=***", "&x=1"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

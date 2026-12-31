@@ -206,6 +206,42 @@
       "must_not_contain": ["Zq9Sec%%retMarker"],
       "must_preserve": ["{\"msg\": \"Authorization: Bearer "],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "repr-oauth-escaped-quote-masks-whole",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["oauth_tokens"],
+      "input": "'client_secret': 'TOP%%SECRET42\\'tail', 'scope': 'read'",
+      "options": {},
+      "expected_text": "'client_secret': '***', 'scope': 'read'",
+      "must_not_contain": ["TOP%%SECRET42", "SECRET42", "tail"],
+      "must_preserve": ["'client_secret': '***'", "'scope': 'read'"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "oauth-unquoted-quote-escape-stops-value",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["oauth_tokens"],
+      "input": "access_token=TOP%%SECRET42\\\"trailing&expires_in=3600",
+      "options": {},
+      "expected_text": "access_token=***\\\"trailing&expires_in=3600",
+      "must_not_contain": ["TOP%%SECRET42", "SECRET42"],
+      "must_preserve": ["access_token=***\\\"trailing", "&expires_in=3600"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "escaped-json-oauth-structural-closer-masks-whole",
+      "domain": "serialized",
+      "operation": "scrub_log_text",
+      "spec": ["oauth_tokens"],
+      "input": "\"access_token\": \"TOP%%SECRET42}\", \"expires_in\": 3600",
+      "options": {},
+      "expected_text": "\"access_token\": \"***\", \"expires_in\": 3600",
+      "must_not_contain": ["TOP%%SECRET42", "SECRET42"],
+      "must_preserve": ["\"access_token\": \"***\"", "\"expires_in\": 3600"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []
