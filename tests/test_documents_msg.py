@@ -1451,6 +1451,12 @@ def test_document_structure_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     from loop_harness import assert_loop_stays_responsive
 
     raw = _dense_structure_message()
+    # Pin the fixture's parsed shape outside the timed op so a silent
+    # truncation cannot shrink the walk while keeping the cell green.
+    message = document_structure(data=raw).payload
+    assert len(message.to) + len(message.cc) + len(message.bcc) == 2_048
+    assert len(message.attachments) == 2_048
+    assert message.unreadable_parts == []
 
     def op() -> None:
         document_structure(data=raw)
