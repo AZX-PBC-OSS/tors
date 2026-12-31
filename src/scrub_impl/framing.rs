@@ -5,7 +5,7 @@ use crate::char_class_impl::is_python_space;
 use super::lexical::{
     QuoteFrame, quote_frame_before, skip_hspace, skip_json_ws, skip_serialized_json_ws,
 };
-use super::scan_state::{PlainQuoteDecision, QuoteCloserMemo};
+use super::scan_state::{AuthValueFrame, PlainQuoteDecision, QuoteCloserMemo};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EvenQuoteSuffixMode {
@@ -914,5 +914,23 @@ pub(super) fn classify_array_element_quote_suffix(
             PlainQuoteDecision::Content
         }
         _ => PlainQuoteDecision::Content,
+    }
+}
+
+/// Whether `frame`'s closing delimiter sits exactly at `pos`.
+pub(super) fn auth_frame_closer_at(bytes: &[u8], pos: usize, frame: AuthValueFrame) -> bool {
+    match frame {
+        AuthValueFrame::Quoted(quote) | AuthValueFrame::WrapperQuoted(quote) => {
+            bytes.get(pos) == Some(&quote)
+        }
+        AuthValueFrame::EscapedQuoted(quote) => {
+            bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&quote)
+        }
+        AuthValueFrame::DoubleEscapedQuoted(quote) => {
+            bytes.get(pos) == Some(&b'\\')
+                && bytes.get(pos + 1) == Some(&b'\\')
+                && bytes.get(pos + 2) == Some(&quote)
+        }
+        AuthValueFrame::Bare { .. } => false,
     }
 }

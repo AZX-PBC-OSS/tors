@@ -93,6 +93,8 @@ check_lean() {
     src/pii_impl.rs
     src/secret_impl.rs
     src/scrub_impl.rs
+    src/scrub_impl/anchors.rs
+    src/scrub_impl/auth_frames.rs
     src/scrub_impl/framing.rs
     src/scrub_impl/jwt.rs
     src/scrub_impl/lexical.rs

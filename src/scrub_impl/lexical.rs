@@ -154,6 +154,50 @@ pub(super) fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// If `pos` begins a maximal backslash run whose odd parity ends in a literal
+/// whitespace escape letter (`t`/`n`/`r`), return the end of that escape atom.
+/// Even runs such as `\\t` are literal content, not whitespace.
+pub(super) fn literal_whitespace_escape_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'\\') || (pos > 0 && bytes[pos - 1] == b'\\') {
+        return None;
+    }
+    let mut run_end = pos;
+    while bytes.get(run_end) == Some(&b'\\') {
+        run_end += 1;
+    }
+    let run_len = run_end - pos;
+    (run_len % 2 == 1 && matches!(bytes.get(run_end), Some(b't' | b'n' | b'r')))
+        .then_some(run_end + 1)
+}
+
+/// Skip consecutive Python whitespace other than `\r`/`\n` starting at `i`.
+pub(super) fn skip_python_non_eol_space(text: &str, mut i: usize) -> usize {
+    while let Some(c) = text[i..].chars().next() {
+        if c == '\r' || c == '\n' || !is_python_space(c) {
+            break;
+        }
+        i += c.len_utf8();
+    }
+    i
+}
+
+/// Skip leading Python non-EOL whitespace plus odd-run literal whitespace
+/// escapes at a URI-query value start. Even backslash runs are value content.
+pub(super) fn skip_uri_query_leading_space(text: &str, mut i: usize) -> usize {
+    loop {
+        let next = skip_python_non_eol_space(text, i);
+        if next > i {
+            i = next;
+        }
+        let bytes = text.as_bytes();
+        if let Some(end) = literal_whitespace_escape_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        return i;
+    }
+}
+
 /// Horizontal whitespace plus, when `allow_escaped_ws` is set, the two-byte
 /// repr whitespace escapes (`\n`, `\r`, `\t`) that flattened pretty JSON uses
 /// between tokens inside a repr-wrapped record.
@@ -334,10 +378,26 @@ pub(super) fn value_end(text: &str, i: usize, accepts: fn(char) -> bool) -> Opti
     (end > start).then_some((start, end))
 }
 
+/// Whether `at` closes a preserved value (`***` or a correlation token): end
+/// of text, Python whitespace, `&`, or a structural closer.
+pub(super) fn is_strict_value_boundary(text: &str, at: usize) -> bool {
+    match text[at..].chars().next() {
+        None => true,
+        Some(c) => is_python_space(c) || matches!(c, '&' | ',' | ';' | ')' | ']' | '}' | '>'),
+    }
+}
+
 /// An RFC 6750 §2.1 `b64token` byte other than its trailing `=` padding:
 /// `ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/"`.
 pub(super) fn is_b64token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+}
+
+/// RFC 6265 leading `<cookie-name>` token alphabet (`[A-Za-z0-9_.\-$~+]`).
+/// Stops immediately on the first non-token byte so prose misses never scan
+/// to end of line and `Cookie: ***` stays a strict 1-round fixed point.
+pub(super) fn is_cookie_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'$' | b'~' | b'+')
 }
 
 /// Whether `i` sits just past a literal whitespace escape atom that began at
@@ -372,4 +432,14 @@ pub(super) fn is_auth_word_boundary_at(bytes: &[u8], i: usize, start: usize) -> 
 /// are pairwise disjoint and total backward steps stay <= `bytes.len()`.
 pub(super) fn has_odd_preceding_backslashes(bytes: &[u8], pos: usize) -> bool {
     has_odd_preceding_backslashes_since(bytes, pos, 0)
+}
+
+/// `[ \t]*` backwards: the index of the last non-horizontal-whitespace
+/// byte at or before `at`, bounded by `floor`.
+pub(super) fn skip_hspace_back(bytes: &[u8], at: usize, floor: usize) -> usize {
+    let mut i = at;
+    while i > floor && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
 }

@@ -396,3 +396,24 @@ pub(super) fn extended_param_names_ending_at(
         _ => &[],
     }
 }
+
+/// The longest name in `names` that ends exactly at `name_end`
+/// (case-insensitively, the IGNORECASE grammar) and starts at or after
+/// `cursor` (a name may not reach back into a consumed value). `names`
+/// is longest-first, so the first hit IS the longest match.
+pub(super) fn match_name(
+    names: &[&str],
+    bytes: &[u8],
+    name_end: usize,
+    cursor: usize,
+) -> Option<usize> {
+    for name in names {
+        if name_end >= name.len() {
+            let start = name_end - name.len();
+            if start >= cursor && bytes[start..name_end].eq_ignore_ascii_case(name.as_bytes()) {
+                return Some(start);
+            }
+        }
+    }
+    None
+}

@@ -78,6 +78,30 @@ pub(super) enum AuthValueFrame {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CookieValueFrame {
+    /// Value opened by a literal `"` or `'` after `:`.
+    Quoted(u8),
+    /// Value opened by an escaped `\"` or `\'` after `:`.
+    EscapedQuoted(u8),
+    /// Whole header wrapped in `'` or `"` (e.g. `curl -H 'Cookie: ...'` or
+    /// `Error('Cookie: ...')`).
+    WrapperQuoted(u8),
+    /// Bare HTTP header value running to EOL, an escaped newline, or an
+    /// enclosing JSON/Python-repr closing quote followed (with optional
+    /// horizontal spaces/tabs) by `,`, `}`, `]`, or a real newline.
+    Bare,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OAuthValueFrame {
+    Unquoted,
+    Quoted(u8),
+    EscapedQuoted(u8),
+    DoubleEscapedQuoted(u8),
+    EscapedWrapperQuoted(u8),
+}
+
 /// The quote a value frame is opened by, or `None` for [`AuthValueFrame::Bare`]
 /// (which has no closer).
 pub(super) fn auth_frame_quote(frame: AuthValueFrame) -> Option<u8> {
