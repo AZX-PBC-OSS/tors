@@ -332,7 +332,8 @@ _BOUNDARY_IDENTITY_SAMPLES: list[str] = [
 
 def _assert_identity_result(case: int, text: str, got: str) -> None:
     label = _case_label("rules=[]", case, text)
-    assert got == text, f"{label} got={_preview_text(got)!r}"
+    if got != text:
+        raise AssertionError(f"{label} got={_preview_text(got)!r}")
 
 
 class TestCorpusIdentityAndDiagnostics:
