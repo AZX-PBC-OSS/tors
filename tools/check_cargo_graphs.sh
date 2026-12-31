@@ -106,6 +106,9 @@ check_lean() {
     src/scrub_impl/uri_userinfo.rs
     src/utf16_impl.rs
     src/redactor_impl.rs
+    src/redactor_impl/schema.rs
+    src/redactor_impl/segments.rs
+    src/redactor_impl/validators.rs
     src/redactor_error.rs
     src/limit_impl.rs
     src/key_matcher_impl.rs
