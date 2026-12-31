@@ -84,13 +84,12 @@ itself (the strongest available oracle, the ``word_bounds_iter`` precedent):
 from __future__ import annotations
 
 import itertools
-import time
-from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from loop_harness import min_thread_cpu_ms
 from reference import SEARCH_DENSE_PATTERNS, prose, reference_find_patterns
 from tors import count_matches, find_patterns, find_patterns_iter
 
@@ -451,51 +450,38 @@ def test_every_pattern_list_over_a_tiny_alphabet_matches_the_reference() -> None
             assert find_patterns(patterns, text) == reference_find_patterns(patterns, text)
 
 
-# --- Wall cells ----------------------------------------------------------------------
+# --- CPU cells ----------------------------------------------------------------------
 #
-# No stdlib racer exists (semantics above), so the wall discipline is absolute
+# No stdlib racer exists (semantics above), so the CPU discipline is absolute
 # bands, the diff-test 1 MiB precedent: measured numbers with load disclosed,
 # a ceiling with generous margin that any accidental quadratic or
 # per-match-allocation regression blows straight through.
 
 
-def _min_wall_ms(op: Callable[[], object], samples: int = 3, warmup: int = 1) -> float:
-    """Min-of-``samples`` wall after ``warmup`` runs (the suite's shared
-    methodology)."""
-    for _ in range(warmup):
-        op()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.perf_counter()
-        op()
-        best = min(best, time.perf_counter() - started)
-    return best * 1000.0
-
-
 # The 1 MiB dense-search absolute band: measured 16.2 ms min-of-3 after
-# warm-up # (ambient load 7.3 on the dev box; 107,032 matches, so the wall is
+# warm-up # (ambient load 7.3 on the dev box; 107,032 matches, so the cost is
 # marshalling-dominated even at this size, ~0.13 µs per match, the same
 # per-element band diff_opcodes measures). The 80 ms ceiling keeps ~5x
-# margin over the measured wall, room for a loaded 2-vCPU CI runner, while
+# margin over the measured cost, room for a loaded 2-vCPU CI runner, while
 # an accidental per-match allocation regression (a 2x per-match cost) or a
 # lost fast path blows straight through it.
 _SEARCH_1MIB_CEILING_MS = 80.0
 
 
 @pytest.mark.timing
-def test_find_patterns_absolute_wall_band_holds_at_1mib_dense() -> None:
+def test_find_patterns_absolute_cpu_band_holds_at_1mib_dense() -> None:
     """The dense shape at 1 MiB (17 prose words, 107,032 matches): one native
     call: automaton build, scan, offset conversion (ASCII fast path), match
     vector fill, tuple marshalling. Measured on the dev box (WSL2, 28 logical
     cores, CPython 3.12; ambient load 7.3): 16.2 ms min-of-3 after warm-up
     against the 80 ms ceiling (~5x margin). No stdlib racer exists for these
-    semantics (the module docstring's no-oracle rationale), so the wall
+    semantics (the module docstring's no-oracle rationale), so the CPU
     discipline is the absolute band, the diff-test 1 MiB precedent."""
     text = prose(_MIB)
     patterns = list(SEARCH_DENSE_PATTERNS)
-    tors_ms = _min_wall_ms(lambda: find_patterns(patterns, text))
+    tors_ms = min_thread_cpu_ms(lambda: find_patterns(patterns, text))
     assert tors_ms < _SEARCH_1MIB_CEILING_MS, (
-        f"1 MiB dense search: tors took {tors_ms:.1f}ms, outside the absolute "
+        f"1 MiB dense search: tors took {tors_ms:.1f}ms of CPU, outside the absolute "
         f"band (measured ~16ms, ceiling {_SEARCH_1MIB_CEILING_MS:.0f}ms with "
         "~5x margin); the native search pass regressed"
     )
@@ -774,7 +760,7 @@ class TestFindPatternsIter:
         assert it.__length_hint__() == 0
 
     def test_corpus_shaped_text_parities_with_the_list_api(self) -> None:
-        # A prose-shaped slab (the corpus unit the GIL/wall cells measure),
+        # A prose-shaped slab (the corpus unit the GIL/CPU cells measure),
         # non-ASCII included: the streaming and list spellings must agree on
         # realistic sizes, not just table rows.
         slab = "caf\u00e9 quarterly \u00e9ab sample. " * 400 + "\n\n"

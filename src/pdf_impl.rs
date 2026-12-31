@@ -365,7 +365,7 @@ impl PageKind {
 /// Synced mirrors (keep vocabulary in lockstep on any variant change):
 /// `tors-documents/python/tors_documents/__init__.pyi`,
 /// `python/tors/documents/__init__.pyi`, `docs/api.md`, and
-/// `tools/typing_consumer.py`.
+/// `tests/test_typing_contracts.py`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassifyReason {
@@ -477,7 +477,7 @@ impl ClassifyReason {
 /// Synced mirrors (keep fields in lockstep on any additive change):
 /// `tors-documents/python/tors_documents/__init__.pyi`,
 /// `python/tors/documents/__init__.pyi`, `docs/api.md`, and
-/// `tools/typing_consumer.py`.
+/// `tests/test_typing_contracts.py`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageClassification {

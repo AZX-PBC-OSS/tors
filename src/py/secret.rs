@@ -228,7 +228,7 @@ fn render_char_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::py::counting_alloc::measure_allocations;
+    use crate::counting_alloc::measure_allocations;
 
     fn span(start: usize, end: usize) -> secret_impl::SecretSpan {
         secret_impl::SecretSpan {

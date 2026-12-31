@@ -75,15 +75,15 @@ remain non-optional within the host-only test/bench dependency table.
 | crate | version | license | role |
 |---|---|---|---|
 | pyo3 | 0.30.1 | MIT OR Apache-2.0 | the CPython extension layer (abi3-py310) |
-| unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 17.0.0); HELD at 0.1.25 `--precise` in all four locks: 0.1.26 ships UCD 18.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
+| unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 17.0.0); HELD at 0.1.25 `--precise` in all four locks: 0.1.26 ships UCD 18.0.0's tables, which breaks the parity residual budget until `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
 | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 | UAX #29 extended grapheme cluster, word, and sentence tables (Unicode 18.0.0): the `grapheme_count`/`grapheme_bounds`, `word_bounds`/`word_count` (all three `filter=` modes; `"alphanumeric"` is the crate's own `unicode_words`/`unicode_word_indices` selection), and `sentence_bounds`/`sentence_count` segmenters |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | finalize's and content_hash's SHA-256, the one-shot hashing surface's sha256/sha512 engines and hmac's inner hash (with the rest of the RustCrypto family below), and full canonical-name identity for WebVTT `<v>` speaker deduplication before the stored display field is capped, and `document_images`'s verified per-source SHA-256; enabled by `redaction`, `hashing`, `json`, `normalize`, and `documents`, adding zero new crates |
 | ryu-js *(optional, `json`)* | 1.0.4 | Apache-2.0 OR BSL-1.0 | RFC 8785 (JCS) float serialization (`src/jcs_impl.rs`): ECMA-262 §7.1.12.1 `Number::toString` spellings, which the `ryu` crate's own algorithm does not implement, so the JCS surface adopts boa-dev's ECMAScript port of Ryu; pure Rust, `no_std`, zero required normal dependencies (only an optional `no-panic` cfg dep and dev-only test deps), a safe public `Buffer::format_finite` API (the crate's internals use `unsafe` for the multiply-shift table lookups and pointer writes, the same hot-path core upstream Ryu ships); the Apache-2.0 branch is elected, so `deny.toml`'s allowlist is unchanged (cargo-deny's SPDX expression evaluation verifies exactly that election, the same mechanism that handles memchr's `Unlicense OR MIT`); owned by `json` (part of `full`), so the lean `redaction,utf16` graph and tors-wasm stay free of it |
-| const-hex | 1.20.0 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8` and `merkle_root`); no longer in the random family: `random_hex` char-samples its output since the length-first refactor (see `random_impl.rs`) |
+| const-hex | 1.20.0 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8` and `merkle_root`); no longer in the random family: `random_hex` char-samples its output since the length-first refactor (see `src/random_impl.rs`) |
 | md-5 | 0.11.0 | MIT OR Apache-2.0 | `md5_hex`'s engine (checksum/ETag/legacy-interop only, never security); already resolved in the lock as the documents tree's (pdf_oxide/lopdf) dependency before the hashing surface made it direct, so the direct edge added no new package — the aho-corasick/encoding_rs precedent |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | `sha1_hex`'s engine (checksum/legacy-interop only, never security); default-features off (the digest computation needs none of the crate's std conveniences) |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | `hmac_sha256_hex`'s RFC 2104 HMAC construction over the sha2 engine (the request-signing primitive); default-features off; accepts keys of any length (its `KeyInit::new` cannot fail for HMAC, verified against the vendored source), pulling ctutils/cmov (digest 0.11's constant-time utilities, Apache-2.0 OR MIT) — the lock's only additions from the hashing surface, 4 packages total incl. sha1 and hmac themselves |
-| base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode core (`b64_encode_bytes`'s `STANDARD`, `STANDARD_NO_PAD`, `URL_SAFE`, and `URL_SAFE_NO_PAD` engines; `b64_decode` owns its CPython-parity state machine, and those engines are also the crate-side differential oracle for `strict_padding_bits`'s RFC 4648 §3.5 trailing-bit rule); no longer in the random family — `random_b64url` char-samples its output since the length-first refactor (see `random_impl.rs`); `default-features = false`, `features = ["std"]` only (`simd-unsafe` is NOT enabled — the `general_purpose` engine never invokes the crate's SIMD kernels, so keeping it off avoids shipping unused upstream `unsafe` code) |
+| base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode core (`b64_encode_bytes`'s `STANDARD`, `STANDARD_NO_PAD`, `URL_SAFE`, and `URL_SAFE_NO_PAD` engines; `b64_decode` owns its CPython-parity state machine, and those engines are also the crate-side differential oracle for `strict_padding_bits`'s RFC 4648 §3.5 trailing-bit rule); no longer in the random family: `random_b64url` char-samples its output since the length-first refactor (see `src/random_impl.rs`); `default-features = false`, `features = ["std"]` only (`simd-unsafe` is NOT enabled, because the `general_purpose` engine never invokes the crate's SIMD kernels, so keeping it off avoids shipping unused upstream `unsafe` code) |
 | memchr | 2.8.4 | Unlicense OR MIT | SIMD sentinel scans and `memmem` substring anchor walks (including the `url` rule scanner) |
 | anstyle-parse *(optional, `redaction`)* | 1.0.1 | MIT OR Apache-2.0 | the ECMA-48 (Paul Williams) VT500 transition table behind `strip_controls(strip_ansi=True)`: `src/controls_impl.rs` drives `anstyle_parse::state::state_change` directly and never instantiates the allocating `Parser`, so only the table is linked; `default-features = false` leaves its byte-oriented `utf8parse` decoder out, making it a zero-transitive-dependency leaf in the lean WASM graph |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | SIMD UTF-8 validity scan (`utf8_is_valid`, `decode_auto`'s fast path, and the shared `decode_replace` decoder the native WebVTT/SRT transcript parser reuses); owned by `encoding` and shared by `documents`, adding zero new crates |
@@ -99,7 +99,7 @@ remain non-optional within the host-only test/bench dependency table.
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | the JSON interchange type the validator works over; already in the tree as criterion's transitive, so the direct edge adds no new package (the aho-corasick/encoding_rs precedent) |
 | regex | 1 | MIT OR Apache-2.0 | two consumers: json_repair's single-number extraction grammars (tier-3 prose/currency/percent tokens and the tier-4 separator readings), and `tors.CompiledRegex`'s caller-supplied pattern engine (`src/regex_impl.rs`: the compiled pattern, linear-time searches, the 10 MiB program and 2 MiB DFA-cache ceilings); already in the tree transitively (aho-corasick/memchr elect it via other consumers, and rphonetic's Beider-Morse module makes it a transitive dependency of standalone `phonetic`), so the direct edge adds no new package |
 | jiff | 1.1.1 | MIT OR Unlicense | three consumers: json_repair's date/time normalization engine (`format: date`/`date-time`/`time`), the xlsx structure decoder's calendar authority (civil-date arithmetic and ISO-8601 duration rendering), and the `.msg` engine (`src/msg_impl.rs`: the checked 1601→1970 FILETIME tick subtraction lands in `jiff::Timestamp`, whose range is the representable-window check — why `documents` names `dep:jiff`); default-features off, std only, no TZDB backend: none of the consumers need one, and promoting the already-locked crate to `documents` added no new package |
-| rand | 0.10.5 | MIT OR Apache-2.0 | the random-generation family's unseeded OS entropy source (`rand::rngs::SysRng` — rand_core 0.10's split moved the OsRng handle into rand, renamed SysRng over the `sys_rng` feature, a zero-sized handle over the getrandom crate's syscall): default-features off, `sys_rng` only — none of rand's samplers, distributions, or thread-rng machinery is used (tors owns the u64 stream consumption, Lemire's method, documented in random_impl.rs); already in the lock as the dev tree's transitive, so the direct edge adds no new package (the serde_json precedent) |
+| rand | 0.10.5 | MIT OR Apache-2.0 | the random-generation family's unseeded OS entropy source (`rand::rngs::SysRng`: rand_core 0.10's split moved the OsRng handle into rand, renamed SysRng over the `sys_rng` feature, a zero-sized handle over the getrandom crate's syscall): default-features off, `sys_rng` only, since none of rand's samplers, distributions, or thread-rng machinery is used (tors owns the u64 stream consumption, Lemire's method, documented in `src/random_impl.rs`); already in the lock as the dev tree's transitive, so the direct edge adds no new package (the serde_json precedent) |
 | rand_chacha | 0.10.0 | MIT OR Apache-2.0 | the seeded spelling's deterministic ChaCha20 stream (`ChaCha20Rng::seed_from_u64`, rand_core's PCG32 derivation, re-implemented by the tests' oracle); default-features off (std unneeded); already in the lock as the dev tree's transitive, so no new package; pulls ppv-lite86 (MIT OR Apache-2.0, the SSE2 backend) alongside rand_core |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 | the traits the engine speaks directly (`SeedableRng::seed_from_u64`, `Rng`/`TryRng` for the two fill spellings) and the documented-stable PCG32 seed derivation the seeded pins freeze; no features (the trait surface is core); no new package (already in the tree via rand and rand_chacha) |
 | twox-hash | 2.1.5 | MIT | minhash_signature's XXH64 shingle hash: the frozen-spec algorithm (the digest for a given seed and byte stream is part of the xxHash spec, not the crate's to change), which is exactly the stability the hash half of the signature's determinism contract needs (the other, version-sensitive half is the tokenizer's Unicode tables: UAX #29 segmentation via unicode-segmentation plus the Rust toolchain `std`'s `White_Space` and case-folding tables -- see api.md's determinism boundary note); default-features off with xxhash64+std only, a zero-dependency leaf that way (the crate's defaults pull `rand` for a random-builder API tors never touches); 240M downloads, releases into 2026-08 |
@@ -117,14 +117,14 @@ remain non-optional within the host-only test/bench dependency table.
 | cfb *(optional, `documents`)* | 0.14.0 | MIT | the `.msg` engine's [MS-CFB] compound-file reader (`src/msg_impl.rs`: header/FAT/MiniFAT/directory access behind the guarded open, with per-stream buffers pinned to 8 KiB); already in the lock as anydoc's own CFB reader, so the direct edge adds no new package |
 | crc32fast *(optional, `documents`)* | 1.5.6 | MIT OR Apache-2.0 | the `.msg` RTF decompressor's MS-OXRTFCP CRC-32 verification (the protocol's raw reflected polynomial, seeded and complemented through the crate's `new_with_initial`/`finalize` pair) and `document_images`'s streaming central CRC-32 verification on selected ZIP parts (`src/zip_audit.rs`); already in the lock as flate2's checksum dependency, so the direct edge adds no new package |
 | quick-xml *(optional, `documents`)* | 0.42.0 | MIT OR Apache-2.0 | the macro detector's OOXML metadata walk (`src/documents_impl/macros.rs`), the ODF structure reader's `content.xml`/manifest walk (`src/documents_impl/odf.rs`), and `document_images`'s strict OPC/OOXML placement walks (`src/documents_impl/xml.rs`): parts are streamed with the event reader, which reports a document type declaration and an entity only a DTD could resolve instead of expanding either, and the ODF walk additionally bounds element depth and event count; direct edge requests only `default-features = false` (Cargo feature unification with `office_oxide` and `pdf_oxide` still enables `default`, `serialize`, and `serde` in the `documents` graph); already in both locks as office_oxide's and pdf_oxide's own parser, so the direct edge adds no new package |
-| unicode-properties *(optional, `documents`)* | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode `General_Category` lookup for per-page PDF word-shape mark eligibility (`src/pdf_page_analysis_impl.rs`: `Mn`/`Mc` combining marks across Latin, Cyrillic, Greek, Arabic, Hebrew, and Devanagari); direct edge requests only `default-features = false`, `features = ["general-category"]` (Cargo feature unification with `stringprep` still enables `unicode-properties`'s default `emoji` feature in the `documents` graph), zero dependencies; already in `Cargo.lock` and `tors-documents/Cargo.lock` via `stringprep`, so the direct edge adds no new package to either lockfile |
+| unicode-properties *(optional, `documents`)* | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode `General_Category` lookup for per-page PDF word-shape mark eligibility (`src/pdf_page_analysis_impl/mod.rs`: `Mn`/`Mc` combining marks across Latin, Cyrillic, Greek, Arabic, Hebrew, and Devanagari); direct edge requests only `default-features = false`, `features = ["general-category"]` (Cargo feature unification with `stringprep` still enables `unicode-properties`'s default `emoji` feature in the `documents` graph), zero dependencies; already in `Cargo.lock` and `tors-documents/Cargo.lock` via `stringprep`, so the direct edge adds no new package to either lockfile |
 | criterion *(dev)* | 0.8.2 | Apache-2.0 OR MIT | the benchmark harness |
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
 | uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
-| zip *(dev)* | 9.9.0 | MIT | host-only differential oracle for the ZIP container audit (`src/documents_impl/tests/zip.rs`), comparing `zip_parts` and `local_header` field-for-field against `zip::ZipArchive`; `default-features = false`, `features = ["deflate-flate2-zlib-rs"]`; already locked at 9.9.0 via `anydoc` and `office_oxide`, so this dev edge adds zero new packages |
+| zip *(dev)* | 9.9.0 | MIT | host-only differential oracle for the ZIP container checks, comparing `zip_parts` and `local_header` field-for-field against `zip::ZipArchive`; `default-features = false`, `features = ["deflate-flate2-zlib-rs"]`; already locked at 9.9.0 via `anydoc` and `office_oxide`, so this dev edge adds zero new packages |
 | serde_json *(dev)* | 1.0.157 | MIT OR Apache-2.0 | offline replay of the vendored WPT `base64.json`, `data-urls.json`, and `mime-types.json` fixtures in the HTML `document_images` test lane: lets the `documents`-only test lane parse the fixtures without adding the crate to the `documents` library graph; already locked as the optional `serde_json` dependency, so `--locked` resolves the same existing package |
 | base64 *(dev)* | 0.23.1 | MIT OR Apache-2.0 | the `document_images` bench's data-URL fixture encoder: the documents-only bench compiles without `full`, so this host-only dev edge reuses the already-locked optional `base64` crate instead of hand-rolling an encoder in the bench fixtures; `--locked` resolves the same existing package |
-| proptest *(dev)* | 1.12.0 | MIT OR Apache-2.0 | the model-free redaction property suite (`tests/scrub_properties.rs`): host-only under `[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]` with `default-features = false, features = ["std"]`, so this edge does not pull in the optional fork/timeout/bit-set machinery while `std` supplies the test runner and strategies. `rusty-fork` and `tempfile` stay out of every lock; the root lock's existing `bit-set` entry belongs to `fancy-regex`, not this edge. Proptest was already locked at 1.12.0 as `const-hex`'s optional dependency, so the root dev edge adds no new package and never enters the normal `redaction,utf16` or `tors-wasm` graphs |
+| proptest *(dev)* | 1.12.0 | MIT OR Apache-2.0 | the model-free redaction property suite: host-only under `[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]` with `default-features = false, features = ["std"]`, so this edge does not pull in the optional fork/timeout/bit-set machinery while `std` supplies the test runner and strategies. `rusty-fork` and `tempfile` stay out of every lock; the root lock's existing `bit-set` entry belongs to `fancy-regex`, not this edge. Proptest was already locked at 1.12.0 as `const-hex`'s optional dependency, so the root dev edge adds no new package and never enters the normal `redaction,utf16` or `tors-wasm` graphs |
 
 ### Main-content extractor, URL resolver, and the temporary duplicate parser lane
 
@@ -140,19 +140,17 @@ remain non-optional within the host-only test/bench dependency table.
   2.5.9 through html-to-markdown-rs, so its direct edge adds no package. Neither
   crate needs a new `deny.toml` allowlist entry, and neither reaches the base
   wheel or the WASM graph because both are gated behind `documents`.
-- **Temporary duplicate parser lane:** `legible 0.5.1` pulls a 9-crate
-  duplicate parser lane (`html5ever 0.39.0`, `markup5ever 0.39.0`,
-  `phf 0.13.1`, `phf_codegen 0.13.1`, `phf_generator 0.13.1`,
-  `phf_shared 0.13.1`, `string_cache 0.9.0`, `string_cache_codegen 0.6.1`, and
-  `web_atoms 0.2.6`) alongside this repository's own `html5ever 0.40.1` /
-  `markup5ever 0.40.0` / `phf 0.14.0` / `string_cache 0.11.0` /
-  `web_atoms 0.3.0` lane. Together with `legible 0.5.1` itself, that adds 10
-  lock entries (taking the `--all-features` resolved graph from 360 to 370
-  packages), and `deny.toml` sets `multiple-versions = "warn"` so the ban gate
-  reports the overlap rather than denying it. The duplication is temporary:
-  the lift condition is the next published `legible` release adopting
-  `html5ever 0.40` and lazy output rendering (so it no longer eagerly builds
-  `markdown_content`); re-pin to that release and drop the duplicate lane.
+- **Temporary duplicate parser lane:** `legible 0.5.1` pulls a duplicate
+  parser lane (`html5ever 0.39.0`, `markup5ever 0.39.0`, `phf 0.13.1`,
+  `phf_codegen 0.13.1`, `phf_generator 0.13.1`, `phf_shared 0.13.1`,
+  `string_cache 0.9.0`, `string_cache_codegen 0.6.1`, and `web_atoms 0.2.6`)
+  alongside this repository's own `html5ever 0.40.1` / `markup5ever 0.40.0` /
+  `phf 0.14.0` / `string_cache 0.11.0` / `web_atoms 0.3.0` lane. `deny.toml`
+  sets `multiple-versions = "warn"`, so the ban gate reports the overlap
+  rather than denying it. The lift condition is the next published `legible`
+  release adopting `html5ever 0.40` and lazy output rendering (so it no longer
+  eagerly builds `markdown_content`); re-pin to that release and drop the
+  duplicate lane.
 - **Zero-DOM streaming passes over `html5ever::Tokenizer`:** `html_links`,
   `PreflightState`/`PreflightSink`, and the pre-`legible` `exclude_tags` filter
   drive `html5ever::Tokenizer` directly with a shared indexed
@@ -170,13 +168,6 @@ remain non-optional within the host-only test/bench dependency table.
   before `legible` allocates its DOM. The public `main_content=True` seam is
   deferrable if a reproducible extraction defect appears, without weakening
   the parser gates or falling back to a custom in-tree Readability scorer.
-- **Measured wheel-size impact:** on a clean release build
-  (macOS arm64, thin LTO, codegen-units 1, strip symbols), comparing the
-  pre-change baseline `c5402a21` with the landed feature: the
-  `tors-documents` wheel grew from 14,042,659 to 14,477,351 bytes (+434,692
-  bytes, +3.10%); the stripped `.so` inside the wheel grew from 29,186,768 to
-  30,294,592 bytes (+1,107,824 bytes, +3.80%); the SBOM grew from 381,640 to
-  394,176 bytes (+12,536). The base `tors` wheel and WASM package are unchanged.
 
 ## Maintenance notes
 
@@ -210,10 +201,10 @@ remain non-optional within the host-only test/bench dependency table.
   the strictness layer is the point, not the crate's default) and the
   error-message taxonomy with first-divergent positions (the crate's
   error type exposes none). The boundary itself is pinned from both
-  sides: tests/test_uuid.py's route battery and src/uuid_impl.rs's
-  adoption-boundary tests call the crate directly, so a uuid 1.x grammar
-  change that moved the boundary fails as a boundary move, not a silent
-  acceptance or rejection shift.
+  sides: the route battery and `src/uuid_impl.rs`'s adoption-boundary tests
+  call the crate directly, so a uuid 1.x grammar change that moved the
+  boundary fails as a boundary move, not a silent acceptance or rejection
+  shift.
 - `imagesize` (the single-maintainer risk decision): the crate is MIT,
   zero-normal-dependency, pure safe Rust, and its seven razor-thin raster
   format modules each read only fixed header offsets; the alternative
@@ -223,67 +214,27 @@ remain non-optional within the host-only test/bench dependency table.
   guards (BMP signed height with top-down legality and `i32::MIN`, VP8
   keyframe/chunk-length checks and `& 0x3FFF` masking, and ICO directory-length
   bounds) and boxes both raster and DPI probing
-  behind the private `images.rs` classifier seam so a maintenance stall or
-  upstream change is contained. `data-url`'s upstream MIME parser carries a
+  behind the private `src/documents_impl/images.rs` classifier seam so a
+  maintenance stall or upstream change is contained. `data-url`'s upstream MIME parser carries a
   FIXME; the HTML lane replays the pinned WPT cases offline and never
   promotes a non-`image/*` data URL.
 - `ryu-js` and the JCS emitter: `ryu-js` (boa-dev's port of Ryu) implements
   ECMA-262 section 7.1.12.1 (`Number::toString`) with zero normal
   dependencies, `no_std`, and `Apache-2.0 OR BSL-1.0` (Apache-2.0 branch
-  elected), whereas plain `ryu` and `zmij` use non-ECMAScript float
-  formatting. Full JCS serializer crates were rejected for the emitter
-  itself: `serde_json_canonicalizer` recurses on the call stack and silently
-  rounds integers outside the IEEE 754 safe range; `serde_jcs` inherits Serde
-  recursion and permits lossy integers; and `canon-json` does not match the
-  iterative, fail-closed value-tree contract. `src/jcs_impl.rs` owns the
-  iterative framing while delegating ECMA-262 number formatting to `ryu-js`,
-  SHA-256 streaming to `sha2`, and hex encoding to `const_hex`.
+  elected); plain `ryu` does not implement ECMA-262 number formatting.
+  `src/jcs_impl.rs` owns the iterative, fail-closed value-tree framing while
+  delegating ECMA-262 number formatting to `ryu-js`, SHA-256 streaming to
+  `sha2`, and hex encoding to `const_hex`.
 
 - `url` rule scanner (`src/url_scan_impl.rs`): built directly over `memchr::memmem`
-  and `std::net` with zero added crates. The closest ecosystem autolinker
-  (`linkify 0.12.0`) was evaluated and rejected for redaction use: it drops
-  direct `#fragment` tokens, swallows JSON escape backslashes, accepts empty
-  hosts and `http://[:::]` without scheme filtering, and added roughly 30 KB
-  to the isolated WASM build. The full rationale lives in `src/url_scan_impl.rs`.
-- WebVTT/SRT transcript parser (`src/documents_impl/vtt.rs`): kept native in
-  pure safe Rust over the existing `memchr`, `sha2`, `html_impl`, and
-  `encoding_impl` modules rather than adopting a third-party subtitle crate.
-  Four crates.io candidates were verified against their published manifests and
-  upstream sources:
-  - `subtp 0.2.0` (`MIT OR Apache-2.0`, last published 2024-02-20; `peg`,
-    `thiserror`): covers both WebVTT (including `STYLE`/`REGION`/`NOTE` blocks)
-    and SRT, but takes `&str` only (no BOM or legacy-encoding decoding), leaves
-    cue text verbatim with no W3C WebVTT `<v>` voice/cue-markup/entity
-    tokenizer and no SRT tag/ASS stripping, caps hours to `u8` (with a
-    two-digit PEG rule rejecting 3+ hour digits), fails whole files on a single
-    malformed cue instead of skipping blocks with diagnostics, and enforces no
-    entry, text, or nesting ceilings.
-  - `aspasia 0.2.1` (`0BSD`, last published 2024-06-30; `nom`, `chardetng 0.1`,
-    `encoding_rs`, `encoding_rs_io`, `buildstructor`): parses WebVTT and SRT
-    (plus SSA/ASS) and recognizes `STYLE`/`REGION`/`NOTE` blocks, but drops
-    `NOTE` blocks in `parse_vtt`, leaves WebVTT cue text and `<v>` voices
-    untokenized, strips SRT formatting with naive `delimited('<', take_until(">"), '>')`
-    and `delimited('{', take_until("}"), '}')` parsers (not quote-aware and
-    strips unknown tags and non-ASS braces), pulls a duplicate `chardetng 0.1`
-    alongside this crate's `1.0.0`, and enforces no entry/text/nesting budgets.
-  - `rsubs-lib 0.4.0` (`MIT`, published 2026-10-07; `regex`, `serde`, `time`):
-    actively maintained and covers WebVTT and SRT, but takes `&str` only (UTF-8
-    BOM stripping only, no UTF-16/UTF-32/CP1252 decoding), stores timestamps in
-    `time::Time` (time-of-day, rejecting durations >= 24 hours), discards
-    `NOTE` blocks, leaves cue text raw during parsing (its conversion helpers
-    rely on ad-hoc `<v.*?>` and `<.*?>` regexes rather than W3C cue-markup
-    tokenization or quote-aware SRT tag stripping), panics via `.unwrap()` on
-    empty input, and enforces no resource ceilings.
-  - `webvtt-parser 1.5.0` (`MIT`, published 2026-12-16; `nom`, `nom_locate`):
-    actively maintained but WebVTT-only (no SRT), `&str`-only, does not parse
-    `REGION` or `STYLE` blocks (`style` stays `None`), leaves cue `<v>` voices,
-    markup, and entities raw, rejects inverted cues, and enforces no resource
-    ceilings. (`servo-webvtt 0.9.0`, published 2026-12-10, is also WebVTT-only
-    and licensed `MPL-2.0`, outside `deny.toml`'s permissive-only allowlist.)
-  Reusing the native parser gives one bounded, iterative, O(N) path with
-  shared BOM/legacy decoding, W3C WebVTT voice/entity tokenization, quote-aware
-  SRT compatibility stripping, and `StructureBudget` accounting without adding
-  any new dependency.
+  and `std::net` with zero added crates. The full rationale lives in
+  `src/url_scan_impl.rs`.
+- WebVTT/SRT transcript parser (`src/documents_impl/vtt.rs`): native pure
+  safe Rust over the existing `memchr`, `sha2`, `html_impl`, and
+  `encoding_impl` modules, giving one bounded, iterative O(N) path with shared
+  BOM/legacy decoding, W3C WebVTT voice/entity tokenization, quote-aware SRT
+  compatibility stripping, and `StructureBudget` accounting without adding any
+  dependency.
 
 ## Transitive closure
 
@@ -410,7 +361,7 @@ graph here elects the three. The gate's SPDX evaluation covers them all the
 same.)
 The root manifest's own `proptest` edge is a host-only
 dev-dependency under `[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]`
-for `tests/scrub_properties.rs`, so it never enters the wasm crate's
+for the redaction property suite, so it never enters the wasm crate's
 dependency tree or the lean `redaction,utf16` normal graph; `--locked` resolves
 the same already-locked 1.12.0 package. The npm package itself is
 zero-runtime-dependency TypeScript over that one compiled module

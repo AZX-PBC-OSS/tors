@@ -27,7 +27,7 @@ from hypothesis import strategies as st
 
 import tors
 import tors.aio
-from loop_harness import assert_heartbeat_clean, min_wall_ms
+from loop_harness import assert_grows_linearly, assert_heartbeat_clean
 
 # Arbitrary Unicode for the offset round-trip property: the property must
 # hold for ANY text the pipeline can see (surrogates excluded, never
@@ -383,12 +383,13 @@ class TestScaling:
             srcs = [sentence * 5] * sources
             return tors.grounding_report(text, srcs)
 
-        small_ms = min_wall_ms(run, 25, 1, samples=5)
-        large_ms = min_wall_ms(run, 50, 2, samples=5)
         # 4x the pairs is 2 doublings of work: allowed 3^2 = 9x.
-        assert large_ms < 9.0 * small_ms, (
-            f"{small_ms:.2f}ms -> {large_ms:.2f}ms for 4x the (sentence, source) pairs: "
-            "grounding_report grew superlinear in sentences x sources"
+        assert_grows_linearly(
+            lambda: run(25, 1),
+            lambda: run(50, 2),
+            factor=4,
+            gate=3.0,
+            label="grounding_report sentences x sources",
         )
 
 

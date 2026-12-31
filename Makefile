@@ -213,8 +213,9 @@ lint: check-version
 	uv run --no-sync mkdocs build --strict --site-dir /tmp/tors-docs-site
 	# The typed-surface gate: strict pyright over the pure-Python public
 	# modules (python/tors/_types.py, python/tors/redactor.py), the stubs,
-	# and the consumer scratch (pyrightconfig.json); uvx pins the version
-	# the config is verified against, so the gate is deterministic.
+	# and the executable typing contracts (tests/test_typing_contracts.py,
+	# scoped by pyrightconfig.json); uvx pins the version the config is
+	# verified against, so the gate is deterministic.
 	uvx pyright@1.1.414
 
 # Rust unit tests (extension-module off: it doesn't link libpython) in the

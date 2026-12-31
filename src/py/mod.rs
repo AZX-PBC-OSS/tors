@@ -503,10 +503,6 @@ pub(crate) fn char_span_dicts<'py>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/counting_alloc.rs"]
-mod counting_alloc;
-
-#[cfg(test)]
 pub(crate) fn assert_gil_handoff<T>(operation: impl FnOnce(Python<'_>) -> PyResult<T>) {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::Arc;
@@ -558,8 +554,8 @@ pub(crate) fn assert_gil_handoff<T>(operation: impl FnOnce(Python<'_>) -> PyResu
 
 #[cfg(test)]
 mod tests {
-    use super::counting_alloc::measure_allocations;
     use super::*;
+    use crate::counting_alloc::measure_allocations;
 
     #[test]
     fn chunked_yield_waits_out_the_interval_before_releasing_again() {

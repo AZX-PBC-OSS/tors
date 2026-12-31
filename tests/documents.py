@@ -872,14 +872,15 @@ def generate_pptx_rich() -> bytes:
 
 def generate_pptx_structure() -> bytes:
     """A deck carrying every ``PptxStructure`` pin: a named first slide with
-    a title placeholder (alt text), a body with a bulleted, an auto-numbered,
-    and a hyperlinked paragraph, a group holding a picture (rid + format),
-    and a 3x2 table with a horizontal merge continuation and a rowSpan/vMerge
-    pair; a hidden second slide; speaker notes and a comment (with its
-    author); and a referenced third slide whose part is malformed (the
+    a title placeholder (alt text and a shape link), a body with a bulleted,
+    an auto-numbered, and a hyperlinked paragraph, a group holding a picture
+    (rid + format), and a 3x2 table with a cell link, a horizontal merge
+    continuation, and a rowSpan/vMerge pair; a hidden second slide; speaker
+    notes and an authored comment; and a referenced third slide whose part is malformed (the
     damage and unreadable-part shape)."""
     title = (
-        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1" descr="title alt"/>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1" descr="title alt">'
+        '<a:hlinkClick r:id="" action="ppaction://hlinksldjump"/></p:cNvPr>'
         '<p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/>'
         '<p:txBody><a:bodyPr/><a:p><a:r><a:t>Program Review</a:t></a:r></a:p></p:txBody></p:sp>'
     )
@@ -916,7 +917,8 @@ def generate_pptx_structure() -> bytes:
         '<a:tblGrid><a:gridCol w="100"/><a:gridCol w="100"/>'
         '<a:gridCol w="100"/></a:tblGrid>'
         '<a:tr><a:tc gridSpan="2"><a:txBody><a:bodyPr/>'
-        '<a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc>'
+        '<a:p><a:r><a:rPr><a:hlinkClick r:id="rId1" tooltip="the guide"/></a:rPr>'
+        '<a:t>wide</a:t></a:r></a:p></a:txBody></a:tc>'
         '<a:tc hMerge="1"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc>'
         '<a:tc rowSpan="2"><a:txBody><a:bodyPr/>'
         '<a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'

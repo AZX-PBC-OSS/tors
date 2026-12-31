@@ -147,8 +147,7 @@ format-resolution rules, the error taxonomy, the enums, `PdfClassification`,
 `NeedsOcrError`, `tors.documents.aio`) is the documents section of the
 [API reference](api.md#torsdocuments).
 
-The native docstrings live in `tors-documents/src/lib.rs`, held by the
-documents suites under `tests/` (`test_documents_*.py`, `test_pdf.py`).
+The native docstrings live in `tors-documents/src/lib.rs`.
 
 `PdfDocument` is the reusable handle for a pipeline that reads one PDF more
 than once: `open` pays the scans, parse, unlock, page-tree walk, and page
@@ -562,13 +561,11 @@ per-page vectors—so malformed page trees fail consistently with `ValueError`
 across all sibling surfaces (`pdf_security` still reports locked encrypted
 documents without traversing their encrypted page trees). All detected
 over-depth, over-ceiling, and malformed-tree shapes raise the
-malformed-document `ValueError` on every entry point (pinned in
-`tests/test_documents_pdf_crashes.py`, `tests/test_pdf_prescan_hostility.py`,
-and `tests/test_pdf.py`). The real cap
-belongs upstream (issue yfedoseev/pdf_oxide#1474, fix commit 68da2cf8,
-0.3.79+); the in-repo layers stay as defense-in-depth after it ships, and
-see `SECURITY.md` for coordination status and isolation guidance when
-parsing untrusted PDFs.
+malformed-document `ValueError` on every entry point. The real cap belongs
+upstream (fixed in `pdf_oxide` 0.3.82);
+the in-repo layers stay as defense-in-depth after the dependency moves off
+0.3.78, and see `SECURITY.md` for coordination status and isolation guidance
+when parsing untrusted PDFs.
 
 ## PDF outlines and AcroForm fields
 
@@ -593,9 +590,8 @@ action only.
 
 ```python
 import tors.documents
-from tests.documents import generate_pdf_outline_guide  # run from the repository root
 
-items = tors.documents.pdf_outlines(data=generate_pdf_outline_guide())
+items = tors.documents.pdf_outlines("outlines.pdf")
 [(item.level, item.parent, item.title, item.page_index) for item in items]
 # [(0, None, 'Overview', 0), (1, 0, 'Install', 1), (2, 1, 'Web manual', None), (0, None, 'Appendix', 1)]
 ```
@@ -639,9 +635,8 @@ and Pushbutton bits fail closed with `ValueError`.
 
 ```python
 import tors.documents
-from tests.documents import generate_pdf_form_survey  # run from the repository root
 
-fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
+fields = tors.documents.pdf_form_fields("form.pdf")
 [(field.name, field.field_type, field.value) for field in fields]
 # [('applicant.name', 'text', 'Ada Lovelace'),
 #  ('applicant.agree', 'checkbox', True),
@@ -649,7 +644,7 @@ fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
 #  ('applicant.contact', 'radio', 'email'),
 #  ('applicant.signature', 'signature', True)]
 repr(fields[0])
-# PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)
+# 'PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)'
 ```
 
 `PdfFormField.__repr__` never prints `value` or `tooltip` (form values can
@@ -722,11 +717,7 @@ reader, and WebVTT/SRT transcript parser are routed per format family:
 head-to-head measurement for the third-party families, while the crate's own
 bounded readers serve `.msg` (no third-party engine in the tree reads
 MS-OXMSG), ODF structure, and native WebVTT/SRT transcripts. The full
-comparison lives in the `documents_impl` crate docs; the suites pinning it are
-`tests/test_documents_engines.py` (the conversion matrix),
-`tests/test_documents_pdf_surfaces.py` (the PDF-only family's backend lanes),
-`tests/test_documents_msg.py` (the `.msg` row), and
-`tests/test_documents_vtt.py` (the transcript row).
+comparison lives in the `documents_impl` crate docs.
 `backend="auto"` is the measured-best lane; a forced backend raises on a format
 its engine cannot read, never a silent fallback:
 
@@ -804,16 +795,13 @@ and conversion contract is in [WebVTT and SRT transcripts](#webvtt-and-srt-trans
 below. See [Outlook messages](#outlook-messages-msg) below for the message
 lane's scope and bounds.
 
-Every probe-able cell above was verified against the committed fixtures in
-`tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
-`ppsx` fixtures are [Content_Types].xml rewrites of the base generators,
-converted byte-identically to their bases and pinned as such). The legacy
-`doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
-in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
-the crate-side tests (`src/documents_impl/tests/geometry.rs`) and the Python suite
-(`tests/test_documents_page_layout.py`). The `.msg` row's conversions and refusals
-run against the suite's deterministic CFB v3 message builder in
-`tests/documents.py`, since no Outlook-authored sample is committed.
+The OOXML alias containers (`docm`/`xlsm`/`ppsx`) share their base formats'
+package structure. When an alias differs from its base only in the
+`[Content_Types].xml` declaration, conversion is byte-identical; macro parts
+and other additional package content remain significant. The legacy
+`doc`/`xls`/`ppt` formats are read through the same OLE lane, and the `.msg`
+row's conversions and refusals cover the message envelope, body parts, and
+attachment metadata.
 
 ## Outlook messages (.msg)
 
@@ -910,13 +898,9 @@ their `tors.documents.aio` twins, the same `asyncio.to_thread` discipline as
 every other document call.
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_msg_structure
-
-fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+fmt, markdown = tors.documents.to_markdown("message.msg")
 # (Format.MSG, "# Quarterly & <numbers> é\n\n**From:** Alice & Bob
 #  <alice@example.com>\n\n...")
 ```
@@ -2454,16 +2438,8 @@ official pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat
 gap 23.6 ms on a 9-page document, growing with document size), so this
 payload calls the crate's Rust API directly under `py.detach` instead.
 
-The bands are pinned by the heartbeat-granularity gates in
-`tests/test_documents_engines.py`, `tests/test_documents_html_main_content.py`,
-`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-`tests/test_documents_structure.py`, `tests/test_pdf.py`, and
-`tests/test_gil_release.py` (`timing`-lane
-marked; CI's matrix legs deselect the lane, one 3.12 leg runs it), alongside
-the 8-thread byte-identical concurrency gates in
-`tests/test_documents_engines.py`, `tests/test_documents_html.py`,
-`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-and `tests/test_pdf.py`.
+These input-scaling document functions use this detached native-pass model,
+and concurrent conversions from eight threads return byte-identical results.
 
 `asyncio.to_thread` is uncancellable mid-pass (the aio docstrings carry this
 too): a `wait_for` timeout returns control while the thread runs the

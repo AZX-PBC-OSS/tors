@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 import tors
 
@@ -24,8 +25,13 @@ CORPUS_DIR = Path(__file__).parent / "contracts" / "redaction"
 SCHEMA_PATH = CORPUS_DIR / "schema.json"
 
 
+def _schema_domains(schema: dict[str, Any]) -> list[str]:
+    return list(schema["properties"]["domain"]["enum"])
+
+
 def _load_documents(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    expected = {"schema.json"} | {f"{domain}.json" for domain in schema["domains"]}
+    domains = _schema_domains(schema)
+    expected = {"schema.json"} | {f"{domain}.json" for domain in domains}
     actual = {path.name for path in CORPUS_DIR.glob("*.json") if path.is_file()}
     if actual != expected:
         missing = sorted(expected - actual)
@@ -34,7 +40,7 @@ def _load_documents(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
             f"corpus files do not match schema files: missing {missing}, orphan {orphan}"
         )
     documents: dict[str, dict[str, Any]] = {}
-    for domain in schema["domains"]:
+    for domain in domains:
         path = CORPUS_DIR / f"{domain}.json"
         documents[domain] = json.loads(path.read_text(encoding="utf-8"))
     return documents
@@ -44,331 +50,79 @@ SCHEMA = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 DOCUMENTS = _load_documents(SCHEMA)
 
 
-def _expect_fields(
-    value: dict[str, Any], required: list[str], optional: list[str], context: str
+def _splice(value: str) -> str:
+    return value.replace("%%", "")
+
+
+def _format_schema_error(domain: str, error: Any) -> str:
+    path = "/".join(str(part) for part in error.absolute_path)
+    location = f"{domain}/{path}" if path else domain
+    return f"{location}: {error.message}"
+
+
+def _validate_document(
+    validator: Draft202012Validator, domain: str, document: Any
 ) -> None:
-    allowed = set(required) | set(optional)
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise ValueError(f"{context} has unknown fields: {unknown}")
-    missing = sorted(set(required) - set(value))
-    if missing:
-        raise ValueError(f"{context} is missing required fields: {missing}")
-
-
-def _validate_spans(value: Any, span_fields: list[str], context: str) -> None:
-    if not isinstance(value, list):
-        raise ValueError(f"{context} expected_spans must be a list")
-    for index, span in enumerate(value):
-        if not isinstance(span, dict):
-            raise ValueError(f"{context} span {index} must be an object")
-        _expect_fields(span, span_fields, [], f"{context} span {index}")
-        for key in ("start", "end"):
-            if not isinstance(span[key], int) or isinstance(span[key], bool) or span[key] < 0:
-                raise ValueError(f"{context} span {index} {key} must be a non-negative integer")
-        for key in ("rule", "label"):
-            if not isinstance(span[key], str) or not span[key]:
-                raise ValueError(f"{context} span {index} {key} must be a non-empty string")
-
-
-def _validate_report_counts(value: Any, context: str) -> None:
-    if not isinstance(value, dict):
-        raise ValueError(f"{context} must be an object")
-    for name, count in value.items():
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"{context} keys must be non-empty strings")
-        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-            raise ValueError(f"{context} {name!r} must be a non-negative integer")
-
-
-def _validate_report_spans(
-    value: Any, span_fields: list[str], redactor: bool, context: str
-) -> None:
-    if not isinstance(value, list):
-        raise ValueError(f"{context} must be a list")
-    for index, span in enumerate(value):
-        if not isinstance(span, dict):
-            raise ValueError(f"{context} span {index} must be an object")
-        _expect_fields(span, span_fields, [], f"{context} span {index}")
-        for key in ("start", "end"):
-            if not isinstance(span[key], int) or isinstance(span[key], bool) or span[key] < 0:
-                raise ValueError(
-                    f"{context} span {index} {key} must be a non-negative integer"
-                )
-        if redactor:
-            for key in ("rule", "label"):
-                if not isinstance(span[key], str) or not span[key]:
-                    raise ValueError(
-                        f"{context} span {index} {key} must be a non-empty string"
-                    )
-        elif not isinstance(span["type"], str) or not span["type"]:
-            raise ValueError(f"{context} span {index} type must be a non-empty string")
-        if not isinstance(span["slice"], str) or not span["slice"].replace("%%", ""):
-            raise ValueError(f"{context} span {index} slice must be a non-empty string")
-
-
-def _validate_spec(case: dict[str, Any], schema: dict[str, Any], context: str) -> None:
-    operation = case["operation"]
-    spec = case["spec"]
-    if operation in ("scrub_log_text", "scrub_secrets"):
-        if isinstance(spec, str):
-            if not spec:
-                raise ValueError(f"{context} string spec must be non-empty")
-            return
-        if not isinstance(spec, list) or not all(isinstance(item, str) and item for item in spec):
-            raise ValueError(f"{context} spec must be a preset name or a list of rule names")
-        return
-    if operation == "scrub_pii":
-        if not isinstance(spec, dict):
-            raise ValueError(f"{context} pii spec must be an object")
-        pii_fields = schema["pii_spec_fields"]
-        _expect_fields(
-            spec,
-            ["rules"],
-            [field for field in pii_fields if field != "rules"],
-            f"{context} pii spec",
+    errors = sorted(
+        validator.iter_errors(document),
+        key=lambda error: ([str(part) for part in error.absolute_path], error.message),
+    )
+    if errors:
+        details = "; ".join(
+            _format_schema_error(domain, error) for error in errors
         )
-        if not isinstance(spec["rules"], list) or not all(
-            isinstance(item, str) and item for item in spec["rules"]
-        ):
-            raise ValueError(f"{context} pii spec rules must be a list of names")
-        if "families" in spec and (
-            not isinstance(spec["families"], list)
-            or not all(isinstance(item, str) and item for item in spec["families"])
-        ):
-            raise ValueError(f"{context} pii spec families must be a list of names")
-        return
-    if operation == "redactor":
-        if not isinstance(spec, list):
-            raise ValueError(f"{context} redactor spec must be a list of rules")
-        for index, rule in enumerate(spec):
-            if not isinstance(rule, dict):
-                raise ValueError(f"{context} rule {index} must be an object")
-            _expect_fields(
-                rule,
-                ["kind", "name"],
-                [
-                    field
-                    for field in schema["redactor_rule_fields"]
-                    if field not in ("kind", "name")
-                ],
-                f"{context} rule {index}",
-            )
-            for key in ("kind", "name"):
-                if not isinstance(rule[key], str) or not rule[key]:
-                    raise ValueError(f"{context} rule {index} {key} must be a non-empty string")
-        return
-    if operation == "key_matcher":
-        if not isinstance(spec, dict):
-            raise ValueError(f"{context} key_matcher spec must be an object")
-        _expect_fields(
-            spec,
-            ["keys"],
-            [field for field in schema["key_matcher_spec_fields"] if field != "keys"],
-            f"{context} key_matcher spec",
+        raise ValueError(
+            f"{domain} corpus document violates the shared schema: {details}"
         )
-        if not isinstance(spec["keys"], list) or not all(
-            isinstance(item, str) and item for item in spec["keys"]
-        ):
-            raise ValueError(f"{context} key_matcher keys must be a list of names")
-        return
-    raise ValueError(f"{context} has unknown operation {operation!r}")
 
 
 def validate_corpus(
     schema: dict[str, Any], documents: dict[str, dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """We return every validated case and reject any corpus shape drift."""
-    if schema.get("schema_version") != 1:
-        raise ValueError("schema_version must be 1")
-    domains = schema["domains"]
+    """We validate every document against the shared schema and return every case."""
+    validator = Draft202012Validator(schema)
+    domains = _schema_domains(schema)
     if set(documents) != set(domains):
         raise ValueError(
             f"corpus domains {sorted(documents)} do not match schema domains {sorted(domains)}"
         )
-    supported_surfaces = schema["surfaces"]
-    file_required = schema["file_fields"]["required"]
-    file_optional = schema["file_fields"]["optional"]
-    case_required = schema["case_fields"]["required"]
-    case_optional = schema["case_fields"]["optional"]
-    error_kinds = schema["error_kinds"]
-    fold_modes = schema["fold_modes"]
-    span_fields = schema["span_fields"]
-    report_fields = schema["report_fields"]
-    report_typed_span_fields = schema["report_typed_span_fields"]
-    report_redactor_span_fields = schema["report_redactor_span_fields"]
     seen_ids: set[str] = set()
     cases: list[dict[str, Any]] = []
-    for domain, document in documents.items():
-        if not isinstance(document, dict):
-            raise ValueError(f"{domain} document must be an object")
-        _expect_fields(document, file_required, file_optional, domain)
-        if not isinstance(document["comment"], str) or not document["comment"]:
-            raise ValueError(f"{domain} comment must be a non-empty string")
-        if document["schema_version"] != schema["schema_version"]:
-            raise ValueError(f"{domain} schema_version does not match the schema")
+    for domain in domains:
+        document = documents[domain]
+        _validate_document(validator, domain, document)
         if document["domain"] != domain:
             raise ValueError(f"{domain} document declares domain {document['domain']!r}")
-        if not isinstance(document["reserved_ids"], list) or not all(
-            isinstance(item, str) and item for item in document["reserved_ids"]
-        ):
-            raise ValueError(f"{domain} reserved_ids must be a list of non-empty strings")
-        reserved = document["reserved_ids"]
-        for reserved_id in reserved:
+        for reserved_id in document["reserved_ids"]:
             if reserved_id in seen_ids:
                 raise ValueError(f"duplicate reserved or case id {reserved_id!r}")
             seen_ids.add(reserved_id)
-        if not isinstance(document["cases"], list):
-            raise ValueError(f"{domain} cases must be a list")
         for case in document["cases"]:
-            if not isinstance(case, dict):
-                raise ValueError(f"{domain} case must be an object")
-            context = f"{domain} case {case.get('id', '<unnamed>')!r}"
-            _expect_fields(case, case_required, case_optional, context)
-            if not isinstance(case["id"], str) or not case["id"]:
-                raise ValueError(f"{context} id must be a non-empty string")
-            if case["id"] in seen_ids:
-                raise ValueError(f"duplicate reserved or case id {case['id']!r}")
-            seen_ids.add(case["id"])
-            if case["domain"] != domain:
-                raise ValueError(f"{context} domain {case['domain']!r} does not match {domain!r}")
-            operation = case["operation"]
-            if operation not in domains[domain]:
-                raise ValueError(f"{context} operation {operation!r} is not allowed in {domain}")
-            if operation not in schema["operations"]:
-                raise ValueError(f"{context} has unknown operation {operation!r}")
-            operation_schema = schema["operations"][operation]
-            _validate_spec(case, schema, context)
-            if not isinstance(case["input"], str):
-                raise ValueError(f"{context} input must be a string")
-            if not isinstance(case["options"], dict):
-                raise ValueError(f"{context} options must be an object")
-            allowed_options = set(operation_schema["options"])
-            unknown_options = sorted(set(case["options"]) - allowed_options)
-            if unknown_options:
-                raise ValueError(f"{context} has unknown options: {unknown_options}")
-            missing_options = sorted(
-                set(operation_schema["required_options"]) - set(case["options"])
-            )
-            if missing_options:
-                raise ValueError(f"{context} is missing required options: {missing_options}")
-            if "fold_mode" in case["options"]:
-                fold_mode = case["options"]["fold_mode"]
-                if not isinstance(fold_mode, str) or not fold_mode:
-                    raise ValueError(f"{context} fold_mode must be a non-empty string")
-                if fold_mode not in fold_modes:
-                    raise ValueError(f"{context} unknown fold_mode {fold_mode!r}")
-                if "expected_spans" in case:
-                    raise ValueError(f"{context} fold_mode cannot be combined with expected_spans")
+            case_id = case["id"]
+            if case_id in seen_ids:
+                raise ValueError(f"duplicate reserved or case id {case_id!r}")
+            seen_ids.add(case_id)
+            context = f"{domain} case {case_id!r}"
             for field in ("must_not_contain", "must_preserve"):
-                if not isinstance(case[field], list) or not all(
-                    isinstance(item, str) and item.replace("%%", "") for item in case[field]
-                ):
-                    raise ValueError(f"{context} {field} must be a list of non-empty strings")
-            surfaces = case["surfaces"]
-            if not isinstance(surfaces, list) or not surfaces:
-                raise ValueError(f"{context} surfaces must be a non-empty list")
-            if len(set(surfaces)) != len(surfaces):
-                raise ValueError(f"{context} surfaces contains duplicates")
-            unknown_surfaces = sorted(set(surfaces) - set(supported_surfaces))
-            if unknown_surfaces:
-                raise ValueError(f"{context} has unsupported surfaces: {unknown_surfaces}")
-
-            expectation = operation_schema["expectation"]
-            if expectation == "text_or_error":
-                has_text = "expected_text" in case
-                has_error = "expected_error_kind" in case
-                if has_text == has_error:
-                    raise ValueError(
-                        f"{context} needs exactly one of expected_text and expected_error_kind"
-                    )
-                if has_text:
-                    if not isinstance(case["expected_text"], str):
-                        raise ValueError(f"{context} expected_text must be a string")
-                    if "expected_spans" in case:
-                        if operation != "redactor":
-                            raise ValueError(
-                                f"{context} expected_spans requires the redactor operation"
-                            )
-                        _validate_spans(case["expected_spans"], span_fields, context)
-                    if "refusal_code" in case:
-                        raise ValueError(f"{context} refusal_code needs an error expectation")
-                else:
-                    if case["expected_error_kind"] not in error_kinds:
+                for needle in case[field]:
+                    if not _splice(needle):
                         raise ValueError(
-                            f"{context} unknown expected_error_kind "
-                            f"{case['expected_error_kind']!r}"
+                            f"{context} {field} entries must be non-empty after splicing"
                         )
-                    if "refusal_code" in case and (
-                        not isinstance(case["refusal_code"], str) or not case["refusal_code"]
-                    ):
-                        raise ValueError(f"{context} refusal_code must be a non-empty string")
-                    if "expected_spans" in case:
-                        raise ValueError(f"{context} expected_spans needs an expected_text")
-                if "expected_match" in case or "expected_sensitive" in case:
-                    raise ValueError(f"{context} key matcher expectations need key_matcher")
-            elif expectation == "match_and_sensitive":
-                if "expected_match" not in case or not (
-                    case["expected_match"] is None or isinstance(case["expected_match"], str)
-                ):
-                    raise ValueError(f"{context} expected_match must be a string or null")
-                if not isinstance(case.get("expected_sensitive"), bool):
-                    raise ValueError(f"{context} expected_sensitive must be a boolean")
-                for field in (
-                    "expected_text",
-                    "expected_error_kind",
-                    "expected_spans",
-                    "expected_report",
-                    "refusal_code",
-                ):
-                    if field in case:
-                        raise ValueError(f"{context} {field} is not valid for key_matcher")
-            else:
-                raise ValueError(f"{context} has unknown expectation mode {expectation!r}")
-            if "expected_report" in case:
-                if "expected_text" not in case:
-                    raise ValueError(f"{context} expected_report needs an expected_text")
-                allowed_report_fields = report_fields.get(operation)
-                if allowed_report_fields is None:
-                    raise ValueError(
-                        f"{context} expected_report is not valid for {operation!r}"
-                    )
-                report = case["expected_report"]
-                if not isinstance(report, dict):
-                    raise ValueError(f"{context} expected_report must be an object")
-                if not report:
-                    raise ValueError(f"{context} expected_report must not be empty")
-                _expect_fields(
-                    report, [], allowed_report_fields, f"{context} expected_report"
-                )
-                for field in ("redacted", "skipped", "counts"):
-                    if field in report:
-                        _validate_report_counts(
-                            report[field], f"{context} expected_report {field}"
-                        )
-                redactor_report = operation == "redactor"
-                report_span_fields = (
-                    report_redactor_span_fields
-                    if redactor_report
-                    else report_typed_span_fields
-                )
+            report = case.get("expected_report")
+            if report is not None:
                 for field in ("spans", "folded_spans"):
-                    if field in report:
-                        _validate_report_spans(
-                            report[field],
-                            report_span_fields,
-                            redactor_report,
-                            f"{context} expected_report {field}",
-                        )
+                    for index, span in enumerate(report.get(field, [])):
+                        if not _splice(span["slice"]):
+                            raise ValueError(
+                                f"{context} expected_report {field} span {index} "
+                                "slice must be non-empty after splicing"
+                            )
             cases.append(case)
     return cases
 
 
 CASES = [case for case in validate_corpus(SCHEMA, DOCUMENTS) if "python" in case["surfaces"]]
-
-
-def _splice(value: str) -> str:
-    return value.replace("%%", "")
 
 
 def _assert_text_case(case: dict[str, Any], output: str) -> None:
@@ -413,6 +167,11 @@ def _assert_error_case(case: dict[str, Any], error: BaseException) -> None:
         assert spliced not in message, f"{case['id']}: {spliced!r} leaked into the error message"
 
 
+def test_shared_schema_is_valid_draft_2020_12() -> None:
+    assert SCHEMA["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    Draft202012Validator.check_schema(SCHEMA)
+
+
 def test_every_corpus_file_validates_against_the_shared_schema() -> None:
     all_cases = validate_corpus(SCHEMA, DOCUMENTS)
     assert all_cases
@@ -437,17 +196,17 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         (
             "unknown-top-level-field",
             lambda docs: docs["headers"].update({"extra": True}),
-            "unknown fields",
+            "extra",
         ),
         (
             "unknown-case-field",
             lambda docs: docs["headers"]["cases"][0].update({"unexpected": "x"}),
-            "unknown fields",
+            "unexpected",
         ),
         (
             "missing-required-field",
             lambda docs: docs["headers"]["cases"][0].pop("input"),
-            "missing required fields",
+            "input",
         ),
         (
             "unknown-domain-operation",
@@ -480,12 +239,12 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         (
             "unsupported-surface",
             lambda docs: docs["headers"]["cases"][0]["surfaces"].append("ruby"),
-            "unsupported surfaces",
+            "surfaces",
         ),
         (
             "unknown-option",
             lambda docs: docs["headers"]["cases"][0]["options"].update({"cap": 1}),
-            "unknown options",
+            "cap",
         ),
         (
             "unknown-fold-mode",
@@ -514,7 +273,7 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         (
             "empty-preservation-needle",
             lambda docs: docs["headers"]["cases"][0].update({"must_preserve": [""]}),
-            "non-empty",
+            "must_preserve",
         ),
         (
             "spliced-empty-preservation-needle",
@@ -522,21 +281,28 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
             "non-empty",
         ),
         (
+            "spliced-empty-report-slice",
+            lambda docs: docs["pii"]["cases"][-1]["expected_report"]["spans"][0].update(
+                {"slice": "%%"}
+            ),
+            "non-empty",
+        ),
+        (
             "spans-on-standalone-case",
             lambda docs: docs["headers"]["cases"][0].update({"expected_spans": []}),
-            "redactor",
+            "expected_spans",
         ),
         (
             "missing-secret-salt",
             lambda docs: docs["secrets"]["cases"][0]["options"].pop("salt"),
-            "required options",
+            "salt",
         ),
         (
             "conflicting-expectations",
             lambda docs: docs["headers"]["cases"][0].update(
                 {"expected_error_kind": "input_limit_exceeded"}
             ),
-            "exactly one",
+            "expected_error_kind",
         ),
     ],
     ids=[
@@ -555,6 +321,7 @@ def _mutated_document(mutate: Any) -> dict[str, dict[str, Any]]:
         "fold-mode-with-expected-spans",
         "empty-preservation-needle",
         "spliced-empty-preservation-needle",
+        "spliced-empty-report-slice",
         "spans-on-standalone-case",
         "missing-secret-salt",
         "conflicting-expectations",
@@ -565,14 +332,6 @@ def test_schema_validator_rejects_corpus_drift(
 ) -> None:
     with pytest.raises(ValueError, match=expected):
         validate_corpus(SCHEMA, _mutated_document(mutate))
-
-
-def test_schema_validator_rejects_unknown_expectation_mode() -> None:
-    schema = copy.deepcopy(SCHEMA)
-    schema["operations"]["key_matcher"]["expectation"] = "unknown"
-
-    with pytest.raises(ValueError, match="unknown expectation mode"):
-        validate_corpus(schema, DOCUMENTS)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["id"])

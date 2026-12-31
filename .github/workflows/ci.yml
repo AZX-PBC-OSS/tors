@@ -278,13 +278,15 @@ jobs:
       - name: Pyright
         # The typed-surface gate: strict checking over the pure-Python public
         # modules (python/tors/_types.py and python/tors/redactor.py), the
-        # stubs, and the consumer scratch (pyrightconfig.json owns the scope).
+        # stubs, and the executable typing contracts
+        # (tests/test_typing_contracts.py; pyrightconfig.json owns the scope).
         # _types.py is the single declaration source for the public type aliases
         # and TypedDicts re-exported by both __init__.py and __init__.pyi, and
         # redactor.py ships the pure-Python Rule/Seg/Replace builders directly.
-        # Extension-bound companions (__init__.py and aio.py) and the test suite
-        # remain out of scope. uvx pins the version the config is verified
-        # against (1.1.414), so the gate is deterministic; --no-install-project
+        # Extension-bound companions (__init__.py and aio.py) and the rest of
+        # the test suite remain out of scope. uvx pins the version the config
+        # is verified against (1.1.414), so the gate is deterministic;
+        # --no-install-project
         # means `import tors` resolves through the stubs via pyrightconfig's
         # extraPaths (the checker never executes the wheel, so the maturin build
         # stays the test job's business).

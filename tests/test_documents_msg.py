@@ -1415,14 +1415,14 @@ def test_to_markdown_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity()
     """The whole read+parse+render pass runs under ``py.detach``: a
     ``to_thread`` wrap keeps a 10 ms heartbeat alive through a real
     message conversion."""
-    from test_gil_release import _assert_loop_stays_responsive
+    from loop_harness import assert_loop_stays_responsive
 
     raw = _heartbeat_message()
 
     def op() -> None:
         to_markdown(data=raw)
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing
@@ -1430,11 +1430,11 @@ def test_document_structure_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     """The metadata walk (recipients, attachments, every value stream) runs
     under the same detach, so a structure-dense message cannot hold the
     loop for its whole parse."""
-    from test_gil_release import _assert_loop_stays_responsive
+    from loop_harness import assert_loop_stays_responsive
 
     raw = _dense_structure_message()
 
     def op() -> None:
         document_structure(data=raw)
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))

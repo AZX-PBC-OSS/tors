@@ -1560,7 +1560,11 @@ mod tests {
         let mut p = Parser::new("1-1-1-", false, None);
         p.ctx_push(Ctx::ObjectValue);
         assert_eq!(p.parse_number(), Ok(s("1-1-1")));
-        assert_eq!(p.index, 5, "the popped '-' is back under the cursor");
+        assert_eq!(
+            p.cur(),
+            Some('-'),
+            "the popped '-' is back under the cursor"
+        );
     }
 
     #[test]
@@ -1591,7 +1595,7 @@ mod tests {
         let mut p = Parser::new("1,2", false, None);
         p.ctx_push(Ctx::Array);
         assert_eq!(p.parse_number(), Ok(Value::Int(1)));
-        assert_eq!(p.index, 1, "the comma is back under the cursor");
+        assert_eq!(p.cur(), Some(','), "the comma is back under the cursor");
         // An alphabetic tail rewinds to the run's START and reparses as a
         // string, the consumed-but-unpushed underscores included.
         let mut p = Parser::new("12_abc", false, None);
@@ -2001,9 +2005,10 @@ mod tests {
             err.starts_with(DEADLINE_TAG),
             "expected deadline abort, got: {err:?}"
         );
-        assert!(
-            parser.index < raw.len() - 1,
-            "the scan reached its end before observing the deadline"
+        assert_eq!(
+            parser.cur(),
+            Some(' '),
+            "the scan reached the value before observing the deadline"
         );
     }
 

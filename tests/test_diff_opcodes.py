@@ -84,14 +84,13 @@ from __future__ import annotations
 
 import difflib
 import re
-import time
-from collections.abc import Callable
 
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import tors
+from loop_harness import min_thread_cpu_ms
 from reference import (
     assert_opcodes_are_valid,
     diff_pair_char_shuffled,
@@ -100,12 +99,12 @@ from reference import (
 
 _MIB = 1024 * 1024
 
-# The wall race's tolerance margin: tors's measured ratio at 256 KiB is ~0.001,
+# The CPU race's tolerance margin: tors's measured ratio at 256 KiB is ~0.001,
 # so 0.25 leaves ~250x headroom; the assertion pins the quadratic-vs-native
 # relationship, not a close race. difflib is sampled once (at ~2.9 s per call,
 # extra samples are pure suite time; noise only ever adds time, so a single
 # sample is conservative for the ratio's denominator).
-_DIFF_WALL_MARGIN = 0.25
+_DIFF_CPU_MARGIN = 0.25
 
 # The 1 MiB absolute band: measured 2.0 ms, ceiling 40 ms (~20x margin; the
 # same derivation shape as the grapheme_count band: a linear-ish native pass
@@ -513,58 +512,44 @@ def test_opcodes_reconstruct_both_sides_over_arbitrary_pairs(a: str, b: str) -> 
     assert_opcodes_are_valid(a, b, tors.diff_opcodes(a, b))
 
 
-# --- Wall cells --------------------------------------------------------------------
-
-
-def _min_wall_ms(op: Callable[[], object], samples: int = 3, warmup: int = 1) -> float:
-    """Min-of-``samples`` wall after ``warmup`` runs (the suite's shared
-    methodology; ``samples``/``warmup`` are per-call here because the difflib
-    side of a race costs seconds per sample)."""
-    for _ in range(warmup):
-        op()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.perf_counter()
-        op()
-        best = min(best, time.perf_counter() - started)
-    return best * 1000.0
+# --- CPU cells ---------------------------------------------------------------------
 
 
 @pytest.mark.timing
 def test_diff_opcodes_beats_difflib_on_the_mutated_prose_corpus_at_256kib() -> None:
-    """The wall race, at the size where difflib takes seconds: the six-edit
+    """The CPU race, at the size where difflib takes seconds: the six-edit
     mutated-line corpus at 256 KiB. difflib's character-level matcher is
     quadratic in the region between the first and last edit (the scattered
     edits make that region nearly the whole corpus), while tors runs the Myers
     pass natively. Measured on the dev box (ambient load 6.0): tors 3.9 ms
     (min-of-3 after warm-up) vs difflib 3,059 ms (single sample, ~3 s per call;
-    see ``_DIFF_WALL_MARGIN`` for why one sample), ratio 0.0013 against
+    see ``_DIFF_CPU_MARGIN`` for why one sample), ratio 0.0013 against
     the 0.25 margin."""
     a, b = diff_pair_near_identical(256 * 1024)
-    tors_ms = _min_wall_ms(lambda: tors.diff_opcodes(a, b))
-    difflib_ms = _min_wall_ms(
+    tors_ms = min_thread_cpu_ms(lambda: tors.diff_opcodes(a, b))
+    difflib_ms = min_thread_cpu_ms(
         lambda: difflib.SequenceMatcher(None, a, b).get_opcodes(), samples=1, warmup=0
     )
-    assert tors_ms < _DIFF_WALL_MARGIN * difflib_ms, (
-        f"256 KiB mutated prose: tors {tors_ms:.1f}ms vs difflib {difflib_ms:.0f}ms "
-        f"(ratio {tors_ms / difflib_ms:.4f}): the native pass lost more than the "
-        "tolerance margin to the quadratic stdlib matcher"
+    assert tors_ms < _DIFF_CPU_MARGIN * difflib_ms, (
+        f"256 KiB mutated prose: tors {tors_ms:.1f}ms of CPU vs difflib "
+        f"{difflib_ms:.0f}ms (ratio {tors_ms / difflib_ms:.4f}): the native pass "
+        "lost more than the tolerance margin to the quadratic stdlib matcher"
     )
 
 
 @pytest.mark.timing
-def test_diff_opcodes_absolute_wall_band_holds_at_1mib() -> None:
+def test_diff_opcodes_absolute_cpu_band_holds_at_1mib() -> None:
     """The 1 MiB cell: an absolute band, not a race: difflib measured 59,001 ms
     (one call, ambient load 5.6) on this corpus shape, and re-running a
     minute-long stdlib call per suite run (minutes on a 2-vCPU CI runner) is
     exactly the large-size difflib discipline this suite keeps; the asserted
-    race lives at 256 KiB above, and this cell pins that tors's own wall stays
+    race lives at 256 KiB above, and this cell pins that tors's own CPU stays
     in its native band as the corpus grows 4x. Measured 2.0 ms (ambient load
     5.6-6.0) against the 40 ms ceiling (~20x margin)."""
     a, b = diff_pair_near_identical(1 * _MIB)
-    tors_ms = _min_wall_ms(lambda: tors.diff_opcodes(a, b))
+    tors_ms = min_thread_cpu_ms(lambda: tors.diff_opcodes(a, b))
     assert tors_ms < _DIFF_1MIB_CEILING_MS, (
-        f"1 MiB mutated prose: tors took {tors_ms:.1f}ms, outside the absolute "
+        f"1 MiB mutated prose: tors took {tors_ms:.1f}ms of CPU, outside the absolute "
         f"band (measured ~3.4ms, ceiling {_DIFF_1MIB_CEILING_MS:.0f}ms with ~12x "
         "margin); the native diff pass regressed"
     )

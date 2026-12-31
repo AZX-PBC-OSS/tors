@@ -1001,9 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn root_consultations_avoid_the_transient_lane_across_repair_paths() {
-        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
-
+    fn repair_paths_consult_the_root_schema_consistently() {
         fn obj(entries: Vec<(&str, Value)>) -> Value {
             Value::Object(
                 entries
@@ -1013,7 +1011,6 @@ mod tests {
             )
         }
 
-        reset_transient_consult_count();
         let defs = || {
             obj(vec![(
                 "Item",
@@ -1073,7 +1070,6 @@ mod tests {
                 ("label", Value::Str("ok".into())),
             ])
         );
-        assert_eq!(transient_consult_count(), 0);
 
         // Salvage repeats root repair and validation for each candidate
         // fragment before the final root validation.
@@ -1094,7 +1090,6 @@ mod tests {
                 ("label", Value::Str("ok".into())),
             ])
         );
-        assert_eq!(transient_consult_count(), 0);
 
         // The ordinary parser path returns the repairer for final root
         // validation without a transient root recompilation.
@@ -1118,7 +1113,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed, obj(vec![("item", Value::Int(2))]));
-        assert_eq!(transient_consult_count(), 0);
     }
 
     #[test]

@@ -179,6 +179,7 @@ known-first-party = [
     "reference",
     "strict_auth_reference",
     "documents",
+    "docs_examples",
     "loop_harness",
     "workflow_yaml",
     "truncate_corpus",

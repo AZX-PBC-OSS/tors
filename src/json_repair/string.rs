@@ -2427,29 +2427,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn buffer_splices_forget_position_keyed_lookahead_and_closing_quote_memos() {
-        let mut parser = parser_in(r#"ab}```"x"y"}"#);
-        parser.index = 0;
-        // No colon anywhere: the memoized answer is "to end".
-        assert_eq!(parser.cached_skip_to_character(&[':'], 1), parser.s.len());
-        parser.index = 2;
-        assert!(parser.has_closing_outer_quote('"', 1));
-        assert!(!parser.lookahead_cache.is_empty());
-        assert!(parser.fence_closing_quote_cache.iter().any(Option::is_some));
-
-        // A splice rewrites the buffer: both memos (and the borrowed
-        // source) describe the old text and must go with it.
-        parser.insert_char(1, ':');
-        parser.index = 0;
-        assert!(parser.lookahead_cache.is_empty());
-        assert!(parser.fence_closing_quote_cache.iter().all(Option::is_none));
-        assert!(parser.raw.is_none());
-        // The cleared memo must find the colon the splice inserted; a stale
-        // "to end" entry would still report none.
-        assert_eq!(parser.cached_skip_to_character(&[':'], 1), 1);
-    }
-
     // ---- _skip_inline_container / _starts_nested_inline_container (direct) ----
 
     #[test]

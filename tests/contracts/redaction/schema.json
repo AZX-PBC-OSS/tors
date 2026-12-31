@@ -1,157 +1,645 @@
 {
-  "comment": "We describe the shared scrubbing contract corpus in one place so every surface validates the same file shape, domain vocabulary, operations, and supported surfaces. The loaders read this document and reject unknown fields, missing required fields, unknown domains or operations, unknown fold modes, invalid option combinations, duplicate ids, and unsupported surfaces before any case executes. A redactor case carrying fold_mode runs the compiled redactor's scrub_folded entry point with that mode and may not also declare expected_spans. Following the repository's corpus convention, any %% marker inside a case input, expected text, expected match, canary list, or preservation list is spliced out by each loader before execution, so committed corpus data never carries a contiguous vendor credential. The optional refusal_code field is asserted only by the Node loader's expectedErrorCode path in tors-wasm/js/tests/contract.test.mjs, while the Rust and Python loaders validate its shape but assert only the canonical expected_error_kind refusal kind. A successful case may also carry expected_report with the matching report entry point's counts and spans (redacted/skipped/spans for PII and secrets, counts/spans/folded_spans for the compiled redactor): span start/end are canonical Unicode-scalar offsets with a source slice marker, and the Node loader translates those offsets to UTF-16 before comparing the report spans.",
-  "schema_version": 1,
-  "surfaces": ["rust", "python", "node"],
-  "fold_modes": [
-    "nfkc_invisible",
-    "nfkc_default_ignorable",
-    "nfkc_renderless",
-    "renderless",
-    "default_ignorable",
-    "minimal",
-    "ascii_printable"
-  ],
-  "domains": {
-    "headers": ["scrub_log_text"],
-    "uri": ["scrub_log_text"],
-    "conninfo": ["scrub_log_text"],
-    "cookies": ["scrub_log_text"],
-    "serialized": ["scrub_log_text"],
-    "secrets": ["scrub_secrets"],
-    "pii": ["scrub_pii"],
-    "redactor": ["redactor"],
-    "key_matcher": ["key_matcher"],
-    "limits": ["scrub_log_text", "scrub_secrets", "scrub_pii", "redactor"]
-  },
-  "file_fields": {
-    "required": ["comment", "schema_version", "domain", "cases", "reserved_ids"],
-    "optional": []
-  },
-  "case_fields": {
-    "required": [
-      "id",
-      "domain",
-      "operation",
-      "spec",
-      "input",
-      "options",
-      "must_not_contain",
-      "must_preserve",
-      "surfaces"
-    ],
-    "optional": [
-      "expected_text",
-      "expected_error_kind",
-      "expected_spans",
-      "refusal_code",
-      "expected_match",
-      "expected_sensitive",
-      "expected_report"
-    ]
-  },
-  "operations": {
-    "scrub_log_text": {
-      "options": ["max_input_chars", "on_limit_exceeded", "overflow_replacement"],
-      "required_options": [],
-      "expectation": "text_or_error"
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shared redaction contract corpus document",
+  "description": "We describe the shared scrubbing contract corpus in one place so every surface agrees on the file shape, domain vocabulary, operations, options, specs, expectations, spans, and reports. Python and Rust validate every corpus document against this Draft 2020-12 schema; the Node loader reads the declared domains and enforces the cross-file invariants JSON Schema cannot express (matching on-disk file set, globally unique case and reserved ids, non-empty post-splice strings). A redactor case carrying fold_mode runs the compiled redactor's scrub_folded entry point with that mode and may not also declare expected_spans. Following the repository's corpus convention, any %% marker inside a case input, expected text, expected match, canary list, preservation list, or report span slice is spliced out by each loader before execution, so committed corpus data never carries a contiguous vendor credential. The optional refusal_code field is asserted only by the Node loader's expectedErrorCode path, while the Rust and Python loaders assert only the canonical expected_error_kind refusal kind. A successful case may also carry expected_report with the matching report entry point's counts and spans (redacted/skipped/spans for PII and secrets, counts/spans/folded_spans for the compiled redactor): span start/end are canonical Unicode-scalar offsets with a source slice marker, and the Node loader translates those offsets to UTF-16 before comparing the report spans.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["comment", "schema_version", "domain", "cases", "reserved_ids"],
+  "properties": {
+    "comment": {
+      "type": "string",
+      "minLength": 1
     },
-    "scrub_secrets": {
-      "options": ["salt", "max_input_chars", "on_limit_exceeded", "overflow_replacement"],
-      "required_options": ["salt"],
-      "expectation": "text_or_error"
+    "schema_version": {
+      "const": 1
     },
-    "scrub_pii": {
-      "options": ["salt", "max_input_chars", "on_limit_exceeded", "overflow_replacement"],
-      "required_options": ["salt"],
-      "expectation": "text_or_error"
+    "domain": {
+      "enum": [
+        "headers",
+        "uri",
+        "conninfo",
+        "cookies",
+        "serialized",
+        "secrets",
+        "pii",
+        "redactor",
+        "key_matcher",
+        "limits"
+      ]
     },
-    "redactor": {
-      "options": [
-        "default_replace",
-        "salt",
-        "max_spans",
-        "max_input_chars",
-        "max_rounds",
-        "on_limit_exceeded",
-        "overflow_replacement",
-        "fold_mode"
-      ],
-      "required_options": [],
-      "expectation": "text_or_error"
+    "cases": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/case"
+      }
     },
-    "key_matcher": {
-      "options": [],
-      "required_options": [],
-      "expectation": "match_and_sensitive"
+    "reserved_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
     }
   },
-  "error_kinds": [
-    "refused",
-    "span_limit_exceeded",
-    "char_limit_exceeded",
-    "input_limit_exceeded",
-    "round_limit_exceeded"
+  "allOf": [
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "headers"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "headers"},
+                "operation": {"enum": ["scrub_log_text"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "uri"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "uri"},
+                "operation": {"enum": ["scrub_log_text"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "conninfo"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "conninfo"},
+                "operation": {"enum": ["scrub_log_text"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "cookies"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "cookies"},
+                "operation": {"enum": ["scrub_log_text"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "serialized"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "serialized"},
+                "operation": {"enum": ["scrub_log_text"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "secrets"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "secrets"},
+                "operation": {"enum": ["scrub_secrets"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "pii"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "pii"},
+                "operation": {"enum": ["scrub_pii"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "redactor"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "redactor"},
+                "operation": {"enum": ["redactor"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "key_matcher"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "key_matcher"},
+                "operation": {"enum": ["key_matcher"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["domain"],
+        "properties": {"domain": {"const": "limits"}}
+      },
+      "then": {
+        "properties": {
+          "cases": {
+            "items": {
+              "properties": {
+                "domain": {"const": "limits"},
+                "operation": {
+                  "enum": ["scrub_log_text", "scrub_secrets", "scrub_pii", "redactor"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   ],
-  "pii_spec_fields": ["rules", "families"],
-  "redactor_rule_fields": [
-    "kind",
-    "name",
-    "label",
-    "priority",
-    "stage",
-    "validator",
-    "allow_prefixes",
-    "allow_exact",
-    "allow_case_insensitive",
-    "replace",
-    "builtin",
-    "prefixes",
-    "min_tail",
-    "max_tail",
-    "maximal",
-    "tail_charset",
-    "case_insensitive",
-    "left_boundary",
-    "right_boundary",
-    "escape_carveouts",
-    "segments",
-    "phrases",
-    "value_segments",
-    "sep_chars",
-    "max_sep_bytes",
-    "redact_target",
-    "keys",
-    "key_match",
-    "separators",
-    "anchors",
-    "allow_spaces",
-    "quote_modes",
-    "split_camel_case",
-    "separator_equivalence",
-    "case_fold",
-    "preserve_key",
-    "literals",
-    "schemes",
-    "allow_hosts"
-  ],
-  "key_matcher_spec_fields": [
-    "keys",
-    "exact_keys",
-    "match_mode",
-    "separators",
-    "case_insensitive",
-    "case_fold",
-    "split_camel_case",
-    "separator_equivalence",
-    "max_input_chars",
-    "on_limit_exceeded"
-  ],
-  "span_fields": ["start", "end", "rule", "label"],
-  "report_fields": {
-    "scrub_secrets": ["redacted", "spans"],
-    "scrub_pii": ["redacted", "skipped", "spans"],
-    "redactor": ["counts", "spans", "folded_spans"]
-  },
-  "report_typed_span_fields": ["start", "end", "type", "slice"],
-  "report_redactor_span_fields": ["start", "end", "rule", "label", "slice"]
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "errorKind": {
+      "enum": [
+        "refused",
+        "span_limit_exceeded",
+        "char_limit_exceeded",
+        "input_limit_exceeded",
+        "round_limit_exceeded"
+      ]
+    },
+    "foldMode": {
+      "enum": [
+        "nfkc_invisible",
+        "nfkc_default_ignorable",
+        "nfkc_renderless",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable"
+      ]
+    },
+    "supportedSurface": {
+      "enum": ["rust", "python", "node"]
+    },
+    "rulePresetOrList": {
+      "oneOf": [
+        {"$ref": "#/$defs/nonEmptyString"},
+        {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonEmptyString"}
+        }
+      ]
+    },
+    "piiSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rules"],
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonEmptyString"}
+        },
+        "families": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonEmptyString"}
+        }
+      }
+    },
+    "redactorSpec": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/redactorRule"}
+    },
+    "redactorRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/nonEmptyString"},
+        "name": {"$ref": "#/$defs/nonEmptyString"},
+        "label": {},
+        "priority": {},
+        "stage": {},
+        "validator": {},
+        "allow_prefixes": {},
+        "allow_exact": {},
+        "allow_case_insensitive": {},
+        "replace": {},
+        "builtin": {},
+        "prefixes": {},
+        "min_tail": {},
+        "max_tail": {},
+        "maximal": {},
+        "tail_charset": {},
+        "case_insensitive": {},
+        "left_boundary": {},
+        "right_boundary": {},
+        "escape_carveouts": {},
+        "segments": {},
+        "phrases": {},
+        "value_segments": {},
+        "sep_chars": {},
+        "max_sep_bytes": {},
+        "redact_target": {},
+        "keys": {},
+        "key_match": {},
+        "separators": {},
+        "anchors": {},
+        "allow_spaces": {},
+        "quote_modes": {},
+        "split_camel_case": {},
+        "separator_equivalence": {},
+        "case_fold": {},
+        "preserve_key": {},
+        "literals": {},
+        "schemes": {},
+        "allow_hosts": {}
+      }
+    },
+    "keyMatcherSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keys"],
+      "properties": {
+        "keys": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonEmptyString"}
+        },
+        "exact_keys": {},
+        "match_mode": {},
+        "separators": {},
+        "case_insensitive": {},
+        "case_fold": {},
+        "split_camel_case": {},
+        "separator_equivalence": {},
+        "max_input_chars": {},
+        "on_limit_exceeded": {}
+      }
+    },
+    "expectedSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end", "rule", "label"],
+      "properties": {
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0},
+        "rule": {"$ref": "#/$defs/nonEmptyString"},
+        "label": {"$ref": "#/$defs/nonEmptyString"}
+      }
+    },
+    "reportCounts": {
+      "type": "object",
+      "propertyNames": {"minLength": 1},
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "reportTypedSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end", "type", "slice"],
+      "properties": {
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0},
+        "type": {"$ref": "#/$defs/nonEmptyString"},
+        "slice": {"$ref": "#/$defs/nonEmptyString"}
+      }
+    },
+    "reportRedactorSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end", "rule", "label", "slice"],
+      "properties": {
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0},
+        "rule": {"$ref": "#/$defs/nonEmptyString"},
+        "label": {"$ref": "#/$defs/nonEmptyString"},
+        "slice": {"$ref": "#/$defs/nonEmptyString"}
+      }
+    },
+    "reportSecrets": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "redacted": {"$ref": "#/$defs/reportCounts"},
+        "spans": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/reportTypedSpan"}
+        }
+      }
+    },
+    "reportPii": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "redacted": {"$ref": "#/$defs/reportCounts"},
+        "skipped": {"$ref": "#/$defs/reportCounts"},
+        "spans": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/reportTypedSpan"}
+        }
+      }
+    },
+    "reportRedactor": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "counts": {"$ref": "#/$defs/reportCounts"},
+        "spans": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/reportRedactorSpan"}
+        },
+        "folded_spans": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/reportRedactorSpan"}
+        }
+      }
+    },
+    "scrubLogOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_input_chars": {},
+        "on_limit_exceeded": {},
+        "overflow_replacement": {}
+      }
+    },
+    "saltedScrubOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["salt"],
+      "properties": {
+        "salt": {},
+        "max_input_chars": {},
+        "on_limit_exceeded": {},
+        "overflow_replacement": {}
+      }
+    },
+    "redactorOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_replace": {},
+        "salt": {},
+        "max_spans": {},
+        "max_input_chars": {},
+        "max_rounds": {},
+        "on_limit_exceeded": {},
+        "overflow_replacement": {},
+        "fold_mode": {"$ref": "#/$defs/foldMode"}
+      }
+    },
+    "keyMatcherOptions": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "textOrErrorExpectation": {
+      "allOf": [
+        {
+          "if": {"not": {"required": ["expected_text"]}},
+          "then": {"required": ["expected_error_kind"]}
+        }
+      ],
+      "dependentSchemas": {
+        "expected_text": {
+          "properties": {"expected_error_kind": {"not": {}}}
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "domain",
+        "operation",
+        "spec",
+        "input",
+        "options",
+        "must_not_contain",
+        "must_preserve",
+        "surfaces"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/nonEmptyString"},
+        "domain": {"type": "string", "minLength": 1},
+        "operation": {
+          "enum": [
+            "scrub_log_text",
+            "scrub_secrets",
+            "scrub_pii",
+            "redactor",
+            "key_matcher"
+          ]
+        },
+        "spec": {},
+        "input": {"type": "string"},
+        "options": {"type": "object"},
+        "must_not_contain": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonEmptyString"}
+        },
+        "must_preserve": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonEmptyString"}
+        },
+        "surfaces": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/supportedSurface"}
+        },
+        "expected_text": {"type": "string"},
+        "expected_error_kind": {"$ref": "#/$defs/errorKind"},
+        "expected_spans": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/expectedSpan"}
+        },
+        "refusal_code": {"$ref": "#/$defs/nonEmptyString"},
+        "expected_match": {},
+        "expected_sensitive": {},
+        "expected_report": {"type": "object"}
+      },
+      "dependentRequired": {
+        "refusal_code": ["expected_error_kind"],
+        "expected_report": ["expected_text"],
+        "expected_spans": ["expected_text"]
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["operation"],
+            "properties": {"operation": {"const": "scrub_log_text"}}
+          },
+          "then": {
+            "properties": {
+              "spec": {"$ref": "#/$defs/rulePresetOrList"},
+              "options": {"$ref": "#/$defs/scrubLogOptions"},
+              "expected_spans": {"not": {}},
+              "expected_report": {"not": {}},
+              "expected_match": {"not": {}},
+              "expected_sensitive": {"not": {}}
+            },
+            "allOf": [{"$ref": "#/$defs/textOrErrorExpectation"}]
+          }
+        },
+        {
+          "if": {
+            "required": ["operation"],
+            "properties": {"operation": {"const": "scrub_secrets"}}
+          },
+          "then": {
+            "properties": {
+              "spec": {"$ref": "#/$defs/rulePresetOrList"},
+              "options": {"$ref": "#/$defs/saltedScrubOptions"},
+              "expected_spans": {"not": {}},
+              "expected_report": {"$ref": "#/$defs/reportSecrets"},
+              "expected_match": {"not": {}},
+              "expected_sensitive": {"not": {}}
+            },
+            "allOf": [{"$ref": "#/$defs/textOrErrorExpectation"}]
+          }
+        },
+        {
+          "if": {
+            "required": ["operation"],
+            "properties": {"operation": {"const": "scrub_pii"}}
+          },
+          "then": {
+            "properties": {
+              "spec": {"$ref": "#/$defs/piiSpec"},
+              "options": {"$ref": "#/$defs/saltedScrubOptions"},
+              "expected_spans": {"not": {}},
+              "expected_report": {"$ref": "#/$defs/reportPii"},
+              "expected_match": {"not": {}},
+              "expected_sensitive": {"not": {}}
+            },
+            "allOf": [{"$ref": "#/$defs/textOrErrorExpectation"}]
+          }
+        },
+        {
+          "if": {
+            "required": ["operation"],
+            "properties": {"operation": {"const": "redactor"}}
+          },
+          "then": {
+            "properties": {
+              "spec": {"$ref": "#/$defs/redactorSpec"},
+              "options": {"$ref": "#/$defs/redactorOptions"},
+              "expected_report": {"$ref": "#/$defs/reportRedactor"},
+              "expected_match": {"not": {}},
+              "expected_sensitive": {"not": {}}
+            },
+            "allOf": [
+              {"$ref": "#/$defs/textOrErrorExpectation"},
+              {
+                "if": {"required": ["expected_spans"]},
+                "then": {
+                  "properties": {
+                    "options": {
+                      "properties": {"fold_mode": {"not": {}}}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": ["operation"],
+            "properties": {"operation": {"const": "key_matcher"}}
+          },
+          "then": {
+            "required": ["expected_match", "expected_sensitive"],
+            "properties": {
+              "spec": {"$ref": "#/$defs/keyMatcherSpec"},
+              "options": {"$ref": "#/$defs/keyMatcherOptions"},
+              "expected_text": {"not": {}},
+              "expected_error_kind": {"not": {}},
+              "expected_spans": {"not": {}},
+              "expected_report": {"not": {}},
+              "refusal_code": {"not": {}},
+              "expected_match": {"type": ["string", "null"]},
+              "expected_sensitive": {"type": "boolean"}
+            }
+          }
+        }
+      ]
+    }
+  }
 }

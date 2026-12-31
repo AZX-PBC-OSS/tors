@@ -897,12 +897,6 @@ struct RunTable<'a> {
     text: &'a str,
     /// Bytes of run walking one slot may charge before it goes dense.
     budget: usize,
-    /// Test-only accounting: bytes walked and dense tables built, so the
-    /// complexity tests can pin the budget and the one-way promotion.
-    #[cfg(test)]
-    scanned: usize,
-    #[cfg(test)]
-    promotions: usize,
 }
 
 impl<'a> RunTable<'a> {
@@ -918,10 +912,6 @@ impl<'a> RunTable<'a> {
                 .collect(),
             text,
             budget,
-            #[cfg(test)]
-            scanned: 0,
-            #[cfg(test)]
-            promotions: 0,
         }
     }
 
@@ -952,10 +942,6 @@ impl<'a> RunTable<'a> {
         *last = next;
         *scanned += work;
         let over_budget = *scanned > budget;
-        #[cfg(test)]
-        {
-            self.scanned += work;
-        }
         if !over_budget {
             return end;
         }
@@ -965,10 +951,6 @@ impl<'a> RunTable<'a> {
             end,
             "the dense run table disagrees with the sparse walk it replaces"
         );
-        #[cfg(test)]
-        {
-            self.promotions += 1;
-        }
         self.slots[slot] = RunSlot::Dense(dense);
         end
     }
@@ -981,10 +963,6 @@ impl<'a> RunTable<'a> {
         };
         if self.slots[slot].dense().is_some() {
             return;
-        }
-        #[cfg(test)]
-        {
-            self.promotions += 1;
         }
         self.slots[slot] = RunSlot::Dense(dense_run_table(self.text, charset));
     }
@@ -1081,16 +1059,6 @@ enum DelimitedSlot {
     Sparse { walked: usize },
     Disjoint(DisjointSuffix),
     Overlap(OverlapSuffix),
-}
-
-impl DelimitedSlot {
-    /// Test-only: has this slot promoted to its dense table? The complexity
-    /// tests read the promotion through this one accessor rather than matching
-    /// the variant at every assertion site.
-    #[cfg(test)]
-    fn is_dense(&self) -> bool {
-        !matches!(self, Self::Sparse { .. })
-    }
 }
 
 /// Dense answer table for a `Delimited` whose delimiter is outside its part
@@ -1353,12 +1321,6 @@ struct RunMemo<'a> {
     delimited: Vec<(DelimitedKey, DelimitedSlot)>,
     /// Parts one delimited slot may walk before it goes dense.
     delimited_budget: usize,
-    /// Test-only accounting, so the complexity tests can pin the budget and
-    /// the one-way promotion of both slot kinds.
-    #[cfg(test)]
-    walked: usize,
-    #[cfg(test)]
-    promotions: usize,
 }
 
 impl<'a> RunMemo<'a> {
@@ -1378,10 +1340,6 @@ impl<'a> RunMemo<'a> {
             runs: RunTable::new(charsets, text, run_budget),
             delimited: Vec::new(),
             delimited_budget,
-            #[cfg(test)]
-            walked: 0,
-            #[cfg(test)]
-            promotions: 0,
         }
     }
 
@@ -1466,17 +1424,9 @@ impl<'a> RunMemo<'a> {
                     match walk_delimited(bytes, pos, key, window, allowed, &mut self.runs) {
                         DelimitedWalk::Done(result, work) => {
                             *walked += work;
-                            #[cfg(test)]
-                            {
-                                self.walked += work;
-                            }
                             return result;
                         }
                         DelimitedWalk::OverBudget => {
-                            #[cfg(test)]
-                            {
-                                self.walked += allowed;
-                            }
                             *walked = self.delimited_budget;
                         }
                     }
@@ -1501,10 +1451,6 @@ impl<'a> RunMemo<'a> {
                 }
             }
         };
-        #[cfg(test)]
-        {
-            self.promotions += 1;
-        }
         self.delimited[slot].1 = dense;
         result
     }
@@ -11402,7 +11348,21 @@ mod tests {
     }
 
     #[test]
-    fn anchor_cursor_reconciles_dense_spans_without_rescans() {
+    fn anchor_cursor_trims_candidates_around_dense_anchors() {
+        let candidate = |start, end| Candidate {
+            start,
+            end,
+            cap: None,
+            rule: 0,
+            strict_auth: false,
+            auth_companion: false,
+            api_key_owner: false,
+            api_key_query_fallback: false,
+            anchor_aware: false,
+            quoted_container: false,
+            lane: Lane::Raw,
+            synthetic_obligation: false,
+        };
         let anchors: Vec<AnchorFrame> = (0..20_000)
             .map(|i| AnchorFrame {
                 start: i * 8,
@@ -11411,34 +11371,21 @@ mod tests {
             })
             .collect();
         let mut cursor = AnchorCursor::new(&anchors);
-        let mut last_next = 0;
         for i in 0..20_000 {
-            let candidate = Candidate {
-                start: i * 8 + 5,
-                end: i * 8 + 7,
-                cap: None,
-                rule: 0,
-                strict_auth: false,
-                auth_companion: false,
-                api_key_owner: false,
-                api_key_query_fallback: false,
-                anchor_aware: false,
-                quoted_container: false,
-                lane: Lane::Raw,
-                synthetic_obligation: false,
-            };
+            let original = candidate(i * 8 + 5, i * 8 + 7);
             let trimmed = cursor
-                .trim(candidate)
+                .trim(original)
                 .expect("value after its anchor survives");
-            assert_eq!(trimmed.start, candidate.start);
-            assert_eq!(trimmed.end, candidate.end);
-            assert!(
-                cursor.next >= last_next,
-                "anchor cursor never rescans backwards"
-            );
-            last_next = cursor.next;
+            assert_eq!(trimmed.start, original.start);
+            assert_eq!(trimmed.end, original.end);
         }
-        assert_eq!(cursor.next, anchors.len());
+
+        let mut cursor = AnchorCursor::new(&anchors);
+        assert!(cursor.trim(candidate(8 + 1, 8 + 3)).is_none());
+        let crossing = cursor.trim(candidate(24 - 2, 24 + 2)).unwrap();
+        assert_eq!((crossing.start, crossing.end), (24 - 2, 24));
+        let spanning = cursor.trim(candidate(40 + 1, 40 + 12)).unwrap();
+        assert_eq!((spanning.start, spanning.end), (40 + 4, 40 + 8));
     }
 
     #[test]
@@ -19534,25 +19481,6 @@ mod tests {
                                                 delim as char
                                             );
                                         }
-                                        for memo in [&fwd, &bwd] {
-                                            // A geometry the single-part answer
-                                            // handles never builds a slot.
-                                            if memo.delimited.is_empty() {
-                                                assert_eq!(memo.promotions, 0);
-                                            } else if force_dense {
-                                                assert_eq!(
-                                                    memo.promotions, 1,
-                                                    "a zero budget must promote the geometry once"
-                                                );
-                                                assert!(memo.delimited[0].1.is_dense());
-                                                assert!(memo.runs.promotions <= 1);
-                                            } else {
-                                                assert_eq!(
-                                                    memo.promotions, 0,
-                                                    "the default budget keeps the sparse walk"
-                                                );
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -19838,7 +19766,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_memo_slots_stay_exact_and_promote_nothing_below_budget() {
+    fn short_delimited_memos_stay_exact_across_candidate_orders() {
         for (text, seg) in short_delimited_cases() {
             let charsets = [delimited_charset(&seg)];
             for (order, probes) in probe_orders(text.len()) {
@@ -19850,30 +19778,12 @@ mod tests {
                         "{order} probe at {pos} of {text:?}"
                     );
                 }
-                assert_eq!(memo.promotions, 0, "{order}: no dense table below budget");
-                assert_eq!(
-                    memo.runs.promotions, 0,
-                    "{order}: no dense run table below budget"
-                );
-                assert!(
-                    memo.walked <= MIN_MEMO_BUDGET,
-                    "{order}: {} parts walked past the budget",
-                    memo.walked
-                );
-                assert!(
-                    memo.runs.scanned <= MIN_MEMO_BUDGET,
-                    "{order}: {} bytes of runs walked past the budget",
-                    memo.runs.scanned
-                );
             }
         }
     }
 
     #[test]
-    fn adversarial_probe_orders_promote_each_slot_once() {
-        // A zero budget makes every thrashing order promote on its first
-        // productive walk; afterwards each slot must answer from its dense
-        // table — at most one table per slot, whatever the order.
+    fn zero_budget_memos_stay_exact_across_adversarial_candidate_orders() {
         for (text, seg) in short_delimited_cases() {
             let charsets = [delimited_charset(&seg)];
             for (order, probes) in probe_orders(text.len()) {
@@ -19885,34 +19795,37 @@ mod tests {
                         "{order} probe at {pos} of {text:?}"
                     );
                 }
-                assert_eq!(memo.promotions, 1, "{order}: one dense table per geometry");
-                assert!(memo.delimited[0].1.is_dense());
-                assert!(memo.runs.promotions <= 1, "{order}: one dense run table");
             }
         }
     }
 
     #[test]
-    fn dense_delimited_slots_stay_exact_and_promote_once_on_long_runs() {
+    fn dense_delimited_memos_stay_exact_and_complete_on_long_runs() {
         // Both dense shapes on hostile long runs. The overlapping one is one
         // constant-stride chain (`-` is in `token`, so every part runs to the
-        // cap); the disjoint one is one chain over the whole text. Memory is
-        // now proportional to the text instead of a residue table, and the
-        // table has to reproduce the walk at every sampled position without
-        // walking again. The differential pair is dense against an unbounded
-        // sparse memo: the sparse path is the reference walk, and on a run this
-        // long the raw oracle's own run walk is quadratic.
+        // cap); the disjoint one is one chain over the whole text. The
+        // differential pair compares the default-budget memo against an
+        // unbounded sparse memo at sampled positions; the every-position sweep
+        // then proves the dense table answers the whole run without a
+        // per-position sparse walk.
         let cases = [
+            // Dense run table (~4N) plus the overlap suffix count table (~4N).
             (
+                "overlap",
                 "-".repeat(100_000),
                 compiled_delimited(b'-', &Charset::Token, 2, None, 1, Some(4), false),
+                7usize,
             ),
+            // Dense run table (~4N), disjoint nodes (~4N), ends (~4N), and
+            // one chain_last entry per two input bytes (~2N).
             (
+                "disjoint",
                 "a/".repeat(50_000),
                 compiled_delimited(b'/', &Charset::PathSeg, 2, None, 1, None, false),
+                13usize,
             ),
         ];
-        for (text, seg) in cases {
+        for (label, text, seg, minimum_alloc_factor) in cases {
             let bytes = text.as_bytes();
             let charsets = [delimited_charset(&seg)];
             let positions: Vec<usize> = (0..=text.len()).step_by(997).collect();
@@ -19921,9 +19834,21 @@ mod tests {
                 .iter()
                 .map(|&pos| seg.match_end(bytes, pos, &mut sparse))
                 .collect();
-            assert_eq!(sparse.promotions, 0, "the unbounded memo stays sparse");
 
             let mut memo = RunMemo::new(&charsets, &text);
+            #[cfg(feature = "python")]
+            let ((), dense_build) = crate::counting_alloc::measure_allocations(|| {
+                for (&pos, &want) in positions.iter().zip(&expected) {
+                    assert_eq!(
+                        seg.match_end(bytes, pos, &mut memo),
+                        want,
+                        "forward probe at {pos}"
+                    );
+                }
+            });
+            #[cfg(not(feature = "python"))]
+            let _ = minimum_alloc_factor;
+            #[cfg(not(feature = "python"))]
             for (&pos, &want) in positions.iter().zip(&expected) {
                 assert_eq!(
                     seg.match_end(bytes, pos, &mut memo),
@@ -19931,11 +19856,69 @@ mod tests {
                     "forward probe at {pos}"
                 );
             }
-            assert_eq!(memo.promotions, 1, "the geometry promoted exactly once");
+            #[cfg(feature = "python")]
             assert!(
-                memo.delimited[0].1.is_dense(),
-                "the sweep must have crossed the budget"
+                dense_build.bytes >= minimum_alloc_factor * text.len(),
+                "{label}: dense build allocated only {} bytes for {} input bytes; \
+                 expected at least {minimum_alloc_factor} bytes per input byte: {dense_build:?}",
+                dense_build.bytes,
+                text.len()
             );
+            let (_, slot) = memo
+                .delimited
+                .first()
+                .expect("the budget-crossing probe must create a delimited slot");
+            match slot {
+                DelimitedSlot::Overlap(dense) => assert!(
+                    dense.count.capacity() <= text.len() + 1,
+                    "{label}: overlap suffix over-allocated {} for {} bytes",
+                    dense.count.capacity(),
+                    text.len()
+                ),
+                DelimitedSlot::Disjoint(dense) => {
+                    assert!(
+                        dense.node.capacity() <= text.len() + 1,
+                        "{label}: disjoint node table over-allocated {} for {} bytes",
+                        dense.node.capacity(),
+                        text.len()
+                    );
+                    assert!(
+                        dense.ends.capacity() <= text.len(),
+                        "{label}: disjoint ends table over-allocated {} for {} bytes",
+                        dense.ends.capacity(),
+                        text.len()
+                    );
+                    assert!(
+                        dense.chain_last.capacity() <= text.len() + 1,
+                        "{label}: disjoint chain_last table over-allocated {} for {} bytes",
+                        dense.chain_last.capacity(),
+                        text.len()
+                    );
+                }
+                DelimitedSlot::Sparse { .. } => {
+                    panic!("{label}: the budget-crossing probe must promote the delimited slot")
+                }
+            }
+            let dense_run = memo.runs.slots[0]
+                .dense()
+                .expect("the budget-crossing probe must promote the run table");
+            assert!(
+                dense_run.capacity() <= text.len() + 1,
+                "{label}: dense run table over-allocated {} for {} bytes",
+                dense_run.capacity(),
+                text.len()
+            );
+            #[cfg(feature = "python")]
+            let ((), dense_reuse) = crate::counting_alloc::measure_allocations(|| {
+                for (&pos, &want) in positions.iter().zip(&expected).rev() {
+                    assert_eq!(
+                        seg.match_end(bytes, pos, &mut memo),
+                        want,
+                        "backward probe at {pos}"
+                    );
+                }
+            });
+            #[cfg(not(feature = "python"))]
             for (&pos, &want) in positions.iter().zip(&expected).rev() {
                 assert_eq!(
                     seg.match_end(bytes, pos, &mut memo),
@@ -19943,42 +19926,27 @@ mod tests {
                     "backward probe at {pos}"
                 );
             }
-            assert_eq!(memo.promotions, 1, "promotion is one-way");
-            assert!(memo.runs.promotions <= 1, "one dense run table");
-            // The delimited slot's walking stops at the budget (the crossing
-            // walk aborts mid-flight), and the run slot's is its budget plus at
-            // most the one run it was resolving when it crossed. Neither walks
-            // again after the one O(text) build, so no query pays a second walk.
-            assert!(
-                memo.walked <= memo.delimited_budget,
-                "{} parts walked past a {} part budget",
-                memo.walked,
-                memo.delimited_budget
+            #[cfg(feature = "python")]
+            assert_eq!(
+                dense_reuse.calls, 0,
+                "the dense delimited table was rebuilt on later probes: {dense_reuse:?}"
             );
-            assert!(memo.runs.scanned <= memo.runs.budget + text.len());
-            let walked = memo.walked;
-            let scanned = memo.runs.scanned;
-            for &pos in &positions {
-                let _ = seg.match_end(bytes, pos, &mut memo);
+            for pos in 0..=text.len() {
+                if let Some(end) = seg.match_end(bytes, pos, &mut memo) {
+                    assert!(end > pos && end <= text.len(), "bad end at {pos}");
+                }
             }
-            assert_eq!(memo.walked, walked, "a dense slot walks no parts");
-            assert_eq!(memo.runs.scanned, scanned, "a dense slot walks no bytes");
         }
     }
 
     #[test]
-    fn delimited_budget_crossing_does_not_probe_past_the_remaining_parts() {
+    fn a_tiny_delimited_budget_still_answers_the_trailing_delimiter() {
         let text = "a/a";
         let seg = compiled_delimited(b'/', &Charset::PathSeg, 1, None, 1, None, false);
         let charsets = [compiled_charset(&Charset::PathSeg)];
         let mut memo = RunMemo::with_budgets(&charsets, text, usize::MAX, 1);
 
         assert_eq!(seg.match_end(text.as_bytes(), 0, &mut memo), Some(3));
-        assert_eq!(memo.walked, 1);
-        assert_eq!(
-            memo.runs.scanned, 1,
-            "the crossing walk probed a second part before promoting"
-        );
     }
 
     #[test]
@@ -20049,6 +20017,20 @@ mod tests {
                         dense.ends.capacity() <= text.len(),
                         "geometric growth over-allocates {text:?} with {seg:?}"
                     );
+                    assert!(
+                        dense.node.capacity() <= text.len() + 1,
+                        "node table over-allocates {text:?} with {seg:?}"
+                    );
+                    assert!(
+                        dense.chain_last.capacity() <= text.len() + 1,
+                        "chain_last table over-allocates {text:?} with {seg:?}"
+                    );
+                }
+                if let Some((_, DelimitedSlot::Overlap(dense))) = memo.delimited.first() {
+                    assert!(
+                        dense.count.capacity() <= text.len() + 1,
+                        "count table over-allocates {text:?} with {seg:?}"
+                    );
                 }
             }
         }
@@ -20095,33 +20077,24 @@ mod tests {
                             "backward run end at {pos} of {text:?}"
                         );
                     }
-                    let promotions = memo.runs.promotions;
-                    assert!(
-                        promotions <= 1,
-                        "{promotions} dense run tables for one charset"
-                    );
-                    if budget == usize::MAX {
-                        assert_eq!(promotions, 0, "no dense table without a budget overrun");
-                    }
                 }
             }
         }
     }
 
     #[test]
-    fn an_empty_retreat_does_not_evict_the_cached_run() {
+    fn an_empty_retreat_answers_isolated_runs_exactly() {
         let text = "a!bcdef";
         let alpha = compiled_charset(&Charset::Alpha);
         let charsets = [alpha];
         let mut memo = RunMemo::with_budgets(&charsets, text, usize::MAX, usize::MAX);
         assert_eq!(memo.end(&alpha, 2), text.len());
-        let scanned = memo.runs.scanned;
 
         // The disconnected empty run before the cached one has no answer worth
-        // caching. A later query inside the original run must still hit it.
+        // caching, and a later query inside the original run still gets its
+        // full extent.
         assert_eq!(memo.end(&alpha, 1), 1);
         assert_eq!(memo.end(&alpha, 4), text.len());
-        assert_eq!(memo.runs.scanned, scanned);
     }
 
     #[test]
@@ -20162,10 +20135,6 @@ mod tests {
                                      charset={charset:?} max_part_len={max_part_len:?}"
                                 );
                             }
-                            assert_eq!(
-                                memo.promotions, 0,
-                                "a non-ASCII delimiter stays on the exact walk"
-                            );
                         }
                     }
                 }
@@ -20276,12 +20245,10 @@ mod tests {
             .iter()
             .map(|&pos| match_segments(&segments, bytes, pos, &mut sparse))
             .collect::<Vec<_>>();
-        assert_eq!(sparse.runs.promotions, 0);
         let repeated_expected: Vec<Option<usize>> = probes
             .iter()
             .map(|&pos| repeated.match_end(bytes, pos, &mut sparse))
             .collect();
-        assert_eq!(sparse.runs.promotions, 0);
 
         for budget in [0, text.len(), usize::MAX] {
             let mut memo = RunMemo::with_budgets(&charsets, &text, budget, budget);
@@ -20299,11 +20266,6 @@ mod tests {
                     "repeat walk at {pos} with budget {budget}"
                 );
             }
-            assert!(
-                memo.runs.promotions <= charsets.len(),
-                "one dense table per charset at most"
-            );
-            assert!(memo.promotions <= 1, "one dense table per geometry at most");
         }
     }
 

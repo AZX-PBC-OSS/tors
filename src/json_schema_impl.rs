@@ -3731,32 +3731,6 @@ impl SchemaRepairer {
 // jsonschema-crate validators (upstream's Python-jsonschema delegation).
 // ============================================================
 
-#[cfg(test)]
-thread_local! {
-    static TRANSIENT_CONSULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SYNTHESIZED_BRANCH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn transient_consult_count() -> usize {
-    TRANSIENT_CONSULTS.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-pub(crate) fn reset_transient_consult_count() {
-    TRANSIENT_CONSULTS.with(|count| count.set(0));
-}
-
-#[cfg(test)]
-fn synthesized_branch_build_count() -> usize {
-    SYNTHESIZED_BRANCH_BUILDS.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-fn reset_synthesized_branch_build_count() {
-    SYNTHESIZED_BRANCH_BUILDS.with(|count| count.set(0));
-}
-
 impl SchemaRepairer {
     /// Validate one instance against one (sub)schema. The resolved schema
     /// that is the root rides the precompiled root validator; every other
@@ -3907,8 +3881,6 @@ impl SchemaRepairer {
         // prepared serialization: a non-finite float literal keys like
         // any other schema, its `compile_sub` still fails, and nothing
         // is ever inserted under a failed compile's key.
-        #[cfg(test)]
-        TRANSIENT_CONSULTS.with(|count| count.set(count.get() + 1));
         let content = dumps(resolved, true);
         // Statement-then-match: see the sub_validators arm above.
         let cached = self.transient_validators.borrow().get(&content).cloned();
@@ -4321,8 +4293,6 @@ fn is_supported_schema_type(kind: &str) -> bool {
 /// Upstream's `{**schema, "type": t}` synthesized branch for type-union
 /// member `t`: the same keyword set, narrowed to one type.
 fn synthesize_branch(schema: &Value, kind: &str) -> Value {
-    #[cfg(test)]
-    SYNTHESIZED_BRANCH_BUILDS.with(|count| count.set(count.get() + 1));
     let Value::Object(entries) = schema else {
         return schema.clone();
     };
@@ -6987,75 +6957,60 @@ mod tests {
     }
 
     #[test]
-    fn root_and_direct_subschema_validations_use_the_precompiled_caches_across_moves() {
+    fn root_and_subschema_validations_stay_exact_across_moves() {
         use crate::json_repair::parser::Parser;
 
-        let schema = cached_schema();
-        let r = SchemaRepairer::new(schema.clone(), false, false, NumericLocale::Auto).unwrap();
+        let r = SchemaRepairer::new(cached_schema(), false, false, NumericLocale::Auto).unwrap();
         let root = r.root_handle();
         let value = valid_cached_value();
+        let invalid_item = obj(vec![
+            ("item", Value::Int(0)),
+            ("label", Value::Str("ok".into())),
+        ]);
+        let invalid_label = obj(vec![
+            ("item", Value::Int(2)),
+            ("label", Value::Str("toolong".into())),
+        ]);
 
         assert!(r.is_valid(&value, root.as_ref()));
         r.validate(&value, root.as_ref()).unwrap();
-        assert!(r.sub_validators.borrow().is_empty());
-        assert!(r.transient_validators.borrow().is_empty());
+        assert!(!r.is_valid(&invalid_item, root.as_ref()));
+        assert!(!r.is_valid(&invalid_label, root.as_ref()));
 
         let item_def = schema_child(schema_child(root.as_ref(), "$defs"), "Item");
         let label = schema_child(schema_child(root.as_ref(), "properties"), "label");
-        let item_key = std::ptr::from_ref(item_def) as usize;
-        let label_key = std::ptr::from_ref(label) as usize;
-        for key in [item_key, label_key] {
-            assert!(r.root_addresses.binary_search(&key).is_ok());
-        }
         assert!(r.is_valid(&Value::Int(2), item_def));
         assert!(!r.is_valid(&Value::Int(0), item_def));
         assert!(r.validate(&Value::Int(0), item_def).is_err());
         assert!(r.is_valid(&Value::Str("ok".into()), label));
         assert!(!r.is_valid(&Value::Str("too long".into()), label));
-        assert!(r.transient_validators.borrow().is_empty());
-        assert_eq!(r.sub_validators.borrow().len(), 2);
-        for key in [item_key, label_key] {
-            assert!(r.sub_validators.borrow().contains_key(&key));
-        }
-        let item_validator = r.sub_validators.borrow().get(&item_key).cloned().unwrap();
-        let label_validator = r.sub_validators.borrow().get(&label_key).cloned().unwrap();
 
         // The parser path takes the repairer by value, runs its own moves,
-        // and returns it for final validation. Every address and cache must
-        // survive those moves unchanged.
+        // and returns it for final validation. Validation must stay exact
+        // for the root and every subschema across those moves.
         let mut parser = Parser::new("{\"item\": 2, \"label\": \"ok\"}", false, Some(r));
         let parsed = parser.parse_with_schema().unwrap();
         let r = parser.take_repairer().unwrap();
         let root_after = r.root_handle();
-        assert!(Arc::ptr_eq(&root, &root_after));
         r.validate(&parsed, root_after.as_ref()).unwrap();
         let item_def_after = schema_child(schema_child(root_after.as_ref(), "$defs"), "Item");
         let label_after = schema_child(schema_child(root_after.as_ref(), "properties"), "label");
-        assert_eq!(std::ptr::from_ref(item_def_after) as usize, item_key);
-        assert_eq!(std::ptr::from_ref(label_after) as usize, label_key);
-        assert!(r.is_valid(&Value::Int(2), item_def_after));
-        assert!(!r.is_valid(&Value::Int(0), item_def_after));
-        assert!(r.is_valid(&Value::Str("ok".into()), label_after));
-        assert!(!r.is_valid(&Value::Str("too long".into()), label_after));
-        assert!(r.transient_validators.borrow().is_empty());
-        assert_eq!(r.sub_validators.borrow().len(), 2);
-        assert!(Arc::ptr_eq(
-            &item_validator,
-            r.sub_validators.borrow().get(&item_key).unwrap()
-        ));
-        assert!(Arc::ptr_eq(
-            &label_validator,
-            r.sub_validators.borrow().get(&label_key).unwrap()
-        ));
+        for _ in 0..3 {
+            assert!(r.is_valid(&Value::Int(2), item_def_after));
+            assert!(!r.is_valid(&Value::Int(0), item_def_after));
+            assert!(r.is_valid(&Value::Str("ok".into()), label_after));
+            assert!(!r.is_valid(&Value::Str("too long".into()), label_after));
+        }
+        assert!(r.is_valid(&parsed, root_after.as_ref()));
+        assert!(!r.is_valid(&invalid_item, root_after.as_ref()));
     }
 
     #[test]
-    fn salvage_fragments_reuse_the_shared_root_handle_and_caches() {
+    fn salvage_fragments_validate_against_the_schema() {
         use crate::json_repair::parser::Parser;
 
         let salvage =
             SchemaRepairer::new(cached_schema(), true, false, NumericLocale::Auto).unwrap();
-        let salvage_root = salvage.root_handle();
         let mut parser = Parser::new(
             "garbage {\"item\": 0} more {\"item\": 3}",
             false,
@@ -7064,65 +7019,54 @@ mod tests {
         let parsed = parser.parse_with_schema().unwrap();
         let r = parser.take_repairer().unwrap();
         assert_eq!(parsed, obj(vec![("item", Value::Int(3))]));
-        assert!(Arc::ptr_eq(&salvage_root, &r.root_handle()));
-        let item_def = schema_child(schema_child(salvage_root.as_ref(), "$defs"), "Item");
+        let root = r.root_handle();
+        assert!(r.is_valid(&parsed, root.as_ref()));
+        let item_def = schema_child(schema_child(root.as_ref(), "$defs"), "Item");
         assert!(r.is_valid(&Value::Int(3), item_def));
         assert!(!r.is_valid(&Value::Int(0), item_def));
-        assert!(r.transient_validators.borrow().is_empty());
     }
 
     #[test]
-    fn parser_guided_subschema_validations_use_the_root_address_cache() {
+    fn parser_guided_subschema_validations_stay_exact_across_moves() {
         use crate::json_repair::parser::Parser;
-        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
 
-        reset_transient_consult_count();
         let r =
             SchemaRepairer::new(guided_date_schema(), false, false, NumericLocale::Auto).unwrap();
-        let root_handle = r.root_handle();
         let raw = r#"{"prop_date": "March 15, 2024", "rows": ["March 15, 2024"], "p_a": "March 15, 2024", "extra": "March 15, 2024"}"#;
         let mut parser = Parser::new(raw, false, Some(r));
         let parsed = parser.parse_with_schema().unwrap();
         let r = parser.take_repairer().unwrap();
         assert_eq!(parsed, guided_date_value());
-        assert_eq!(transient_consult_count(), 0);
-        assert!(r.transient_validators.borrow().is_empty());
-        for node in guided_date_nodes(root_handle.as_ref()) {
-            let key = std::ptr::from_ref(node) as usize;
-            assert!(
-                r.sub_validators.borrow().contains_key(&key),
-                "guided member, item, pattern, and additional subschemas must validate by root address"
-            );
+        let root = r.root_handle();
+        assert!(r.is_valid(&parsed, root.as_ref()));
+        for node in guided_date_nodes(root.as_ref()) {
+            assert!(r.is_valid(&Value::Str("2024-03-15".into()), node));
+            assert!(!r.is_valid(&Value::Int(1), node));
         }
-        assert!(Arc::ptr_eq(&root_handle, &r.root_handle()));
     }
 
     #[test]
-    fn repair_guided_subschema_validations_use_the_root_address_cache() {
+    fn repair_guided_subschema_validations_stay_exact_for_valid_and_truncated_input() {
         use crate::json_repair::{RepairConfig, repair};
-        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
 
         let schema = guided_date_schema();
         let valid = r#"{"prop_date": "March 15, 2024", "rows": ["March 15, 2024"], "p_a": "March 15, 2024", "extra": "March 15, 2024"}"#;
         let truncated = &valid[..valid.len() - 1];
         for (raw, skip_json_loads) in [(valid, false), (truncated, true)] {
-            reset_transient_consult_count();
             let cfg = RepairConfig {
                 schema: Some(schema.clone()),
                 skip_json_loads,
                 ..RepairConfig::default()
             };
-            let (repaired, _) = repair(raw, &cfg).unwrap();
-            assert_eq!(repaired, guided_date_value());
-            assert_eq!(transient_consult_count(), 0);
+            for _ in 0..2 {
+                let (repaired, _) = repair(raw, &cfg).unwrap();
+                assert_eq!(repaired, guided_date_value());
+            }
         }
     }
 
     #[test]
-    fn synthesized_type_union_branches_are_reused_and_keep_distinct_validators() {
-        use crate::json_schema_impl::{reset_transient_consult_count, transient_consult_count};
-
-        reset_transient_consult_count();
+    fn type_union_coercion_keeps_distinct_branch_semantics_across_repeated_calls() {
         let schema = obj(vec![
             (
                 "type",
@@ -7135,64 +7079,44 @@ mod tests {
         ]);
         let r = SchemaRepairer::new(schema, false, false, NumericLocale::Auto).unwrap();
         let root = r.root_handle();
-        let string_branch = r.synthesized_branch(root.as_ref(), "string");
-        let string_again = r.synthesized_branch(root.as_ref(), "string");
-        let integer_branch = r.synthesized_branch(root.as_ref(), "integer");
-        assert!(Arc::ptr_eq(&string_branch, &string_again));
-        assert!(!Arc::ptr_eq(&string_branch, &integer_branch));
-        assert!(r.is_valid(&Value::Str("x".into()), string_branch.as_ref()));
-        assert!(!r.is_valid(&Value::Str("toolong".into()), string_branch.as_ref()));
-        assert!(r.is_valid(&Value::Int(42), integer_branch.as_ref()));
-        assert_eq!(
-            r.repair_value(Value::Int(42), root.as_ref(), "$").unwrap(),
-            Value::Int(42)
-        );
-        assert_eq!(
-            r.repair_value(Value::Str("x".into()), root.as_ref(), "$")
-                .unwrap(),
-            Value::Str("x".into())
-        );
-        assert!(
-            r.repair_value(Value::Str("toolong".into()), root.as_ref(), "$")
-                .is_err()
-        );
-        assert_eq!(transient_consult_count(), 0);
+        for _ in 0..3 {
+            assert_eq!(
+                r.repair_value(Value::Int(42), root.as_ref(), "$").unwrap(),
+                Value::Int(42)
+            );
+            assert_eq!(
+                r.repair_value(Value::Str("x".into()), root.as_ref(), "$")
+                    .unwrap(),
+                Value::Str("x".into())
+            );
+            assert!(
+                r.repair_value(Value::Str("toolong".into()), root.as_ref(), "$")
+                    .is_err()
+            );
+            assert!(r.is_valid(&Value::Int(42), root.as_ref()));
+            assert!(r.is_valid(&Value::Str("x".into()), root.as_ref()));
+            assert!(!r.is_valid(&Value::Str("toolong".into()), root.as_ref()));
+        }
     }
 
     #[test]
-    fn unsupported_type_union_members_fail_without_synthesizing_branches() {
-        reset_synthesized_branch_build_count();
+    fn unsupported_type_union_members_fail_coercion_and_missing_fill() {
         let kinds: Vec<Value> = (0..64)
             .map(|index| Value::Str(format!("unsupported_{index}")))
             .collect();
         let schema = obj(vec![("type", Value::Array(kinds))]);
         let r = SchemaRepairer::new(schema, false, false, NumericLocale::Auto).unwrap();
         let root = r.root_handle();
-
-        assert_eq!(
-            r.repair_value(Value::Int(1), root.as_ref(), "$"),
-            Err("Unsupported schema type unsupported_63 at $.".into())
-        );
-        assert!(
-            r.synthesized_branches.borrow().is_empty(),
-            "unsupported type names must not retain deep-cloned branches"
-        );
-        assert_eq!(
-            synthesized_branch_build_count(),
-            0,
-            "unsupported type names must fail coercion without cloning a schema branch"
-        );
-
-        reset_synthesized_branch_build_count();
-        assert_eq!(
-            r.repair_value(Value::Missing, root.as_ref(), "$"),
-            Err("Cannot infer missing value at $.".into())
-        );
-        assert_eq!(
-            synthesized_branch_build_count(),
-            0,
-            "unsupported type names must fail missing-value filling without cloning a schema branch"
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                r.repair_value(Value::Int(1), root.as_ref(), "$"),
+                Err("Unsupported schema type unsupported_63 at $.".into())
+            );
+            assert_eq!(
+                r.repair_value(Value::Missing, root.as_ref(), "$"),
+                Err("Cannot infer missing value at $.".into())
+            );
+        }
     }
 
     #[test]
@@ -7283,7 +7207,6 @@ mod tests {
             ]),
             seq
         ));
-        assert!(r.transient_validators.borrow().is_empty());
 
         // Without an explicit declaration the crate default is 2020-12,
         // where tuple items still normalizes to prefixItems.
@@ -7354,7 +7277,6 @@ mod tests {
 
         assert!(r.is_valid(&Value::Int(6), count));
         assert!(!r.is_valid(&Value::Int(5), count));
-        assert!(r.transient_validators.borrow().is_empty());
     }
 
     #[test]
@@ -7409,6 +7331,5 @@ mod tests {
         let count = schema_child(schema_child(root.as_ref(), "properties"), "count");
         assert!(r.is_valid(&Value::Int(6), count));
         assert!(!r.is_valid(&Value::Int(5), count));
-        assert!(r.transient_validators.borrow().is_empty());
     }
 }

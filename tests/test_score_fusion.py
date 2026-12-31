@@ -45,19 +45,17 @@ from __future__ import annotations
 import asyncio
 import itertools
 import math
-import time
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from test_gil_release import _advisory_band_verdict
 
 import tors
-from loop_harness import _gap_was_starved, _runqueue_wait_s
+from loop_harness import advisory_band_verdict, gap_and_wall_during, gap_was_starved
 from reference import reference_score_fuse
 
-# The aio twin's shared advisory-verdict inputs (test_gil_release.py's
-# ``_advisory_band_verdict``): the by-design GIL-held pair walk's band and
+# The aio twin's shared advisory-verdict inputs (loop_harness's
+# ``advisory_band_verdict``): the by-design GIL-held pair walk's band and
 # its ratio top (0.74), with the twin's final ratio budget (0.85). The
 # workload is the 200k shape (the sync cell's enlargement recalibration:
 # the 100k walls straddle the 10ms ping floor on the fast 32-core box,
@@ -921,61 +919,20 @@ class TestScoreFuseAioTwins:
         lists = _scored_lists_workload(200_000)
         import tors.aio  # the single-node-isolation contract: no sibling-import side effect
 
-        async def measure(subject=None) -> tuple[float, float, float, float, float]:
-            ticks: list[tuple[float, float, float]] = []
-            stop = asyncio.Event()
-
-            async def heartbeat() -> None:
-                while True:
-                    ticks.append(
-                        (time.monotonic(), time.process_time(), _runqueue_wait_s())
-                    )
-                    if stop.is_set():
-                        return
-                    await asyncio.sleep(0.010)
-
-            task = asyncio.create_task(heartbeat())
-            await asyncio.sleep(0)
-            started = time.monotonic()
-            cpu_started = time.process_time()
-            try:
-                if subject is not None:
-                    await subject()
-                else:
-                    await tors.aio.score_fuse(lists)
-                ended = time.monotonic()
-            finally:
-                stop.set()
-                await task
-            # The wall is captured at op completion, BEFORE the heartbeat
-            # join (the shared harness's discipline, _gap_and_wall_during):
-            # including the up-to-one-ping drain inflated the wall and
-            # diluted the ratio -- under a full hold the 0.85 measure read
-            # ~0.82 and could never fail. Same op, same account tuple, same
-            # wall discipline as the shared harness, so the twin cannot
-            # return a different verdict than the cells it twins.
-            wall = ended - started
-            cpu_share = (time.process_time() - cpu_started) / wall if wall else 0.0
-            worst = 0.0
-            worst_cpu = 0.0
-            worst_wait = -1.0
-            for (tick_a, cpu_a, wait_a), (tick_b, cpu_b, wait_b) in itertools.pairwise(ticks):
-                if tick_b - tick_a > worst:
-                    worst = tick_b - tick_a
-                    worst_cpu = cpu_b - cpu_a
-                    worst_wait = -1.0 if wait_a < 0 or wait_b < 0 else wait_b - wait_a
-            return worst, wall, worst_cpu, cpu_share, worst_wait
-
         async def run() -> None:
             for _ in range(4):
-                worst_gap, wall, _gc, _cs, _gw = await measure()
+                worst_gap, wall, *_ = await gap_and_wall_during(
+                    lambda: tors.aio.score_fuse(lists)
+                )
                 if worst_gap / wall <= 0.80:
                     return
-            worst_gap, wall, gap_cpu, cpu_share, gap_wait = await measure()
+            worst_gap, wall, gap_cpu, cpu_share, gap_wait = await gap_and_wall_during(
+                lambda: tors.aio.score_fuse(lists)
+            )
             if worst_gap / wall <= 0.85:
                 return
             # The starvation discriminator, the shared harness's own
-            # (loop_harness.py's ``_gap_was_starved``, the same verdict
+            # (loop_harness.py's ``gap_was_starved``, the same verdict
             # the shared cells run -- kept identical so the twin cannot
             # diverge from it on the same account tuple):
             # the loop thread's own runqueue wait (a window it spent
@@ -985,7 +942,7 @@ class TestScoreFuseAioTwins:
             # rate-normalized process-CPU account (a GIL-held window burns
             # the process's OWN share of the machine; a descheduled window
             # burns ~none).
-            if _gap_was_starved((worst_gap, wall, gap_cpu, cpu_share, gap_wait)):
+            if gap_was_starved((worst_gap, wall, gap_cpu, cpu_share, gap_wait)):
                 print(
                     f"the aio twin blocked {worst_gap * 1e3:.0f}ms of a "
                     f"{wall * 1e3:.0f}ms call ({worst_gap / wall:.0%}) but the "
@@ -994,11 +951,11 @@ class TestScoreFuseAioTwins:
                     f"{worst_gap * 1e3:.0f}ms gap, the process burned "
                     f"{gap_cpu * 1e3:.0f}ms of CPU): not a detach regression -- "
                     "excused as runner starvation "
-                    "(tests/loop_harness.py, _gap_was_starved)"
+                    "(tests/loop_harness.py, gap_was_starved)"
                 )
                 return
-            # The shared advisory verdict (test_gil_release.py's
-            # ``_advisory_band_verdict`` -- the same verdict the shared and
+            # The shared advisory verdict (loop_harness's
+            # ``advisory_band_verdict`` -- the same verdict the shared and
             # dense cells run): the magnitude gate covers only strikes
             # CONSISTENT with the twin's own by-design band (under 4 x 170ms
             # = 680ms of load-scaled gap AND under max(0.85, 1.15 x 0.74) =
@@ -1006,7 +963,7 @@ class TestScoreFuseAioTwins:
             # CPU-starved box (every strike under the saturation share floor
             # and inside the load-scaled gap band) consults the idle-loop
             # control before raising, matching the shared cells exactly.
-            await _advisory_band_verdict(
+            await advisory_band_verdict(
                 "the score_fuse aio twin",
                 [(worst_gap, wall, gap_cpu, cpu_share, gap_wait)],
                 samples=1,
@@ -1045,13 +1002,3 @@ class TestScoreFuseAioContention:
                 assert got == tors.score_fuse(lists, method=method), method
 
         asyncio.run(run())
-
-
-def _min_wall_ms(fn, samples: int = 5) -> float:
-    fn()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        fn()
-        best = min(best, time.monotonic() - started)
-    return best * 1e3

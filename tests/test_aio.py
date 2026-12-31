@@ -486,7 +486,7 @@ class TestAwaitCorrectness:
         the native pass inline (the "lying" failure mode this facade's
         design deliberately avoids) would starve the heartbeat for the
         whole wall instead."""
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         # 16 MiB, not 2 MiB: the 2 MiB corpus measured ~4.6ms wall on a
         # loaded CI runner, right at the razor's edge of the "must cost
@@ -512,7 +512,7 @@ class TestAwaitCorrectness:
         # runqueue-wait account tells that story), while a wrapper that runs
         # the native pass inline dirties every sample and still fails through
         # the tiered verdict.
-        asyncio.run(_assert_loop_stays_responsive(corpus_call))
+        asyncio.run(assert_loop_stays_responsive(corpus_call))
 
         # The cost floor survives the port: the corpus must actually cost
         # something, on the sample the machinery's verdict cleared.

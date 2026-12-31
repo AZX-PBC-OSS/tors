@@ -54,90 +54,16 @@ import pytest
 
 import tors
 from loop_harness import (
+    LINEAR_GATE_PER_DOUBLING,
     assert_bounded,
     first_clean_ratio,
-    min_process_cpu_ms,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
 )
-
-# The growth gate per doubling: a linear path measures ~2.0-2.3x on a
-# quiet box (the chunk_text pin's own post-fix band: 2.03-2.26x); 3.0x
-# is ~1.3x above that band while a quadratic's 4x trips it. Shaped
-# cells whose measured band runs higher carry their own gate with the
-# band recorded in the docstring.
-LINEAR_GATE_PER_DOUBLING = 3.0
-
-
-def _assert_linear_pair(
-    small,
-    large,
-    *,
-    factor: int,
-    gate: float = LINEAR_GATE_PER_DOUBLING,
-    label: str,
-) -> None:
-    """The equal-span growth assert: ``large``'s calling-thread CPU must stay
-    under ``gate`` per doubling of its size over ``small``'s, both measured over
-    the same CPU span (``loop_harness.min_thread_cpu_pair_ms`` repeats the short
-    side to the long one's CPU span) and judged on the first clean window over
-    up to 3 (``loop_harness.first_clean_ratio``, which excuses a window set whose
-    own draws swing too far to judge).
-
-    Thread CPU excludes runner descheduling and co-tenant stalls, and the
-    equal-span repeat equalises exposure to frequency shifts and per-call
-    overhead, so a shared slowdown cannot turn a linear pair into a false
-    superlinear reading."""
-
-    def measure() -> list[float]:
-        small_ms, large_ms = min_thread_cpu_pair_ms(small, large)
-        return [small_ms, large_ms]
-
-    def check(cpus: list[float]) -> None:
-        _assert_linear_per_doubling(cpus[0], cpus[1], factor, gate)
-
-    first_clean_ratio(measure, check, samples=3, label=label)
-
-
-def _assert_linear_per_doubling(small_ms: float, large_ms: float, factor: int, gate: float) -> None:
-    """The shared ratio assert: the large cost must stay under the gate
-    per doubling of the input. factor is the large/small SIZE ratio."""
-    import math
-
-    doublings = math.log2(factor)
-    allowed = gate**doublings
-    assert large_ms < allowed * small_ms, (
-        f"cost grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a {factor}x input "
-        f"({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x at {gate:.1f}x per "
-        "doubling): the path grew superlinear in the input"
-    )
-
-
-def _assert_process_cpu_growth(
-    small: Callable[[], object],
-    large: Callable[[], object],
-    *,
-    factor: int,
-    gate: float = LINEAR_GATE_PER_DOUBLING,
-    label: str,
-) -> None:
-    """The process-CPU growth assert for CPU-bound calls, including calls that
-    run work on scoped worker threads (such as Rust's ``with_depth_headroom``).
-
-    ``min_process_cpu_ms`` sums CPU time across every thread in this OS process
-    while ignoring wall-clock sleep and descheduling, so each side captures the
-    real work on worker threads and stays isolated from other OS processes.
-    ``first_clean_ratio`` still guards the case where a side's own draws
-    disagree past the judgeable spread."""
-
-    def measure() -> list[float]:
-        return [min_process_cpu_ms(small), min_process_cpu_ms(large)]
-
-    def check(pair: Sequence[float]) -> None:
-        _assert_linear_per_doubling(pair[0], pair[1], factor, gate)
-
-    first_clean_ratio(measure, check, samples=3, label=label)
-
+from loop_harness import assert_grows_linearly as _assert_linear_pair
+from loop_harness import assert_linear_growth as _assert_linear_per_doubling
+from loop_harness import assert_linear_sweep as _assert_linear_sweep
+from loop_harness import assert_process_cpu_grows_linearly as _assert_process_cpu_growth
 
 _MIB = 1024 * 1024
 
@@ -146,47 +72,12 @@ def _sized(unit: str, size_bytes: int) -> str:
     return unit * max(1, size_bytes // len(unit))
 
 
-def _assert_linear_sweep(
-    build,
-    call,
-    *,
-    sizes: tuple[float, ...] = (1, 2, 4, 8),
-    gate: float = LINEAR_GATE_PER_DOUBLING,
-) -> None:
-    """Assert ``call`` stays linear across a four-point size sweep.
-
-    Every input is built ONCE, OUTSIDE the timer: a corpus build is a Python
-    `str` allocation, so timing it would add a per-byte constant to both sides
-    of every ratio and dilute the growth signal the cell exists to carry (the
-    file's own convention, e.g. `_lsh_signatures`). Each adjacent pair keeps
-    its own shared-CPU measurement (``min_thread_cpu_pair_ms``), so ambient
-    load and frequency shifts affect both sides of every checked ratio
-    together."""
-    texts = [build(int(mib * _MIB)) for mib in sizes]
-
-    def measure() -> list[float]:
-        cpus: list[float] = []
-        for index in range(len(texts) - 1):
-            small_ms, large_ms = min_thread_cpu_pair_ms(
-                lambda text=texts[index]: call(text),
-                lambda text=texts[index + 1]: call(text),
-            )
-            cpus.extend([small_ms, large_ms])
-        return cpus
-
-    def check(cpus: list[float]) -> None:
-        small, large = cpus
-        _assert_linear_per_doubling(small, large, 2, gate)
-
-    first_clean_ratio(measure, check, samples=3, label="the linear size sweep")
-
-
 def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -> None:
     """A later pair must use its own equal-span small CPU draw, not the
     previous pair's independently measured large CPU draw."""
     pairs = iter([(1.0, 2.0), (0.1, 1.0), (1.0, 2.0)] * 3)
     monkeypatch.setattr(
-        f"{__name__}.min_thread_cpu_pair_ms", lambda _small, _large: next(pairs)
+        "loop_harness.min_thread_cpu_pair_ms", lambda _small, _large: next(pairs)
     )
 
     with pytest.raises(AssertionError, match=r"0\.10ms -> 1\.00ms.*10\.00x"):
@@ -199,7 +90,7 @@ def test_thread_cpu_linear_pair_convicts_a_quadratic_ratio(monkeypatch) -> None:
     uses."""
     pairs = iter([(1.0, 16.0)] * 3)
     monkeypatch.setattr(
-        f"{__name__}.min_thread_cpu_pair_ms", lambda _small, _large: next(pairs)
+        "loop_harness.min_thread_cpu_pair_ms", lambda _small, _large: next(pairs)
     )
 
     with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
@@ -214,7 +105,9 @@ def test_process_cpu_growth_convicts_a_quadratic_ratio(monkeypatch) -> None:
     ``test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_sleep``
     in the timing lane)."""
     readings = iter([1.0, 16.0] * 3)
-    monkeypatch.setattr(f"{__name__}.min_process_cpu_ms", lambda *_a, **_k: next(readings))
+    monkeypatch.setattr(
+        "loop_harness.min_process_cpu_ms", lambda *_a, **_k: next(readings)
+    )
 
     with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
         _assert_process_cpu_growth(
@@ -4402,23 +4295,6 @@ def _dedup_corpus(n: int) -> list:
     return [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(n)]
 
 
-def _assert_quadratic_per_doubling(
-    small_ms: float, large_ms: float, factor: int, gate: float
-) -> None:
-    """The quadratic-class gate: cost may grow up to `gate` per doubling
-    (4.0 is the quadratic bound itself; the gate sits above it for
-    measurement noise, while any cubic shape blows through)."""
-    import math
-
-    doublings = math.log2(factor)
-    allowed = gate**doublings
-    assert large_ms < allowed * small_ms, (
-        f"cost grew {small_ms:.2f}ms -> {large_ms:.2f}ms for a {factor}x input "
-        f"({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x at {gate:.1f}x per "
-        "doubling): the sweep grew worse than its documented quadratic class"
-    )
-
-
 class TestFuzzyAlignScaling:
     @pytest.mark.timing
     def test_fuzzy_align_tokens_stays_linear_in_the_haystack(self) -> None:
@@ -4479,7 +4355,9 @@ class TestDedupNearDupPairSweepScaling:
             )
 
         def check(cpus: tuple[float, float]) -> None:
-            _assert_quadratic_per_doubling(cpus[0], cpus[1], 4, 4.5)
+            _assert_linear_per_doubling(
+                cpus[0], cpus[1], 4, 4.5, "the dedup pair-sweep class pin"
+            )
 
         first_clean_ratio(measure, check, samples=3, label="the dedup pair-sweep class pin")
 

@@ -1,13 +1,14 @@
-"""The tors-vs-upstream json_repair wall lane: prove the native port is
+"""The tors-vs-upstream json_repair CPU lane: prove the native port is
 faster than the pure-Python oracle it pins, on the same bytes, with the
 outputs asserted equal in the same cell.
 
-Every cell is a measurement (min-of-samples wall or thread CPU) plus a differential
-correctness assertion: tors.repair_json_loads(raw) ==
-json_repair.loads(raw) on the exact benchmark payload, so a perf
-comparison can never silently diverge from the parity contract. The
-oracle is json_repair at the version pinned in pyproject.toml (the same
-pin the parity suite differential-tests against).
+Every cell is a calling-thread CPU measurement (min-of-samples after one
+warmup) plus a differential correctness assertion:
+tors.repair_json_loads(raw) == json_repair.loads(raw) on the exact
+benchmark payload, so a perf comparison can never silently diverge from
+the parity contract. The oracle is json_repair at the version pinned in
+pyproject.toml (the same pin the parity suite differential-tests
+against).
 
 Corpus builders mirror benches/json_repair.rs (the Criterion cells) so
 the Python lane and the Rust lane measure the same shapes: a
@@ -17,7 +18,7 @@ dropped comma, truncation) applied to every other record.
 
 The continuation cells sit below both engines' recursion caps (tors
 raises past 200 fragments, the oracle past ~165 on the array-merge
-chain): the point is a fair wall comparison on inputs both parse. Past
+chain): the point is a fair CPU comparison on inputs both parse. Past
 the caps the engines raise (tors ValueError at MAX_NESTING, the oracle
 its own ValueError near the interpreter recursion limit): that
 both-raise shape is the parity suite's job, not this lane's.
@@ -26,7 +27,6 @@ both-raise shape is the parity suite's job, not this lane's.
 from __future__ import annotations
 
 from collections.abc import Callable
-from time import monotonic
 
 import pytest
 
@@ -36,7 +36,7 @@ pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin (cur
 
 import json_repair  # noqa: E402
 import tors  # noqa: E402
-from loop_harness import assert_grows_within  # noqa: E402
+from loop_harness import assert_grows_within, min_thread_cpu_ms  # noqa: E402
 
 _MIB = 1024 * 1024
 _SAMPLES = 5
@@ -103,19 +103,9 @@ def malformed_llm_output(target_bytes: int) -> str:
     return "".join(out)
 
 
-def _min_wall_ms(op: Callable[[str], object], arg: str) -> float:
-    op(arg)
-    best = float("inf")
-    for _ in range(_SAMPLES):
-        started = monotonic()
-        op(arg)
-        best = min(best, monotonic() - started)
-    return best * 1000.0
-
-
 def _assert_cell_beats_the_oracle(name: str, raw: str) -> None:
-    """One measurement cell: outputs equal, then tors' best wall under the
-    margin times the oracle's best wall on the same bytes."""
+    """One measurement cell: outputs equal, then tors' best thread CPU under
+    the margin times the oracle's best thread CPU on the same bytes."""
     tors_value = tors.repair_json_loads(raw, skip_json_loads=True)
     oracle_value = json_repair.loads(raw, skip_json_loads=True)
     assert tors_value == oracle_value, (
@@ -123,8 +113,12 @@ def _assert_cell_beats_the_oracle(name: str, raw: str) -> None:
         f"comparison is no longer apples-to-apples "
         f"(tors={tors_value!r:.200} oracle={oracle_value!r:.200})"
     )
-    tors_ms = _min_wall_ms(lambda p: tors.repair_json(p, skip_json_loads=True), raw)
-    oracle_ms = _min_wall_ms(lambda p: json_repair.repair_json(p, skip_json_loads=True), raw)
+    tors_ms = min_thread_cpu_ms(
+        lambda p: tors.repair_json(p, skip_json_loads=True), raw, samples=_SAMPLES
+    )
+    oracle_ms = min_thread_cpu_ms(
+        lambda p: json_repair.repair_json(p, skip_json_loads=True), raw, samples=_SAMPLES
+    )
     assert tors_ms < _MARGIN * oracle_ms, (
         f"{name}: tors {tors_ms:.2f}ms vs oracle {oracle_ms:.2f}ms "
         f"(ratio {tors_ms / oracle_ms:.3f}): the native port lost more than "
@@ -250,11 +244,11 @@ def test_punctuation_dense_number_run_scales_linearly_not_quadratically() -> Non
 
 
 # The lookahead-shape section: the seven adversarial classes the
-# lookahead-memo work fixed (per-shape wall bounds and oracle-pinned
+# lookahead-memo work fixed (per-shape CPU bounds and oracle-pinned
 # outputs live in test_json_repair_native's TestRobustness; these are the
 # scaling gates: the class, not the instance). Every cell must stay
-# linear in its input, so doubling the input may at most double the wall
-# plus measurement slack; a quadratic regression was ~4x per doubling and
+# linear in its input, so doubling the input may at most double the CPU
+# cost plus measurement slack; a quadratic regression was ~4x per doubling and
 # fails outright. Known and deliberately ungated: the duplicate-key
 # splice (`'[{' + '"a":1 '*n + '}]'`) is still O(n^2) due to Vec<char>
 # insert memmove; a ratio gate here would fail today.

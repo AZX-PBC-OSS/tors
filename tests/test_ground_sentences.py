@@ -23,7 +23,6 @@ import re
 import subprocess
 import sys
 import unicodedata
-from time import monotonic
 
 import peak_rss
 import pytest
@@ -39,14 +38,15 @@ from grounding_reference import (
 )
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from test_gil_release import _assert_loop_stays_responsive, _gap_and_wall_during
 
 import tors
 from loop_harness import (
-    _gap_was_starved,
     assert_bounded,
     assert_growth_within,
+    assert_loop_stays_responsive,
     first_clean,
+    gap_and_wall,
+    gap_was_starved,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
 )
@@ -585,31 +585,6 @@ class TestApiAbuse:
 # ---------------------------------------------------------------------------
 
 
-async def _gap_and_wall(op):
-    ticks = []
-    stop = asyncio.Event()
-
-    async def heartbeat():
-        while True:
-            ticks.append(monotonic())
-            if stop.is_set():
-                return
-            await asyncio.sleep(0.01)
-
-    task = asyncio.create_task(heartbeat())
-    await asyncio.sleep(0)
-    started = monotonic()
-    try:
-        await (op() if callable(op) else op)
-        end = monotonic()
-    finally:
-        stop.set()
-        await task
-    wall = end - started
-    worst = max((b - a for a, b in itertools.pairwise(ticks)), default=0.0)
-    return worst, wall
-
-
 class TestGilRelease:
     """Both new surfaces claim py.detach end-to-end with no Python callback
     inside the detached pass.  Heartbeat at hostile sizes."""
@@ -625,7 +600,7 @@ class TestGilRelease:
             # red side for every detach claim.
             return re.sub("x", "y", "x" * 30_000_000)
 
-        worst, wall = asyncio.run(_gap_and_wall(lambda: asyncio.to_thread(gil_held_c_call)))
+        worst, wall, *_ = gap_and_wall(lambda: asyncio.to_thread(gil_held_c_call))
         assert wall > 0.1 and worst > 0.1, (worst, wall)
 
     @pytest.mark.timing
@@ -660,7 +635,7 @@ class TestGilRelease:
             # GIL-signature ratios 0.25-0.42, gap CPU at the process's own
             # share). 0.60 sits ~1.4x above the worst measured ratio and
             # ~40% below the ~1.0 a detach regression shows; it stays under
-            # _ADVISORY_RATIO_BUDGET so the control arbitration keeps its
+            # ADVISORY_RATIO_BUDGET so the control arbitration keeps its
             # teeth.
             (212_000, 1, 0.60),
         ],
@@ -696,7 +671,7 @@ class TestGilRelease:
         # or the idle-loop control the box cannot beat are excused with a
         # printed record; a lost detach fails through every tier.
         asyncio.run(
-            _assert_loop_stays_responsive(
+            assert_loop_stays_responsive(
                 lambda: asyncio.to_thread(run_calls),
                 ratio_budget=ratio_budget,
             )
@@ -716,15 +691,13 @@ class TestGilRelease:
             # RUNNER's starvation signature is not evidence — check()
             # rejects it and first_clean retries; a GIL-signature window
             # convicts.
-            small_gap, small_wall, *_ = asyncio.run(
-                _gap_and_wall_during(
-                    lambda: asyncio.to_thread(tors.grounding_coverage, small, small)
-                )
+            small_gap, small_wall, *_ = gap_and_wall(
+                lambda: asyncio.to_thread(tors.grounding_coverage, small, small)
             )
-            big_gap, big_wall, big_cpu, big_share, big_wait = asyncio.run(
-                _gap_and_wall_during(lambda: asyncio.to_thread(tors.grounding_coverage, big, big))
+            big_gap, big_wall, big_cpu, big_share, big_wait = gap_and_wall(
+                lambda: asyncio.to_thread(tors.grounding_coverage, big, big)
             )
-            big_starved = _gap_was_starved((big_gap, big_wall, big_cpu, big_share, big_wait))
+            big_starved = gap_was_starved((big_gap, big_wall, big_cpu, big_share, big_wait))
             return small_gap, small_wall, big_gap, big_wall, big_starved
 
         def check(measured: tuple[float, float, float, float, bool]) -> None:
@@ -1386,9 +1359,9 @@ class TestGilConcurrent:
         # this host and the current DP speed, taken OUTSIDE the retried
         # samples (a fixed multi-second floor went stale when the per-cell
         # powf table landed).
-        single_gap, _ = asyncio.run(
-            _gap_and_wall(lambda: asyncio.to_thread(tors.grounding_coverage, big, big))
-        )
+        single_gap = gap_and_wall(
+            lambda: asyncio.to_thread(tors.grounding_coverage, big, big)
+        )[0]
 
         def measure() -> tuple[float, float, float, list[float]]:
             scores: list[float] = []
@@ -1400,7 +1373,7 @@ class TestGilConcurrent:
                     )
                 )
 
-            worst, wall = asyncio.run(_gap_and_wall(run_concurrent))
+            worst, wall, *_ = gap_and_wall(run_concurrent)
             return worst, wall, single_gap, scores
 
         def check(measured: tuple[float, float, float, list[float]]) -> None:

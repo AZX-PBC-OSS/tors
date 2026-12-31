@@ -1,4 +1,4 @@
-"""The is_grounded wall lane: pin the fuzzy scan's cost shape with
+"""The is_grounded CPU lane: pin the fuzzy scan's cost shape with
 machine-speed-immune ratios (never absolute times), each cell asserting its
 verdict in-cell so a perf gate can never silently diverge from the
 correctness contract.
@@ -9,29 +9,29 @@ The shapes, from src/grounded_impl.rs's contract:
   coarse window scores r = 40/41, so the coarse scan breaks within a few
   windows). The sliding-window walker means the call consumes only the
   prefix it diffed: the only O(source) work left is the exact-containment
-  floor's own containment pass. Gate: the fuzzy call's wall stays within a
+  floor's own containment pass. Gate: the fuzzy call's CPU stays within a
   small factor of a bare `claim in source` on the same bytes; before this
   PR's search-engine and windowing work the same cell measured 7.6x that
   factor at 256 KiB (247us, an O(source) Vec<char> collect plus std
   contains' non-SIMD two-way scan).
 - full-scan: an unrelated claim (nothing matches, no candidates collected,
   no refinement): the linear-in-source coarse scan. Gate: quadrupling the
-  source quadruples the wall (linear), never superlinear.
+  source quadruples the CPU cost (linear), never superlinear.
 - band-flood: the adversarial shape: seven-typo decoys at grid-aligned
   offsets keep every coarse window in the [0.5, 0.85) candidate band, so
   the refinement runs its full constant budget (64 candidates x ~17 fine
   windows) on top of the coarse scan. Gate: quadrupling the source still
-  quadruples the wall: the refinement's add-on must stay constant, not
+  quadruples the CPU cost: the refinement's add-on must stay constant, not
   per-window (a per-window refinement would blow past the slack a
   quadrupling allows). The cell's verdict is asserted too: past 64 band
   windows the real region is evicted: the pinned adversarial limit
   (test_grounded.py's eviction pin carries the oracle agreement on this
   shape at tractable sizes).
 - floor: a verbatim claim returns at the exact-containment floor: one
-  `contains` pass, no windowing. Gate: the fuzzy call's wall stays within
+  `contains` pass, no windowing. Gate: the fuzzy call's CPU stays within
   a small factor of a bare `claim in source`.
 
-This lane is the CI wall gate for this surface (the criterion suite is
+This lane is the CI timing gate for this surface (the criterion suite is
 compile-only in CI by design; `pytest -m "not timing"` deselects this lane
 in the matrix legs, the dedicated timing step runs it).
 """
@@ -44,10 +44,11 @@ import pytest
 
 import tors
 from loop_harness import (
+    assert_growth_within,
+    assert_linear_growth,
     first_clean_ratio,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
-    min_wall_pair_ms,
 )
 
 pytestmark = pytest.mark.timing
@@ -115,18 +116,21 @@ def test_early_exit_costs_little_more_than_the_floor_contains() -> None:
     assert tors.is_grounded(_CLAIM, source, fuzzy=True) is True  # in-cell verdict
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: _repeat(lambda: _contains(_CLAIM, source), _FLOOR_REPEATS),
             lambda: _repeat(lambda: _fuzzy(_CLAIM, source), _FLOOR_REPEATS),
             samples=_SAMPLES,
         )
 
     def check(walls: tuple[float, float]) -> None:
-        contains_ms, fuzzy_ms = walls
-        assert fuzzy_ms < 3.0 * contains_ms, (
-            f"early-exit fuzzy {fuzzy_ms:.3f}ms vs bare contains {contains_ms:.3f}ms"
-            f" (ratio {fuzzy_ms / contains_ms:.2f}x): O(source) work crept back"
-            " ahead of the windowed scan's exit"
+        assert_growth_within(
+            walls[0],
+            walls[1],
+            allowed=3.0,
+            label="the early-exit floor ratio",
+            claim=(
+                "O(source) work crept back ahead of the windowed scan's exit"
+            ),
         )
 
     first_clean_ratio(measure, check, samples=3, label="the early-exit floor ratio")
@@ -140,7 +144,7 @@ def test_early_exit_costs_little_more_than_the_floor_contains() -> None:
     ],
 )
 def test_linear_shapes_stay_linear(name: str, build: Callable[[int], str], claim: str) -> None:
-    """Quadrupling the source must quadruple the wall (within cache slack)
+    """Quadrupling the source must quadruple the CPU cost (within cache slack)
     on both the plain full scan (no candidates, no refinement) and the
     adversarial band flood (the refinement's full constant budget runs on
     every call): a per-window refinement or a superlinear coarse pass
@@ -153,18 +157,19 @@ def test_linear_shapes_stay_linear(name: str, build: Callable[[int], str], claim
     assert tors.is_grounded(claim, small, fuzzy=True) is False
     assert tors.is_grounded(claim, large, fuzzy=True) is False
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: _fuzzy(claim, small),
             lambda: _fuzzy(claim, large),
             samples=_SAMPLES,
         )
 
     def check(walls: tuple[float, float]) -> None:
-        small_ms, large_ms = walls
-        assert large_ms < 6.0 * small_ms, (
-            f"{name}: 256 KiB {large_ms * 1e3:.0f}us vs 64 KiB {small_ms * 1e3:.0f}us"
-            f" (ratio {large_ms / small_ms:.1f}x; linear is ~4x) — the scan"
-            " grew superlinearly in the source"
+        assert_growth_within(
+            walls[0],
+            walls[1],
+            allowed=6.0,
+            label=f"the {name} linear scan",
+            claim="the scan grew superlinearly in the source",
         )
 
     first_clean_ratio(measure, check, samples=3, label=f"the {name} linear scan")
@@ -180,18 +185,19 @@ def test_the_floor_is_one_contains_pass() -> None:
     assert tors.is_grounded(_CLAIM, source, fuzzy=True) is True  # in-cell verdict
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: _repeat(lambda: _contains(_CLAIM, source), _FLOOR_REPEATS),
             lambda: _repeat(lambda: _fuzzy(_CLAIM, source), _FLOOR_REPEATS),
             samples=_SAMPLES,
         )
 
     def check(walls: tuple[float, float]) -> None:
-        contains_ms, fuzzy_ms = walls
-        assert fuzzy_ms < 3.0 * contains_ms, (
-            f"floor fuzzy {fuzzy_ms:.3f}ms vs bare contains {contains_ms:.3f}ms"
-            f" (ratio {fuzzy_ms / contains_ms:.2f}x): work is running ahead of"
-            " the exact-containment floor"
+        assert_growth_within(
+            walls[0],
+            walls[1],
+            allowed=3.0,
+            label="the exact-containment floor ratio",
+            claim="work is running ahead of the exact-containment floor",
         )
 
     first_clean_ratio(measure, check, samples=3, label="the exact-containment floor ratio")
@@ -227,9 +233,8 @@ class TestGroundingCoverageGrowth:
             )
 
         def check(cpus: tuple[float, float]) -> None:
-            small, large = cpus
-            assert large / max(small, 1e-9) < 3.0**4, (
-                f"one-sided 16x growth grew {large / small:.2f}x (allowed < 81x)"
+            assert_linear_growth(
+                cpus[0], cpus[1], 16, 3.0, "the one-sided coverage growth"
             )
 
         first_clean_ratio(
@@ -252,9 +257,8 @@ class TestGroundingCoverageGrowth:
             )
 
         def check(cpus: tuple[float, float]) -> None:
-            small, large = cpus
-            assert large / max(small, 1e-9) < 6.0**4, (
-                f"two-sided 16x growth grew {large / small:.2f}x (allowed < 1296x)"
+            assert_linear_growth(
+                cpus[0], cpus[1], 16, 6.0, "the two-sided coverage growth"
             )
 
         first_clean_ratio(

@@ -664,7 +664,7 @@ class TestPageTables:
         heartbeat ticks, the sibling cells' regime), and the whole
         read+parse pass must keep the 10ms heartbeat alive in a to_thread
         wrap."""
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         builder = generate_pdf_table_pages(2000)
         path = tmp_path / "tables_2000x.pdf"
@@ -685,7 +685,7 @@ class TestPageTables:
                         for cell in row.cells:
                             _ = (cell.text, cell.bbox, cell.colspan, cell.rowspan)
 
-        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 class TestLayoutClassContracts:
