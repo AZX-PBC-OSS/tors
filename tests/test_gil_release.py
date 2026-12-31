@@ -46,8 +46,8 @@ without the runqueue account (macOS) the process-CPU account alone cannot
 separate a hold from the runner giving the process's share to the worker
 while the loop thread waits to be scheduled, so a ratio-budget window
 measured while the box left the process under ``SATURATED_CPU_SHARE`` of a
-core (in the ``_SATURATED_CONTENTION_RATIO_TOP`` contention band) is judged
-the runner's CPU starvation too. Tier 3 (the
+core is judged the runner's CPU starvation too, whatever the gap/wall ratio
+(a starved loop thread can miss every tick across the whole wall). Tier 3 (the
 advisory-band cells: no ratio budget, or one at/above the by-design
 GIL-held share, ``ADVISORY_RATIO_BUDGET``): the surviving GIL-signature
 windows are gated on MAGNITUDE against the cell's own by-design band

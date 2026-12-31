@@ -234,16 +234,20 @@ def _is_expected_shape(node: ast.expr) -> bool:
     return False
 
 
-def _parse_value_prefix(text: str) -> tuple[str, ast.expr] | None:
-    """Find the longest expected-value expression prefix of ``text``."""
+def _candidate_ends(text: str) -> list[int]:
     candidates = [len(text)]
     candidates.extend(
         index
         for index, char in enumerate(text)
         if char in " \n\t:;,(-\u2014" and index > 0
     )
+    return sorted(candidates, reverse=True)
+
+
+def _parse_value_prefix(text: str) -> tuple[str, ast.expr] | None:
+    """Find the longest expected-value expression prefix of ``text``."""
     seen: set[str] = set()
-    for end in sorted(candidates, reverse=True):
+    for end in _candidate_ends(text):
         candidate = text[:end].rstrip()
         if not candidate or candidate in seen:
             continue
@@ -294,6 +298,27 @@ def _join_comment_lines(lines: list[str]) -> str:
     return combined
 
 
+def _is_unrecognized_output_node(node: ast.AST) -> bool:
+    return isinstance(node, (ast.BinOp, ast.Call, ast.Attribute)) or (
+        isinstance(node, ast.Name) and node.id.isupper()
+    )
+
+
+def _is_complete_unrecognized_output_expression(text: str) -> bool:
+    parsed = _parse_value_prefix(text)
+    if parsed is not None:
+        source, _node = parsed
+        if text[len(source) :].lstrip().startswith("--"):
+            return False
+    try:
+        expression = ast.parse(text, mode="eval").body
+    except SyntaxError:
+        return False
+    if _is_expected_shape(expression):
+        return False
+    return any(_is_unrecognized_output_node(node) for node in ast.walk(expression))
+
+
 def _parse_group(lines: list[str], line_number: int) -> Expectation | None:
     text = _join_comment_lines(lines)
     head = text.lstrip()
@@ -318,15 +343,25 @@ def _parse_group(lines: list[str], line_number: int) -> Expectation | None:
             raw_text=text,
         )
     parsed = _parse_value_prefix(text)
-    if parsed is not None:
+    if parsed is not None and not _is_complete_unrecognized_output_expression(text):
         source, node = parsed
         return ValueExpectation(
             line=line_number, source=source, node=node, raw_text=text
         )
     raw = _raw_expected_prefix(text)
-    if raw is not None:
+    if raw is not None and not _is_complete_unrecognized_output_expression(text):
         return ValueExpectation(line=line_number, source=raw, node=None, raw_text=text)
     return None
+
+
+def _is_numeric_output(node: ast.expr) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    )
 
 
 def _parse_inline(text: str, line_number: int) -> Expectation | None:
@@ -342,15 +377,48 @@ def _parse_inline(text: str, line_number: int) -> Expectation | None:
             raw_text=text,
         )
     parsed = _parse_value_prefix(stripped)
-    if parsed is None:
+    if parsed is None or _is_complete_unrecognized_output_expression(stripped):
         return None
     source, node = parsed
     remainder = stripped[len(source) :].lstrip()
-    if remainder and not remainder.startswith(
-        (":", ";", ",", "(", "--", "\u2014", "->")
+    if (
+        remainder
+        and not remainder.startswith((":", ";", ",", "(", "--", "\u2014", "->"))
+        and _is_numeric_output(node)
     ):
         return None
     return ValueExpectation(line=line_number, source=source, node=node, raw_text=text)
+
+
+def _is_unrecognized_output_expression(text: str) -> bool:
+    for end in _candidate_ends(text):
+        candidate = text[:end].rstrip()
+        if not candidate:
+            continue
+        try:
+            expression = ast.parse(candidate, mode="eval").body
+        except SyntaxError:
+            continue
+        nodes = list(ast.walk(expression))
+        # A call-shaped prefix is an output even with a free-form explanation,
+        # except for big-O complexity notation. Attribute-only prefixes may be
+        # prose, such as ``image.data is ...``.
+        is_complexity = (
+            isinstance(expression, ast.Call)
+            and isinstance(expression.func, ast.Name)
+            and expression.func.id == "O"
+        )
+        if is_complexity:
+            return False
+        if any(isinstance(node, ast.Call) for node in nodes):
+            return True
+        remainder = text[len(candidate) :].lstrip()
+        if remainder and not remainder.startswith(
+            (":", ";", ",", "(", "--", "\u2014", "->")
+        ):
+            continue
+        return any(_is_unrecognized_output_node(node) for node in nodes)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -793,6 +861,12 @@ class _BlockTransformer:
             expected = _parse_group(group_lines, end + 1)
             if expected is not None:
                 return expected
+            text = _join_comment_lines(group_lines)
+            if _is_unrecognized_output_expression(text):
+                raise AssertionError(
+                    f"{self.block.block_id}: unrecognized documented output at "
+                    f"code line {self.block.line + end}: {text!r}"
+                )
         inline = self.inline_comments.get(end)
         if inline is not None:
             if is_print:
@@ -803,7 +877,15 @@ class _BlockTransformer:
                         text=raw_text,
                         raw_text=raw_text,
                     )
-            return _parse_inline(inline.text, end)
+            expected = _parse_inline(inline.text, end)
+            if expected is not None:
+                return expected
+            text = _strip_comment(inline.text).strip()
+            if _is_unrecognized_output_expression(text):
+                raise AssertionError(
+                    f"{self.block.block_id}: unrecognized documented output at "
+                    f"code line {self.block.line + end - 1}: {text!r}"
+                )
         return None
 
     def transform_block(self, module: ast.Module) -> ast.Module:

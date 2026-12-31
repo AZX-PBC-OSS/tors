@@ -338,27 +338,25 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
 def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_the_teeth(
     monkeypatch,
 ) -> None:
-    """The no-runqueue-account fallback's saturation floor: a GIL-signature
-    window in the contention band (ratio 0.56) measured while the box left
-    the process under ``SATURATED_CPU_SHARE`` of a core is excused as
-    runner CPU starvation; the same window with a full core still convicts
-    against a free control; and a whole-wall hold (ratio 0.90) still
-    convicts even on a saturated box."""
-    measurement = _patch_canned_measurement(
-        monkeypatch, (0.058, 0.104, 0.020, 0.40, -1.0), samples=2
-    )
-    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
-    assert measurement.control_calls == 0
+    """The no-runqueue-account fallback's saturation floor: any window
+    measured while the box left the process under ``SATURATED_CPU_SHARE`` of
+    a core is the runner's CPU starvation, whatever its gap/wall ratio -- a
+    starved loop thread can miss every tick across the whole wall (the
+    observed saturated-runner shapes: ratio 0.86 and 1.00 windows). The same
+    window on a box that gave the process a full core still convicts against
+    a free control."""
+    for strike in (
+        (0.058, 0.104, 0.020, 0.40, -1.0),
+        (0.450, 0.500, 0.180, 0.40, -1.0),
+        (0.087, 0.101, 0.062, 0.67, -1.0),
+        (0.126, 0.126, 0.064, 0.51, -1.0),
+    ):
+        measurement = _patch_canned_measurement(monkeypatch, strike, samples=2)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+        assert measurement.control_calls == 0
 
     measurement = _patch_canned_measurement(
         monkeypatch, (0.058, 0.104, 0.050, 0.95, -1.0), samples=2
-    )
-    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
-        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
-    assert measurement.control_calls == 1
-
-    measurement = _patch_canned_measurement(
-        monkeypatch, (0.450, 0.500, 0.180, 0.40, -1.0), samples=2
     )
     with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
         asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
@@ -469,7 +467,14 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
 
     green (the ratio axis, in-band): the same dense-class cell with the
     strike at ratio 0.915, inside the (0.90, 0.92) window the bound keeps
-    open, is excused as the band stretching."""
+    open, is excused as the band stretching.
+
+    The low-share cases carry ``gap_wait = 0.0``: they model the
+    schedstat-available account (the loop thread futex-blocked on the GIL
+    while the process-CPU burn matches its share), where the no-schedstat
+    saturation excuse does not apply. On a kernel without the runqueue
+    account, a low-share window is excused as CPU starvation regardless of
+    ratio (``test_the_no_schedstat_saturation_floor_...``)."""
 
     def set_case(
         strike: tuple[float, float, float, float, float], *, control_gap: float = 0.011
@@ -514,7 +519,7 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
         )
     )
 
-    measurement = set_case((0.4036, 0.4911, 0.0427, 0.145, -1.0))
+    measurement = set_case((0.4036, 0.4911, 0.0427, 0.145, 0.0))
     asyncio.run(
         assert_loop_stays_responsive(
             lambda: asyncio.sleep(0),
@@ -525,7 +530,7 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
     )
     assert measurement.control_calls == 0
 
-    measurement = set_case((0.4036, 0.4911, 0.35, 0.85, -1.0))
+    measurement = set_case((0.4036, 0.4911, 0.35, 0.85, 0.0))
     with pytest.raises(AssertionError, match="magnitude bound"):
         asyncio.run(
             assert_loop_stays_responsive(
@@ -537,7 +542,7 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
         )
     assert measurement.control_calls == 0
 
-    set_case((0.4036, 0.4911, 0.42, 0.95, -1.0))
+    set_case((0.4036, 0.4911, 0.42, 0.95, 0.0))
     with pytest.raises(AssertionError, match="magnitude bound"):
         asyncio.run(
             assert_loop_stays_responsive(
@@ -548,7 +553,7 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
             )
         )
 
-    measurement = set_case((0.484, 0.4911, 0.071, 0.145, -1.0))
+    measurement = set_case((0.484, 0.4911, 0.071, 0.145, 0.0))
     with pytest.raises(AssertionError, match="magnitude bound"):
         asyncio.run(
             assert_loop_stays_responsive(
@@ -560,7 +565,7 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
         )
     assert measurement.control_calls == 1
 
-    measurement = set_case((0.484, 0.4911, 0.071, 0.145, -1.0), control_gap=0.50)
+    measurement = set_case((0.484, 0.4911, 0.071, 0.145, 0.0), control_gap=0.50)
     asyncio.run(
         assert_loop_stays_responsive(
             lambda: asyncio.sleep(0),

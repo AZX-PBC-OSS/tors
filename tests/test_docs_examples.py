@@ -306,6 +306,160 @@ def test_documented_output_edit_in_a_temp_copy_fails(tmp_path: Path) -> None:
         execute_block(mutated_blocks[0], {})
 
 
+def test_unrecognized_documented_output_shape_fails(tmp_path: Path) -> None:
+    shutil.copy(ROOT / "README.md", tmp_path / "README.md")
+    (tmp_path / "docs").mkdir()
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    mutated_output = readme.replace(
+        "# 'line one\\n\\nline two'",
+        '# SomeOtherClass(value="line one")',
+        1,
+    )
+    (tmp_path / "README.md").write_text(mutated_output, encoding="utf-8")
+    blocks = docs_examples.iter_python_blocks(tmp_path)
+
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(blocks[0], {})
+
+
+def test_unrecognized_inline_output_shape_fails() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "actual"\nanswer  # SomeOtherClass(value="actual")',
+    )
+
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(block, {})
+
+    nested = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = {"x": "actual"}\nanswer  # {"x": SomeOtherClass(value="actual")}',
+    )
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(nested, {})
+
+
+def test_unrecognized_arithmetic_output_shape_fails() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code="answer = 1\nanswer\n# 1 + 2",
+    )
+
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(block, {})
+
+
+def test_unrecognized_named_output_shape_fails() -> None:
+    block = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code=(
+            "import uuid\n"
+            "answer = (7, uuid.RFC_4122)\n"
+            "answer\n"
+            "# (7, RFC_4123)"
+        ),
+    )
+
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(block, {})
+
+
+def test_unrecognized_output_expression_with_prose_suffix_fails() -> None:
+    grouped = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "actual"\nanswer\n# SomeOtherClass(value="actual")  (repr)',
+    )
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(grouped, {})
+
+    inline = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "actual"\nanswer  # SomeOtherClass(value="actual") -- repr',
+    )
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(inline, {})
+
+    free_form_suffix = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code=(
+            'answer = "actual"\nanswer\n'
+            '# SomeOtherClass(value="actual") whenever the value is returned'
+        ),
+    )
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(free_form_suffix, {})
+
+    compound = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "actual"\nanswer\n# "actual" + SomeOtherClass(value="actual")',
+    )
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(compound, {})
+
+    raw_compound = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "actual"\nanswer\n# PdfFormField(name="actual") + SomeOtherClass()',
+    )
+    with pytest.raises(AssertionError, match="unrecognized documented output"):
+        execute_block(raw_compound, {})
+
+
+def test_output_with_explanatory_suffix_is_checked() -> None:
+    matching = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "actual"\nanswer\n# "actual" whenever the value is returned',
+    )
+    assert execute_block(matching, {}) == 1
+
+    mismatching = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = "other"\nanswer\n# "actual" whenever the value is returned',
+    )
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(mismatching, {})
+
+
+def test_inline_output_with_explanatory_suffix_is_checked() -> None:
+    matching = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = True\nanswer  # True whenever the pipeline changes nothing',
+    )
+    assert execute_block(matching, {}) == 1
+
+    mismatching = DocBlock(
+        source="example.md",
+        line=1,
+        index=0,
+        code='answer = False\nanswer  # True whenever the pipeline changes nothing',
+    )
+    with pytest.raises(AssertionError, match="output mismatch"):
+        execute_block(mismatching, {})
+
+
 def test_unparseable_new_block_is_rejected(tmp_path: Path) -> None:
     (tmp_path / "docs").mkdir()
     (tmp_path / "README.md").write_text(

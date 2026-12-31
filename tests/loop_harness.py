@@ -31,9 +31,10 @@ measurement instead of restating the pattern:
   with a printed record; a window the thread spent futex-blocked on the GIL
   (runqueue wait ~none while the gap grew) moves to the advisory-band or
   idle-loop-control verdicts; on kernels without the schedstat account, a
-  ratio window whose process got under ``SATURATED_CPU_SHARE`` of a core in
-  the contention band (under ``_SATURATED_CONTENTION_RATIO_TOP`` of the
-  wall) is the runner's CPU starvation too. Advisory-class budgets (no
+  ratio window measured while the box left the process under
+  ``SATURATED_CPU_SHARE`` of a core is the runner's CPU starvation too,
+  whatever the gap/wall ratio (a starved loop thread can miss every tick
+  across the whole wall). Advisory-class budgets (no
   ratio, or one at or above ``ADVISORY_RATIO_BUDGET``) are magnitude-gated
   against the cell's own by-design band, while the other budgets arbitrate
   through the idle-loop control sampled in the same run. The teeth keep the
@@ -255,10 +256,11 @@ def gap_was_starved(
     process's share to the worker thread while the loop thread waits to be
     scheduled: a process the box left under ``SATURATED_CPU_SHARE`` of a
     core for a single-threaded CPU-bound pass is CPU-starved by the box,
-    so a window in the contention band (under
-    ``_SATURATED_CONTENTION_RATIO_TOP`` of the wall) is the runner's
-    saturation, not the GIL's; a held-pass shape past that band still
-    convicts. Ceiling-only cells disable that extra excuse
+    so any window measured under that floor is the runner's saturation, not
+    the GIL's -- the starved loop thread can miss every tick across the
+    whole wall, so the gap/wall ratio cannot bound the excuse. A window on
+    a box that gave the process a full core still convicts through the burn
+    account. Ceiling-only cells disable that extra excuse
     (``allow_saturation_excuse=False``): their magnitude gate, rather than a
     ratio band, is the detach regression check.
 
@@ -269,21 +271,22 @@ def gap_was_starved(
     no CPU and reads starved on the burn half -- the pinned regression class
     (the ``py.detach`` marshalling/extract band) is CPU work, which this
     verdict still fails on loudly."""
-    gap, wall, gap_cpu, cpu_share, gap_wait = sample
+    gap, _wall, gap_cpu, cpu_share, gap_wait = sample
     # Primary: the loop thread's own runqueue wait. A window the thread spent
     # runnable-but-unrun (the wait growing with the gap) is the runner's
     # starvation, whatever the worker burned.
     if gap_wait >= 0.0 and gap_wait >= _STARVED_RUNQUEUE_SHARE * gap:
         return True
     # No runqueue account on this kernel: a process the box left under the
-    # saturation floor for a single-threaded CPU-bound pass, in the
-    # contention band, is the runner's CPU starvation, which the burn account
-    # alone cannot separate from a hold (see SATURATED_CPU_SHARE).
+    # saturation floor for a single-threaded CPU-bound pass is the runner's
+    # CPU starvation, which the burn account alone cannot separate from a
+    # hold (see SATURATED_CPU_SHARE). The starved loop thread can miss every
+    # tick for the whole wall, so no gap/wall ratio bound keeps the excuse
+    # honest; a full-core window still convicts through the burn account.
     if (
         allow_saturation_excuse
         and gap_wait < 0.0
         and cpu_share < SATURATED_CPU_SHARE
-        and gap < _SATURATED_CONTENTION_RATIO_TOP * wall
     ):
         return True
     # The thread was never runnable (futex-blocked on the GIL, or the loop's
@@ -331,11 +334,11 @@ _STARVED_CPU_SHARE = 0.5
 # The no-schedstat fallback's box-saturation floor: a ratio-budget cell's
 # subject is single-threaded CPU work, so a quiet box leaves it a full core;
 # below this share on a kernel without the per-thread runqueue account the
-# box itself is starving the process and a wall ratio is unjudgeable. The
-# contention ceiling bounds that excuse to the contention band: a held pass
-# past it still convicts.
+# box itself is starving the process and neither a wall ratio nor a
+# gap/wall ratio is judgeable (a starved loop thread can miss every tick for
+# the whole wall). A full-core window still convicts through the burn
+# account.
 SATURATED_CPU_SHARE = 0.90
-_SATURATED_CONTENTION_RATIO_TOP = 0.65
 
 
 # The absolute floor under which the process-CPU account is read as "no

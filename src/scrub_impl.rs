@@ -30650,11 +30650,28 @@ mod tests {
         let mut memo = ConninfoLineMemo::default();
         for arity in 0..=MAX_CONNINFO_ARITY {
             assert!(memo.view_mut(text, 0, arity).is_some(), "arity {arity}");
+        }
+        #[cfg(feature = "python")]
+        let ((), cached_views) = crate::counting_alloc::measure_allocations(|| {
+            for arity in 0..=MAX_CONNINFO_ARITY {
+                assert!(
+                    memo.view_mut(text, 0, arity).is_some(),
+                    "cached arity {arity}"
+                );
+            }
+        });
+        #[cfg(not(feature = "python"))]
+        for arity in 0..=MAX_CONNINFO_ARITY {
             assert!(
                 memo.view_mut(text, 0, arity).is_some(),
                 "cached arity {arity}"
             );
         }
+        #[cfg(feature = "python")]
+        assert_eq!(
+            cached_views.calls, 0,
+            "cached conninfo views were rebuilt: {cached_views:?}"
+        );
         assert!(memo.view_mut(text, 0, MAX_CONNINFO_ARITY + 1).is_none());
         for arity in 0..=MAX_CONNINFO_ARITY {
             assert!(

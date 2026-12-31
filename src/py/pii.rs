@@ -349,7 +349,7 @@ fn render_char_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::py::counting_alloc::measure_allocations;
+    use crate::counting_alloc::measure_allocations;
 
     #[test]
     fn report_span_names_are_static_and_do_not_allocate_per_span() {

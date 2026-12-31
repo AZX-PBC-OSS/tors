@@ -152,6 +152,10 @@
 //! `--features full,documents,pdf-render-tests`, the lean
 //! `--features redaction,utf16`, or standalone `--features fold`).
 
+#[cfg(all(test, any(feature = "python", feature = "documents")))]
+#[path = "../tests/support/counting_alloc.rs"]
+pub(crate) mod counting_alloc;
+
 // Crate-private helpers shared by the per-surface features below:
 // CPython-exact word/space classification and whitespace collapsing
 // (`char_class_impl`), the wall-clock deadline arithmetic (`deadline_impl`),

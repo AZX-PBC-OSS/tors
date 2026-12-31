@@ -15016,7 +15016,7 @@ import tors.documents
 tors.documents.pdf_page_labels("labeled.pdf")
 # ['iii', 'iv', 'v', 'A-1', 'A-2', 'cover']
 #  lower-roman from 3, decimal with the "A-" prefix, the constant "cover"
-tors.documents.pdf_page_labels("two_page.pdf")   # a tree-less PDF
+tors.documents.pdf_page_labels("two_page.pdf")   # no /PageLabels tree
 # [None, None]: declared nowhere — fabricating the ordinal is the caller's call
 ```
 

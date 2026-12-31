@@ -19821,6 +19821,17 @@ mod tests {
                 .collect();
 
             let mut memo = RunMemo::new(&charsets, &text);
+            #[cfg(feature = "python")]
+            let ((), dense_build) = crate::counting_alloc::measure_allocations(|| {
+                for (&pos, &want) in positions.iter().zip(&expected) {
+                    assert_eq!(
+                        seg.match_end(bytes, pos, &mut memo),
+                        want,
+                        "forward probe at {pos}"
+                    );
+                }
+            });
+            #[cfg(not(feature = "python"))]
             for (&pos, &want) in positions.iter().zip(&expected) {
                 assert_eq!(
                     seg.match_end(bytes, pos, &mut memo),
@@ -19828,6 +19839,22 @@ mod tests {
                     "forward probe at {pos}"
                 );
             }
+            #[cfg(feature = "python")]
+            assert!(
+                dense_build.bytes >= text.len(),
+                "the default budget never built its dense delimited table: {dense_build:?}"
+            );
+            #[cfg(feature = "python")]
+            let ((), dense_reuse) = crate::counting_alloc::measure_allocations(|| {
+                for (&pos, &want) in positions.iter().zip(&expected).rev() {
+                    assert_eq!(
+                        seg.match_end(bytes, pos, &mut memo),
+                        want,
+                        "backward probe at {pos}"
+                    );
+                }
+            });
+            #[cfg(not(feature = "python"))]
             for (&pos, &want) in positions.iter().zip(&expected).rev() {
                 assert_eq!(
                     seg.match_end(bytes, pos, &mut memo),
@@ -19835,6 +19862,11 @@ mod tests {
                     "backward probe at {pos}"
                 );
             }
+            #[cfg(feature = "python")]
+            assert_eq!(
+                dense_reuse.calls, 0,
+                "the dense delimited table was rebuilt on later probes: {dense_reuse:?}"
+            );
             for pos in 0..=text.len() {
                 if let Some(end) = seg.match_end(bytes, pos, &mut memo) {
                     assert!(end > pos && end <= text.len(), "bad end at {pos}");

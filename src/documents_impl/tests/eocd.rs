@@ -795,8 +795,8 @@ fn dense_central_signature_flood_stays_exact_with_bounded_index_memory() {
     }
 
     let candidates = eocd_candidates(&bytes);
-    let mut index = EocdScanIndex::new(&bytes, 0);
-    let ((), retained) = measure_retained(|| {
+    let (_index, retained) = measure_retained(|| {
+        let mut index = EocdScanIndex::new(&bytes, 0);
         for &pos in &candidates {
             assert!(
                 resolve_eocd(&mut index, pos)
@@ -804,6 +804,7 @@ fn dense_central_signature_flood_stays_exact_with_bounded_index_memory() {
                     .is_none()
             );
         }
+        index
     });
     assert!(
         retained.live_bytes <= bytes.len() / 8,
@@ -928,11 +929,12 @@ fn normal_and_single_decoy_scans_allocate_neither_eocd_index() {
         ("zip64", zip64.as_slice()),
     ] {
         let candidates = eocd_candidates(bytes);
-        let mut index = EocdScanIndex::new(bytes, 0);
-        let ((), retained) = measure_retained(|| {
+        let (_index, retained) = measure_retained(|| {
+            let mut index = EocdScanIndex::new(bytes, 0);
             for &pos in &candidates {
                 let _ = resolve_eocd(&mut index, pos).expect("normal scan must not error");
             }
+            index
         });
         assert_eq!(
             retained.live_bytes, 0,
@@ -968,12 +970,12 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
                     .map(|found| (found.records, found.base, found.delta))
             })
             .collect();
-        let mut forced_index = EocdScanIndex {
-            direct_central_scan_bytes: window.len(),
-            direct_zip64_scan_bytes: window.len(),
-            ..EocdScanIndex::new(window, base as u64)
-        };
-        let ((), retained) = measure_retained(|| {
+        let (_forced_index, retained) = measure_retained(|| {
+            let mut forced_index = EocdScanIndex {
+                direct_central_scan_bytes: window.len(),
+                direct_zip64_scan_bytes: window.len(),
+                ..EocdScanIndex::new(window, base as u64)
+            };
             for (&pos, &expected) in candidates.iter().zip(&direct_results) {
                 let forced = resolve_eocd(&mut forced_index, pos)
                     .expect("forced-index windowed scan must not error")
@@ -983,6 +985,7 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
                     "{label}: forced-index windowed resolution drifted from direct walk at pos={pos}"
                 );
             }
+            forced_index
         });
         assert!(
             retained.live_bytes > 0,
