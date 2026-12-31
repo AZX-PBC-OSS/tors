@@ -578,6 +578,62 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
     assert measurement.control_calls == 1
 
 
+def test_the_rank_fuse_aio_boundary_ratio_binds_the_advisory_band(
+    monkeypatch,
+) -> None:
+    """The rank_fuse aio twin's pinned parameter combination, with canned
+    samples (no wall-clock measurement): ``ratio_budget=0.80`` with
+    ``band_ratio_top=0.85 / 1.15``, ``band_top_s=0.170``,
+    ``abs_ceiling_s=0.400``, ``samples=4``. The combination makes the shared
+    gate compute max(0.80, 1.15 x (0.85 / 1.15)) == 0.85 exactly in IEEE-754
+    float64, pinning the twin's advisory ratio bound strictly at 0.85 -- the
+    bare final-sample allowance the twin consolidated from.
+
+    green (band stretch): a non-starved GIL-signature strike at ratio 0.849
+    stays inside the 0.85 bound and is excused as the by-design band
+    stretching, without consulting the idle-loop control.
+
+    red (the teeth): the same GIL-signature strike at ratio 0.85 -- the
+    bound itself -- and at 0.8505 sit INSIDE the gap band (4 x 170ms =
+    680ms), so the ratio axis alone convicts: a strike at or past the old
+    allowance still raises after every one of the 4 samples is dirty. The
+    0.95 CPU share keeps the no-schedstat saturation excuse disarmed, so
+    the strike carries the true GIL signature (the burn matching the
+    process's own share, the loop thread futex-blocked)."""
+
+    def set_case(ratio: float) -> _CannedMeasurement:
+        # A 0.5s wall puts every ratio here past both budgets (the 0.400s
+        # ceiling and the 0.80 ratio budget) while keeping every gap inside
+        # the gap band, so the ratio axis is the only axis in play; the burn
+        # (0.40s of a 0.95-share window) matches the process's own rate, the
+        # GIL signature's account shape.
+        return _patch_canned_measurement(
+            monkeypatch, (ratio * 0.5, 0.5, 0.40, 0.95, 0.0), samples=4
+        )
+
+    def run_twin_verdict() -> None:
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                samples=4,
+                band_top_s=0.170,
+                band_ratio_top=0.85 / 1.15,
+                abs_ceiling_s=0.400,
+            )
+        )
+
+    measurement = set_case(0.849)
+    run_twin_verdict()
+    assert measurement.subject_calls == 4 and measurement.control_calls == 0
+
+    for ratio in (0.85, 0.8505):
+        measurement = set_case(ratio)
+        with pytest.raises(AssertionError, match="magnitude bound"):
+            run_twin_verdict()
+        assert measurement.subject_calls == 4 and measurement.control_calls == 0
+
+
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
     """``min_thread_cpu_ms`` reads the thread clock, not the wall clock:
     time descheduled advances only the wall, while four times the on-CPU work
