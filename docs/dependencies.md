@@ -280,8 +280,10 @@ satisfies the allowlist.
 
 The count above is the current lock state: json_repair, the documents
 engine tree, and the jsonschema 0.68 bump's diesel and darling subtrees all
-in (0.68 dropped the getrandom 0.3 WASI tail: wasip2, wit-bindgen, and r-efi
-5), plus the JCS surface's one new entry: `ryu-js` 1.0.4,
+in (diesel and darling are lock-only entries via email_address 0.3.1's
+optional `diesel_support` feature, which no build elects; 0.68 dropped the
+getrandom 0.3 WASI tail: wasip2, wit-bindgen, and r-efi 5), plus the JCS
+surface's one new entry: `ryu-js` 1.0.4,
 a zero-dependency leaf that grew the runtime closure by exactly one
 package (the direct edge is owned by `json`, so the lean and WASM graphs are
 unchanged). The json_repair port's four direct dependencies grew the
