@@ -28,10 +28,11 @@ across calls), so it needs to be right before any proof-generation API is
 added on top, not patched in retroactively once one lands.
 
 ``merkle_diff(chunks_a: list[bytes], chunks_b: list[bytes]) -> list[int]``
-reports every index where the two lists' chunks differ, comparing 32-byte
-leaf digests rather than raw contents; every index at or beyond the shorter
-list's length is reported (no counterpart to compare against). It does not
-walk a tree; see ``src/merkle_impl.rs`` for why one buys nothing here.
+reports every index where the two lists' chunks differ, comparing raw
+chunk bytes directly (equal chunks are never hashed); every index at or
+beyond the shorter list's length is reported (no counterpart to compare
+against). It does not walk a tree; see ``src/merkle_impl.rs`` for why one
+buys nothing here.
 
 Proven three ways below: (a) a hand-rolled reference tree builder
 (``_reference_root``) that reimplements the RFC 6962-style scheme from

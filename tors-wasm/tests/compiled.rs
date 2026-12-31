@@ -1310,22 +1310,38 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
             r#"Authorization: CustomScheme "public-a", secret-b"#,
         ] {
             let redactor = exempting(json!([r#"CustomScheme "public-"#]));
+            let expected = if spec == "log:all" {
+                "Authorization: CustomScheme ***"
+            } else {
+                text
+            };
             assert_eq!(
                 redactor.scrub(text).expect("a scan"),
-                text,
+                expected,
                 "{spec} {text:?}"
             );
-            assert!(!redactor.contains(text).expect("a scan"), "{spec} {text:?}");
+            assert_eq!(
+                redactor.contains(text).expect("a scan"),
+                spec == "log:all",
+                "{spec} {text:?}"
+            );
         }
 
         // A `#auth-param` list is one structured credential, so an exemption
         // that matches it covers the whole value and never takes it apart.
+        // Under `log:all`, an exempt strict candidate falls back to the
+        // non-strict credential-only span, whose subject excludes the scheme.
         let params = "Authorization: CustomScheme public-a=1, secret-b=2";
+        let expected_params = if spec == "log:all" {
+            "Authorization: CustomScheme ***"
+        } else {
+            params
+        };
         assert_eq!(
             exempting(json!(["CustomScheme public-"]))
                 .scrub(params)
                 .expect("a scan"),
-            params,
+            expected_params,
             "{spec}"
         );
 
@@ -1338,6 +1354,22 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
                 "allow_exact": ["CustomScheme public-a, secret-b"],
                 "allow_prefixes": prefixes,
             }]}));
+            if spec == "log:all" {
+                assert_eq!(
+                    redactor.scrub(text).expect("a scan"),
+                    "Authorization: CustomScheme ***",
+                    "{spec}"
+                );
+                assert!(redactor.contains(text).expect("a scan"), "{spec}");
+                assert_eq!(
+                    spans(&parse_json(
+                        &redactor.find_spans_json(text, true).expect("a scan")
+                    )),
+                    vec![(28, 46, "auth".to_owned())],
+                    "{spec}"
+                );
+                continue;
+            }
             assert_eq!(redactor.scrub(text).expect("a scan"), text, "{spec}");
             assert!(!redactor.contains(text).expect("a scan"), "{spec}");
             assert!(
@@ -1348,6 +1380,99 @@ fn strict_auth_allowlists_keep_atomic_credentials_whole() {
                 "{spec} reports no span for a whole-value exemption"
             );
         }
+    }
+}
+
+#[test]
+fn compiled_ambiguous_unknown_scheme_spans_are_whole_and_atomic() {
+    let extended = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended"
+    }]}));
+    let text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+    assert_eq!(extended.scrub(text).expect("a scan"), "Authorization: ***");
+    assert_eq!(
+        spans(&parse_json(
+            &extended.find_spans_json(text, true).expect("a scan")
+        )),
+        vec![(15, 49, "auth".to_owned())]
+    );
+    assert_eq!(js_slice(text, 15, 49), "AbcdefGhijKlmnop token=SECRETALPHA");
+    let marker = "Authorization: AbcdefGhijKlmnop ***";
+    assert_eq!(
+        extended.scrub(marker).expect("a scan"),
+        "Authorization: *** ***"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &extended.find_spans_json(marker, true).expect("a scan")
+        )),
+        vec![(15, 31, "auth".to_owned())]
+    );
+
+    let whole_exact = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended",
+        "allow_exact": ["AbcdefGhijKlmnop token=SECRETALPHA"]
+    }]}));
+    assert_eq!(whole_exact.scrub(text).expect("a scan"), text);
+    assert!(
+        spans(&parse_json(
+            &whole_exact.find_spans_json(text, true).expect("a scan")
+        ))
+        .is_empty()
+    );
+    let suffix_exact = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "auth", "builtin": "log:auth_headers_extended",
+        "allow_exact": ["token=SECRETALPHA"]
+    }]}));
+    assert_eq!(
+        suffix_exact.scrub(text).expect("a scan"),
+        "Authorization: ***"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &suffix_exact.find_spans_json(text, true).expect("a scan")
+        )),
+        vec![(15, 49, "auth".to_owned())]
+    );
+
+    for (preset, nested_want) in [
+        ("log:default", "Authorization: Bearer X-Authorization: ***"),
+        ("log:all", "Authorization: Bearer ***"),
+    ] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "auth", "builtin": preset
+        }]}));
+        let folded_text =
+            "Authorization: Bearer abc\nX-Authorization: CustomSchemeSignature token=secret";
+        let folded_want = "Authorization: Bearer ***\nX-Authorization: ***";
+        assert_eq!(redactor.scrub(folded_text).expect("a scan"), folded_want);
+        assert_eq!(
+            redactor
+                .scrub_folded(folded_text, Some("renderless"), None, None, &[])
+                .expect("a folded scan"),
+            folded_want,
+            "{preset}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(folded_want, Some("renderless"), None, None, &[])
+                .expect("a fixed-point folded scan"),
+            folded_want,
+            "{preset}"
+        );
+        let nested = "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret";
+        assert_eq!(
+            redactor.scrub(nested).expect("a scan"),
+            nested_want,
+            "{preset}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(nested, Some("renderless"), None, None, &[])
+                .expect("a nested folded scan"),
+            nested_want,
+            "{preset}"
+        );
     }
 }
 
@@ -3762,6 +3887,202 @@ fn spec_integer_upper_bound_is_inclusive() {
 }
 
 #[test]
+fn spec_integer_ceiling_distinguishes_parser_and_semantic_limits() {
+    let ceiling = u64::from(u32::MAX);
+    let over = ceiling + 1;
+    let prefix = |fields: Value| {
+        let mut rule = json!({
+            "kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 1
+        });
+        for (key, value) in fields.as_object().expect("fields") {
+            rule[key] = value.clone();
+        }
+        json!({"rules": [rule]})
+    };
+    let segment = |segment: Value| json!({"rules": [{"kind": "segment", "name": "x", "segments": [segment]}]});
+
+    let parser_bounded = [
+        (
+            "min_tail",
+            prefix(json!({"min_tail": ceiling})),
+            prefix(json!({"min_tail": over})),
+        ),
+        (
+            "max_tail",
+            prefix(json!({"max_tail": ceiling})),
+            prefix(json!({"max_tail": over})),
+        ),
+        (
+            "min",
+            segment(json!({"kind": "run", "charset": "digits", "min": ceiling})),
+            segment(json!({"kind": "run", "charset": "digits", "min": over})),
+        ),
+        (
+            "max",
+            segment(json!({"kind": "run", "charset": "digits", "min": 1, "max": ceiling})),
+            segment(json!({"kind": "run", "charset": "digits", "min": 1, "max": over})),
+        ),
+        (
+            "min_parts",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": over}),
+            ),
+        ),
+        (
+            "max_parts",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": 1, "max_parts": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_parts": 1, "max_parts": over}),
+            ),
+        ),
+        (
+            "min_part_len",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": over}),
+            ),
+        ),
+        (
+            "max_part_len",
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": 1, "max_part_len": ceiling}),
+            ),
+            segment(
+                json!({"kind": "delimited", "delim": "/", "charset": "digits", "min_part_len": 1, "max_part_len": over}),
+            ),
+        ),
+    ];
+    for (field, accepted, refused) in parser_bounded {
+        assert!(
+            Redactor::from_json(&accepted.to_string()).is_ok(),
+            "{field} accepts u32::MAX"
+        );
+        let error = Redactor::from_json(&refused.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} rejects u32::MAX + 1"));
+        assert_eq!(error.code(), ErrorCode::InvalidSpec, "{field}");
+        assert!(
+            error
+                .message()
+                .contains(&format!("{field} must be an integer in 0..={}", u32::MAX)),
+            "{field}: {}",
+            error.message()
+        );
+    }
+
+    let semantic_cases = [
+        (
+            "max_sep_bytes",
+            json!({"rules": [{"kind": "context", "name": "x", "phrases": ["id"],
+                "value_segments": [{"kind": "run", "charset": "digits", "min": 1}],
+                "max_sep_bytes": ceiling}]}),
+            json!({"rules": [{"kind": "context", "name": "x", "phrases": ["id"],
+                "value_segments": [{"kind": "run", "charset": "digits", "min": 1}],
+                "max_sep_bytes": over}]}),
+            "max_sep_bytes must be in 1..=32",
+        ),
+        (
+            "max",
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": 1, "max": ceiling}),
+            ),
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": 1, "max": over}),
+            ),
+            "repeat max must be in 1..=16",
+        ),
+        (
+            "min",
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": ceiling, "max": 1}),
+            ),
+            segment(
+                json!({"kind": "repeat", "item": {"kind": "literal", "value": "a"}, "min": over, "max": 1}),
+            ),
+            "repeat min must be <= max",
+        ),
+    ];
+    for (field, accepted, refused, semantic) in semantic_cases {
+        let semantic_error = Redactor::from_json(&accepted.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} reaches its semantic refusal at u32::MAX"));
+        assert_eq!(semantic_error.code(), ErrorCode::InvalidSpec);
+        assert!(
+            semantic_error.message().contains(semantic),
+            "{field}: {}",
+            semantic_error.message()
+        );
+        let parser_error = Redactor::from_json(&refused.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} rejects u32::MAX + 1"));
+        assert_eq!(parser_error.code(), ErrorCode::InvalidSpec);
+        assert!(
+            parser_error
+                .message()
+                .contains(&format!("{field} must be an integer in 0..={}", u32::MAX)),
+            "{field}: {}",
+            parser_error.message()
+        );
+    }
+
+    let rounds = Redactor::from_json(&json!({"rules": [], "max_rounds": ceiling}).to_string())
+        .err()
+        .expect("u32::MAX passes the parser and reaches the semantic round cap");
+    assert_eq!(rounds.code(), ErrorCode::InvalidSpec);
+    assert!(
+        rounds.message().contains("max_rounds must be in 1..=32"),
+        "{}",
+        rounds.message()
+    );
+    let rounds_over = Redactor::from_json(&json!({"rules": [], "max_rounds": over}).to_string())
+        .err()
+        .expect("u32::MAX + 1 is refused by the parser ceiling");
+    assert_eq!(rounds_over.code(), ErrorCode::InvalidSpec);
+    assert!(
+        rounds_over.message().contains(&format!(
+            "max_rounds must be an integer in 0..={}",
+            u32::MAX
+        )),
+        "{}",
+        rounds_over.message()
+    );
+
+    let accepted_limits =
+        compiled(json!({"rules": [], "max_spans": ceiling, "max_input_chars": ceiling}));
+    assert_eq!(accepted_limits.max_input_chars(), Some(u32::MAX));
+    for (field, spec) in [
+        ("max_spans", json!({"rules": [], "max_spans": over})),
+        (
+            "max_input_chars",
+            json!({"rules": [], "max_input_chars": over}),
+        ),
+    ] {
+        let error = Redactor::from_json(&spec.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{field} rejects u32::MAX + 1"));
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert!(
+            error
+                .message()
+                .contains(&format!("{field} must be an integer in 0..={}", u32::MAX)),
+            "{field}: {}",
+            error.message()
+        );
+    }
+    assert_eq!(
+        accepted_limits.scrub("unchanged").expect("a scan"),
+        "unchanged"
+    );
+}
+
+#[test]
 fn rule_cap_accepts_256_and_rejects_257() {
     let rule = |index: usize| {
         json!({"kind": "prefix", "name": format!("r{index}"),
@@ -4356,6 +4677,47 @@ fn parity_error_code(name: &str) -> ErrorCode {
     }
 }
 
+/// Convert a Unicode-scalar offset into the UTF-16 code-unit offset JS uses.
+fn utf16_offset(text: &str, codepoint: usize) -> usize {
+    text.chars().take(codepoint).map(char::len_utf16).sum()
+}
+
+/// Translate a parity case's canonical scalar-coordinate spans into the
+/// UTF-16 span shape the WASM/JS surfaces answer with.
+fn expected_utf16_spans(value: &Value, text: &str) -> Value {
+    Value::Array(
+        value
+            .as_array()
+            .expect("a span list")
+            .iter()
+            .map(|span| {
+                let start = span["start"].as_u64().expect("a span start") as usize;
+                let end = span["end"].as_u64().expect("a span end") as usize;
+                let mut span = span.clone();
+                let object = span.as_object_mut().expect("a span object");
+                object.insert("start".to_owned(), json!(utf16_offset(text, start)));
+                object.insert("end".to_owned(), json!(utf16_offset(text, end)));
+                span
+            })
+            .collect(),
+    )
+}
+
+fn assert_utf16_span_slices(text: &str, spans: &Value, slices: &Value, context: &str) {
+    let spans = spans.as_array().expect("a span list");
+    let slices = slices.as_array().expect("a slice list");
+    assert_eq!(spans.len(), slices.len(), "{context}: slice count");
+    for (index, (span, slice)) in spans.iter().zip(slices).enumerate() {
+        let start = span["start"].as_u64().expect("a span start") as usize;
+        let end = span["end"].as_u64().expect("a span end") as usize;
+        assert_eq!(
+            js_slice(text, start, end),
+            slice.as_str().expect("a slice string"),
+            "{context} span {index}"
+        );
+    }
+}
+
 /// The shared cross-surface rule matrix: one portable rule sequence per case
 /// plus the text it must scrub, the redactor-level options the case carries,
 /// and, for a combined pipeline, the wider scan expectations (`spans`,
@@ -4459,11 +4821,20 @@ fn rules_match_the_cross_surface_parity_matrix() {
             );
         }
         if let Some(expected) = case.get("spans") {
+            let found = parse_json(&redactor.find_spans_json(text, true).expect("the scan runs"));
             assert_eq!(
-                &parse_json(&redactor.find_spans_json(text, true).expect("the scan runs")),
-                expected,
+                &found,
+                &expected_utf16_spans(expected, text),
                 "parity case {name}: find_spans"
             );
+            if let Some(slices) = case.get("span_slices") {
+                assert_utf16_span_slices(
+                    text,
+                    &found,
+                    slices,
+                    &format!("parity case {name}: span slices"),
+                );
+            }
         }
         if let Some(expected) = case.get("labels") {
             assert_eq!(
@@ -4479,13 +4850,22 @@ fn rules_match_the_cross_surface_parity_matrix() {
                 "parity case {name}: report text"
             );
             assert_eq!(
-                report["spans"], case["spans"],
+                report["spans"],
+                expected_utf16_spans(&case["spans"], text),
                 "parity case {name}: report spans"
             );
             assert_eq!(
                 &report["counts"], counts,
                 "parity case {name}: report counts"
             );
+            if let Some(slices) = case.get("span_slices") {
+                assert_utf16_span_slices(
+                    text,
+                    &report["spans"],
+                    slices,
+                    &format!("parity case {name}: report span slices"),
+                );
+            }
         }
         if let Some(expected) = case.get("scrub_folded") {
             assert_eq!(
@@ -4504,15 +4884,24 @@ fn rules_match_the_cross_surface_parity_matrix() {
                     .expect("a contains_folded flag"),
                 "parity case {name}: contains_folded"
             );
+            let folded_spans = parse_json(
+                &redactor
+                    .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                    .expect("the scan runs"),
+            );
             assert_eq!(
-                &parse_json(
-                    &redactor
-                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
-                        .expect("the scan runs")
-                ),
-                &case["spans_folded"],
+                &folded_spans,
+                &expected_utf16_spans(&case["spans_folded"], text),
                 "parity case {name}: find_spans_folded"
             );
+            if let Some(slices) = case.get("spans_folded_slices") {
+                assert_utf16_span_slices(
+                    text,
+                    &folded_spans,
+                    slices,
+                    &format!("parity case {name}: find_spans_folded slices"),
+                );
+            }
             if let Some(expected) = case.get("labels_folded") {
                 assert_eq!(
                     &parse_json(

@@ -555,6 +555,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "hashing")]
     #[test]
     fn exact_gate_compatibility_identical_inputs_fingerprint_identically() {
         // The finalize/merkle compatibility row: the exact gate's

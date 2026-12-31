@@ -55,17 +55,27 @@ impl RawTextMode {
 /// Classify an HTML-namespace start tag name that switches the tokenizer out
 /// of the data state.
 pub(super) fn classify_rawtext_tag(name: &str, noscript: NoscriptMode) -> Option<RawTextMode> {
-    match name {
-        "script" => Some(RawTextMode::Script),
-        "style" => Some(RawTextMode::Style),
-        "title" | "textarea" => Some(RawTextMode::Rcdata),
-        "xmp" | "iframe" | "noembed" | "noframes" => Some(RawTextMode::RawText),
-        "noscript" => match noscript {
+    if name.eq_ignore_ascii_case("script") {
+        Some(RawTextMode::Script)
+    } else if name.eq_ignore_ascii_case("style") {
+        Some(RawTextMode::Style)
+    } else if name.eq_ignore_ascii_case("title") || name.eq_ignore_ascii_case("textarea") {
+        Some(RawTextMode::Rcdata)
+    } else if name.eq_ignore_ascii_case("xmp")
+        || name.eq_ignore_ascii_case("iframe")
+        || name.eq_ignore_ascii_case("noembed")
+        || name.eq_ignore_ascii_case("noframes")
+    {
+        Some(RawTextMode::RawText)
+    } else if name.eq_ignore_ascii_case("noscript") {
+        match noscript {
             NoscriptMode::RawText => Some(RawTextMode::RawText),
             NoscriptMode::Markup => None,
-        },
-        "plaintext" => Some(RawTextMode::Plaintext),
-        _ => None,
+        }
+    } else if name.eq_ignore_ascii_case("plaintext") {
+        Some(RawTextMode::Plaintext)
+    } else {
+        None
     }
 }
 
@@ -1307,6 +1317,11 @@ impl HtmlContextStack {
 
     pub(super) fn in_foreign_namespace(&self) -> bool {
         matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
+    }
+
+    /// Whether any foreign-namespace element is currently open on the stack.
+    pub(super) fn has_foreign_element(&self) -> bool {
+        !self.foreign_indices.is_empty()
     }
 
     /// Whether the active foreign-content frame is an SVG element. Callers

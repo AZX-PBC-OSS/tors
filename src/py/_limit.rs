@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};
 
 use crate::key_matcher_impl::KeyMatcherLimitPolicy;
-use crate::limit_impl::{self, LimitPolicy};
+use crate::limit_impl::{self, LIMIT_POLICY_NAMES, LimitPolicy, MAX_BINDING_INTEGER};
 use crate::py::_borrow::{UsizeFloor, extract_index, extract_usize, quoted_names};
 use crate::redactor_error::{RedactorError, RedactorErrorKind};
 
@@ -73,15 +73,30 @@ pub(crate) fn extract_max_input_chars_index<'py>(
         .transpose()
 }
 
+/// Refuse an integer past the binding-parser ceiling (`0..=u32::MAX`).
+pub(crate) fn check_binding_ceiling(py: Python<'_>, value: usize, name: &str) -> PyResult<usize> {
+    if value > MAX_BINDING_INTEGER {
+        return Err(with_refused_kind(
+            py,
+            PyValueError::new_err(format!(
+                "{name} must be an integer in 0..={MAX_BINDING_INTEGER}, got {value}"
+            )),
+        ));
+    }
+    Ok(value)
+}
+
 /// Resolve an extracted integer's range after rule/family validation.
 pub(crate) fn resolve_max_input_chars(
     py: Python<'_>,
     value: Option<&Bound<'_, PyInt>>,
 ) -> PyResult<Option<usize>> {
-    value
-        .map(|value| extract_usize(value, "max_input_chars", UsizeFloor::NonNegative))
-        .transpose()
-        .map_err(|err| with_refused_kind(py, err))
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let parsed = extract_usize(value, "max_input_chars", UsizeFloor::NonNegative)
+        .map_err(|err| with_refused_kind(py, err))?;
+    check_binding_ceiling(py, parsed, "max_input_chars").map(Some)
 }
 
 /// `max_input_chars`: the Unicode scalar count one call accepts, or `None`
@@ -127,7 +142,8 @@ pub(crate) fn parse_limit_policy(
             return Err(with_refused_kind(
                 py,
                 PyValueError::new_err(format!(
-                    "on_limit_exceeded must be one of ('throw', 'redact'), not {other:?}"
+                    "on_limit_exceeded must be one of ({}), not {other:?}",
+                    quoted_names(&LIMIT_POLICY_NAMES)
                 )),
             ));
         }

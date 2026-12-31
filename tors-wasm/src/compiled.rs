@@ -51,8 +51,11 @@
 //! conversion charges every segment — nested `repeat.item` entries included —
 //! against `tors-core`'s `MAX_SEGMENTS` budget before recursing, so a
 //! caller-supplied config cannot drive the walk deeper than the engine itself
-//! allows. All spec integers are bounded to `u32::MAX` so the host and the
-//! `wasm32` module accept exactly the same documents.
+//! allows. All spec integers are bounded to [`MAX_BINDING_INTEGER`]
+//! (`u32::MAX`) so the host and the `wasm32` module accept exactly the same
+//! documents, and the engine's narrower semantic caps (`MAX_ROUNDS`,
+//! `MAX_SEP_BYTES`, `MAX_REPEAT`) apply on top. This JSON conversion and the
+//! Python mapping are thin frontends over the shared `RuleSpec` schema.
 //!
 //! Every span these methods report is a UTF-16 code-unit offset, the unit a
 //! JavaScript string indexes with (see [`crate::offsets`]).
@@ -67,8 +70,9 @@ use tors::fold_impl;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
     CompiledRedactorOptions, KeyCaseFold, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy,
-    LimitedKeyMatcher, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, Replace,
-    RuleSpec, RuleSpecKind, Seg, Validator,
+    LimitedKeyMatcher, MAX_BINDING_INTEGER, MAX_RULES, MAX_SEGMENTS, QuoteMode, REPLACE_MODE_NAMES,
+    RULE_KIND_NAMES, RedactTarget, RedactorError, Replace, RuleSpec, RuleSpecKind,
+    SEGMENT_KIND_NAMES, Seg, Validator,
 };
 
 use crate::core;
@@ -77,15 +81,6 @@ use crate::core::{
 };
 use crate::error::{CoreError, ErrorCode};
 use crate::offsets;
-
-/// The rule kinds, in documentation order.
-const RULE_KIND_NAMES: &[&str] = &[
-    "builtin", "prefix", "segment", "context", "kv", "literals", "url",
-];
-/// The segment kinds, in documentation order.
-const SEGMENT_KIND_NAMES: &[&str] = &["literal", "run", "delimited", "repeat"];
-/// The replacement modes, in documentation order.
-const REPLACE_MODE_NAMES: &[&str] = &["literal", "template", "token", "drop", "mask_capture"];
 
 // --- the field walk -------------------------------------------------------
 
@@ -281,15 +276,15 @@ fn names_of(value: Value, key: &str, what: &dyn fmt::Display) -> Result<Vec<Stri
     }
 }
 
-/// A spec integer as a `usize`, bounded to `u32::MAX` so the host and the
-/// `wasm32` module accept the same documents.
+/// A spec integer as a `usize`, bounded to [`MAX_BINDING_INTEGER`] so the host
+/// and the `wasm32` module accept the same documents.
 fn to_usize(value: i64, key: &str) -> Result<usize, CoreError> {
-    u32::try_from(value)
-        .map(|value| value as usize)
-        .map_err(|_| {
+    usize::try_from(value)
+        .ok()
+        .filter(|value| *value <= MAX_BINDING_INTEGER)
+        .ok_or_else(|| {
             CoreError::invalid_spec(format!(
-                "{key} must be an integer in 0..={}, got {value}",
-                u32::MAX
+                "{key} must be an integer in 0..={MAX_BINDING_INTEGER}, got {value}"
             ))
         })
 }
@@ -696,9 +691,9 @@ struct RedactorSpec {
     #[serde(default)]
     salt: Option<String>,
     #[serde(default)]
-    max_spans: Option<u32>,
+    max_spans: Option<i64>,
     #[serde(default)]
-    max_input_chars: Option<u32>,
+    max_input_chars: Option<i64>,
     #[serde(default)]
     on_limit_exceeded: Option<String>,
     #[serde(default)]
@@ -707,13 +702,13 @@ struct RedactorSpec {
     // `invalid_spec` rather than a silent default: serde refuses the type, and
     // an absent field takes the engine's own default.
     #[serde(default = "default_max_rounds")]
-    max_rounds: u32,
+    max_rounds: i64,
 }
 
 /// The round budget an absent `max_rounds` takes, read from the engine so the
 /// schema cannot drift from the documented default.
-fn default_max_rounds() -> u32 {
-    CompiledRedactorOptions::default().max_rounds as u32
+fn default_max_rounds() -> i64 {
+    CompiledRedactorOptions::default().max_rounds as i64
 }
 
 /// Resolve the spec's `on_limit_exceeded`/`overflow_replacement` pair into the
@@ -744,6 +739,15 @@ impl Redactor {
     fn from_value(value: Value) -> Result<Self, CoreError> {
         let spec: RedactorSpec = serde_json::from_value(value)
             .map_err(|err| CoreError::invalid_spec(format!("the redactor spec: {err}")))?;
+        let max_spans = spec
+            .max_spans
+            .map(|value| to_usize(value, "max_spans"))
+            .transpose()?;
+        let max_input_chars = spec
+            .max_input_chars
+            .map(|value| to_usize(value, "max_input_chars"))
+            .transpose()?;
+        let max_rounds = to_usize(spec.max_rounds, "max_rounds")?;
         let default_replace = match spec.default_replace {
             None => Replace::Literal("***".to_owned()),
             Some(value) => replace(value)?,
@@ -765,9 +769,9 @@ impl Redactor {
         // crate, so the option set is built from its defaults field by field.
         let mut options = CompiledRedactorOptions::default();
         options.salt = spec.salt;
-        options.max_spans = spec.max_spans.map(|limit| limit as usize);
-        options.max_input_chars = spec.max_input_chars.map(|limit| limit as usize);
-        options.max_rounds = spec.max_rounds as usize;
+        options.max_spans = max_spans;
+        options.max_input_chars = max_input_chars;
+        options.max_rounds = max_rounds;
         options.limit_policy = limit_policy;
         let compiled = CompiledRedactor::compile_with_options(specs, options)
             .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
@@ -1058,7 +1062,7 @@ struct KeyMatcherSpec {
     // `"throw"` (the engine's default), while every wrong-typed value stays an
     // `invalid_spec`.
     #[serde(default)]
-    max_input_chars: Option<u32>,
+    max_input_chars: Option<i64>,
     #[serde(default)]
     on_limit_exceeded: Option<String>,
 }
@@ -1101,6 +1105,10 @@ impl KeyMatcher {
         let value: Value = parse_json("spec_json", spec_json)?;
         let spec: KeyMatcherSpec = serde_json::from_value(value)
             .map_err(|err| CoreError::invalid_spec(format!("the key matcher spec: {err}")))?;
+        let max_input_chars = spec
+            .max_input_chars
+            .map(|value| to_usize(value, "max_input_chars"))
+            .transpose()?;
         let mode = parse_enum(
             "match_mode",
             &spec.match_mode,
@@ -1133,7 +1141,7 @@ impl KeyMatcher {
         .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
         Ok(Self(LimitedKeyMatcher::new(
             compiled,
-            spec.max_input_chars.map(|max| max as usize),
+            max_input_chars,
             limit_policy,
         )))
     }

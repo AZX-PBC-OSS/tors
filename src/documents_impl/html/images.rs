@@ -19,7 +19,8 @@ use data_url::forgiving_base64::DecodeError as Base64DecodeError;
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 
 use super::super::images::{
-    ImageLimits, ImageOrigin, ImagePlacement, ImagesCollector, SourceRead, normalize_text_value,
+    ImageLimits, ImageOrigin, ImagePlacement, ImagesCollector, SourceKey, SourceRead,
+    normalize_text_value,
 };
 use super::super::{DEFAULT_STRUCTURE_FIELD_CHARS, DocumentError, DocumentImagesResult};
 use super::context::{
@@ -325,7 +326,7 @@ impl HtmlImageScanState {
                 }
                 let declared = format!("image/{}", mime.subtype);
                 let (_, index) = self.collector.admit_placement_tracked(
-                    src,
+                    SourceKey::html_url(src),
                     placement,
                     ImageOrigin::Html {
                         declared_media_type: &declared,
@@ -339,7 +340,7 @@ impl HtmlImageScanState {
                     return Ok(());
                 };
                 let (_, index) = self.collector.admit_placement_tracked(
-                    src,
+                    SourceKey::html_url(src),
                     placement,
                     ImageOrigin::Html {
                         declared_media_type: &declared,

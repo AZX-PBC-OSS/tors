@@ -42,7 +42,7 @@ const SEPARATORS: [tors::html_impl::TagSeparator; 3] = [
     tors::html_impl::TagSeparator::Newline,
 ];
 
-/// Mirrors `normalize_impl::is_py_whitespace` (CPython `str.isspace()`) for the
+/// Mirrors `char_class_impl::is_py_whitespace` (CPython `str.isspace()`) for the
 /// collapsed-output invariant; the crate-private predicate is not reachable
 /// from this separate crate.
 fn is_py_whitespace(c: char) -> bool {

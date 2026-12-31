@@ -68,6 +68,8 @@ impl Hasher for DomainSeparatedSha256 {
 }
 
 fn leaf_hash(chunk: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    hash_seam::bump();
     let mut hasher = Sha256::new();
     hasher.update([LEAF_PREFIX]);
     hasher.update(chunk);
@@ -92,36 +94,64 @@ pub fn merkle_root(chunks: &[&[u8]]) -> Option<String> {
     Some(const_hex::encode(root))
 }
 
-/// Indices where `chunks_a[i] != chunks_b[i]`, comparing chunk digests
-/// (a fixed 32-byte cost per comparison) rather than raw chunk contents.
-/// Every index at or beyond the shorter list's length is reported: there
-/// is no counterpart chunk to compare against, so a length mismatch is, in
-/// full, "differs at every trailing index," not a partial answer.
+/// Indices where `chunks_a[i] != chunks_b[i]`, comparing chunk bytes
+/// directly: a byte-equal slice pair is settled by a single memcmp and
+/// never hashed, and a differing pair is settled the same way, so the
+/// whole diff runs without any SHA-256 work. Every index at or beyond
+/// the shorter list's length is reported: there is no counterpart chunk
+/// to compare against, so a length mismatch is, in full, "differs at
+/// every trailing index," not a partial answer. The trailing range's
+/// exact size hint reserves space for that run, while equal-length
+/// identical diffs allocate no result buffer.
 ///
-/// This does not walk a tree. With both chunk lists held locally as
-/// random-access arrays, hashing each chunk once already answers "does
-/// chunk i differ" in O(1) per index afterward: a flat scan over the
-/// (unavoidable: every chunk must be hashed once regardless) digest
-/// arrays does exactly the same work a tree walk would, without the tree.
-/// A Merkle tree's "skip identical subtrees" advantage matters when the
-/// comparison itself is expensive to perform per-index (e.g. over a
-/// network, without transferring full subtrees); not here, where the
-/// O(n) hashing pass is the entire cost and a tree buys nothing further.
-/// `merkle_root` still builds a real tree: that's its actual job;
-/// `merkle_diff` simply doesn't need one.
+/// This does not walk a tree, and it does not hash. With both chunk
+/// lists held locally as random-access arrays, a direct byte comparison
+/// answers "does chunk i differ" exactly, at the cost of the bytes
+/// themselves instead of two SHA-256 passes per index. A Merkle tree's
+/// "skip identical subtrees" advantage matters when the comparison
+/// itself is expensive to perform per-index (e.g. over a network,
+/// without transferring full subtrees); not here. `merkle_root` still
+/// builds a real tree: that's its actual job; `merkle_diff` simply
+/// doesn't need one.
 pub fn merkle_diff(chunks_a: &[&[u8]], chunks_b: &[&[u8]]) -> Vec<usize> {
-    let len = chunks_a.len().max(chunks_b.len());
+    let common = chunks_a.len().min(chunks_b.len());
     let mut out = Vec::new();
-    for i in 0..len {
-        let differs = match (chunks_a.get(i), chunks_b.get(i)) {
-            (Some(a), Some(b)) => leaf_hash(a) != leaf_hash(b),
-            _ => true,
-        };
-        if differs {
+    for i in 0..common {
+        if chunks_a[i] != chunks_b[i] {
             out.push(i);
         }
     }
+    // Every index beyond the shorter list has no counterpart to compare
+    // against, so it differs in full; the range's exact size hint sizes
+    // the trailing run without probing it.
+    out.extend(common..chunks_a.len().max(chunks_b.len()));
     out
+}
+
+/// Test-only observation point for `leaf_hash`: counts every invocation
+/// on the calling thread so pins on who hashes (and who does not) stay
+/// hermetic and deterministic. Tests run in parallel, so each test's
+/// calls bump only its own counter; production builds compile none of
+/// this.
+#[cfg(test)]
+mod hash_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEAF_HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        LEAF_HASHES.with(|c| c.set(0));
+    }
+
+    pub fn count() -> usize {
+        LEAF_HASHES.with(Cell::get)
+    }
+
+    pub fn bump() {
+        LEAF_HASHES.with(|c| c.set(c.get() + 1));
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +241,35 @@ mod tests {
     #[test]
     fn diff_of_two_empty_lists_is_empty() {
         assert_eq!(merkle_diff(&[], &[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn root_hashes_each_leaf_exactly_once() {
+        hash_seam::reset();
+        let chunks: &[&[u8]] = &[b"a", b"b", b"c", b"d"];
+        assert!(merkle_root(chunks).is_some());
+        assert_eq!(hash_seam::count(), 4);
+    }
+
+    #[test]
+    fn diff_of_equal_chunks_never_hashes() {
+        hash_seam::reset();
+        let a: &[&[u8]] = &[b"a", b"b", b"c"];
+        assert_eq!(merkle_diff(a, a), Vec::<usize>::new());
+        assert_eq!(hash_seam::count(), 0);
+    }
+
+    #[test]
+    fn diff_of_differing_chunks_never_hashes_either() {
+        // Byte comparison settles both byte-equal and differing slices
+        // without hashing; this pin on the differing case keeps a
+        // regression back to digest comparison from passing on the
+        // equal-chunk pin alone.
+        hash_seam::reset();
+        let a: &[&[u8]] = &[b"a", b"b"];
+        let b: &[&[u8]] = &[b"a", b"X"];
+        assert_eq!(merkle_diff(a, b), vec![1]);
+        assert_eq!(hash_seam::count(), 0);
     }
 
     #[test]

@@ -54,9 +54,9 @@
 //! ~3x on the same shape, the linear class the "milliseconds" claim
 //! needs.
 
+use crate::char_class_impl::char_count;
 use crate::grounding_impl::sentence_spans;
 use crate::near_dup_impl::{set_dice, shingle_hashes};
-use crate::truncate_impl::char_count;
 
 /// The shingle width for the cohesion proxy: the near-duplicate family's
 /// own documented default (`shingle_jaccard`/`shingle_dice`'s
@@ -74,40 +74,99 @@ pub struct ChunkQuality {
     pub cohesion: f64,
 }
 
+/// Codepoint-to-byte offset resolver for chunk spans: ASCII text needs no
+/// table at all (byte offsets equal codepoint offsets), while non-ASCII
+/// text stores one compact `u32` byte offset per codepoint plus the
+/// trailing length, falling back to `usize` only past `u32::MAX` bytes.
+/// Built lazily only when a valid chunk contains a sentence.
+enum CharOffsets {
+    Ascii,
+    Compact(Vec<u32>),
+    Wide(Vec<usize>),
+}
+
+impl CharOffsets {
+    fn build(text: &str, text_chars: usize) -> Self {
+        if text.is_ascii() {
+            return Self::Ascii;
+        }
+        if u32::try_from(text.len()).is_ok() {
+            let mut grid = Vec::with_capacity(text_chars + 1);
+            for (byte, _) in text.char_indices() {
+                grid.push(byte as u32);
+            }
+            grid.push(text.len() as u32);
+            Self::Compact(grid)
+        } else {
+            let mut grid = Vec::with_capacity(text_chars + 1);
+            for (byte, _) in text.char_indices() {
+                grid.push(byte);
+            }
+            grid.push(text.len());
+            Self::Wide(grid)
+        }
+    }
+
+    fn byte_at(&self, char_index: usize) -> usize {
+        match self {
+            Self::Ascii => char_index,
+            Self::Compact(grid) => grid[char_index] as usize,
+            Self::Wide(grid) => grid[char_index],
+        }
+    }
+
+    fn slice<'a>(&self, text: &'a str, start: usize, end: usize) -> &'a str {
+        &text[self.byte_at(start)..self.byte_at(end)]
+    }
+}
+
 /// The two metrics over the caller's `chunks` (codepoint spans into
 /// `text`) and `text`, `tau` the crossing tolerance in codepoints. Never
-/// panics on any input: an empty text, an empty chunk list, and
-/// token-free text all return the pinned degenerate shape
-/// (integrity 1.0: no chunk boundary crosses any sentence, vacuously;
-/// cohesion 0.0: no (sentence, chunk) pair exists to average), and a
-/// span out of range is SKIPPED by the defensive guard, not indexed —
-/// the guard compares against the CODEPOINT count (`char_count`), so a
+/// panics on any input: an empty text or an empty chunk list returns the
+/// pinned degenerate shape (integrity 1.0: no chunk boundary crosses any
+/// sentence, vacuously; cohesion 0.0: no (sentence, chunk) pair exists to
+/// average). A token-free span that is contained follows the shingle
+/// family's two-empty-sets convention and scores 1.0. A span out of range
+/// is SKIPPED by the defensive guard in both metrics, not indexed: the
+/// guard compares against the CODEPOINT count (`char_count`), so a
 /// byte-valid-but-over-the-chars span (("é")'s (0, 2)) is a skip, not a
-/// `byte_at` panic.
+/// panic.
 pub fn chunk_quality(chunks: &[(usize, usize)], text: &str, tau: usize) -> ChunkQuality {
     // The gold blocks: the suite's own UAX #29 sentence spans. Built
     // once; the same segmentation every grounding surface publishes.
     let sentences = sentence_spans(text);
     let n = sentences.len();
+    if n == 0 {
+        return ChunkQuality {
+            integrity: 1.0,
+            cohesion: 0.0,
+        };
+    }
+
+    // The defensive guard's units: the spans are CODEPOINT offsets, so
+    // the bound is the codepoint count (`char_count`), never
+    // `text.len()`'s bytes. An out-of-range or reversed span is skipped
+    // by both metrics, the core's contract for a pub module of an rlib.
+    let text_chars = char_count(text);
 
     // --- integrity: the fraction of sentences (gold blocks) no chunk
-    // boundary crosses. A boundary p (either edge of any chunk) crosses
-    // the sentence spanning (s, e) iff s < p < e and p sits farther than
-    // tau from both edges — exactly the integer window p in
+    // boundary crosses. A boundary p (either edge of any valid chunk)
+    // crosses the sentence spanning (s, e) iff s < p < e and p sits
+    // farther than tau from both edges, exactly the integer window p in
     // [s + tau + 1, e - tau - 1] (p > s + tau and p < e - tau; the
     // saturating_sub keeps e - tau from underflowing when tau >= e,
-    // where the window is empty). The vacuous case (no sentences) is 1.0, the
-    // honest reading of "no boundary crosses anything". The boundary
-    // set is sorted and deduped ONCE, each sentence then asks one pair
-    // of binary searches — the question is "does any boundary fall in
-    // the window", so duplicates are free and the pass is
-    // O((S + C) log C) where the first cut's per-sentence
-    // chunks.iter().any() rescan was O(S * C).
-    let integrity = if n == 0 {
-        1.0
-    } else {
+    // where the window is empty). Invalid spans are filtered before
+    // building the boundary set, so they cannot lower integrity. The
+    // boundary set is sorted and deduped ONCE, each sentence then asks
+    // one pair of binary searches: the question is "does any boundary
+    // fall in the window", so duplicates are free and the pass is
+    // O((S + C) log C).
+    let integrity = {
         let mut bounds: Vec<usize> = Vec::with_capacity(chunks.len() * 2);
         for &(cs, ce) in chunks {
+            if cs > ce || ce > text_chars {
+                continue;
+            }
             bounds.push(cs);
             bounds.push(ce);
         }
@@ -126,77 +185,55 @@ pub fn chunk_quality(chunks: &[(usize, usize)], text: &str, tau: usize) -> Chunk
     };
 
     // --- cohesion: the mean Dice similarity between each contained
-    // sentence's shingle set and its containing chunk's. Every sentence
-    // set is computed exactly once (up front); a sentence contained in
-    // several chunks of an overlapping caller's set contributes once per
-    // containing chunk, the honest mean over the (sentence, chunk) pairs
-    // that exist.
+    // sentence's shingle set and its containing chunk's. A sentence
+    // contained in several chunks of an overlapping caller's set
+    // contributes once per containing chunk, the honest mean over the
+    // (sentence, chunk) pairs that exist.
     //
     // The containment lookup is the sweep that keeps the pass linear in
     // the pair count rather than quadratic in it: the segmentation's
     // spans are sorted and non-overlapping (UAX #29 emits them in text
     // order), so their starts AND ends are non-decreasing (for i < j:
     // e_i <= s_j < e_j), which makes the sentences a chunk (cs, ce)
-    // contains exactly the contiguous index range [lo, hi) — lo the
-    // first span with start >= cs, hi the count of spans with end <= ce
-    // — two binary searches per chunk where the first cut scanned every
-    // sentence per chunk (O(S) each, O(S * C) total).
+    // contains exactly the contiguous index range [lo, hi): lo the
+    // first span with start >= cs, hi the count of spans with end <= ce.
     //
     // The pairs are still enumerated in the SAME order the naive scan
-    // produced them — chunks in caller order, each chunk's contained
-    // sentences in sentence order — so the f64 accumulation is
+    // produced them: chunks in caller order, each chunk's contained
+    // sentences in sentence order, so the f64 accumulation is
     // bit-identical, not merely equal-to-last-ulp (the binding's
     // exact-equality differential gate rides on it).
-    //
-    // The chunk's span is sliced through a
-    // char-index-to-byte-offset table (the spans are codepoint offsets;
-    // the shingle tokenizer wants a &str, and re-walking chars per chunk
-    // would be quadratic in the chunk count).
-    let mut byte_at: Vec<usize> = Vec::with_capacity(text.len() + 1);
-    for (byte, _) in text.char_indices() {
-        byte_at.push(byte);
-    }
-    byte_at.push(text.len());
-
-    let sentence_sets: Vec<Vec<u64>> = sentences
-        .iter()
-        .map(|&(_, _, bs, be)| shingle_hashes(&text[bs..be], SHINGLE_WIDTH))
-        .collect();
-
-    // The defensive guard's units: the spans are CODEPOINT offsets, so
-    // the bound is the codepoint count (`char_count`), never
-    // `text.len()`'s bytes — a byte-valid span (("é")'s (0, 2): 1
-    // codepoint, 2 bytes) passed the byte comparison and indexed
-    // `byte_at` past its chars + 1 entries, panicking inside a function
-    // documented never to (unreachable through the binding, whose
-    // wrapper validates against the codepoint count; this core is a pub
-    // module of an rlib, so the guard is the contract).
-    let text_chars = char_count(text);
-    let mut total = 0.0f64;
-    let mut count = 0usize;
-    for &(cs, ce) in chunks {
+    let containment = |cs: usize, ce: usize| {
         if cs > ce || ce > text_chars {
-            // The core's defensive contract: skip rather than panic, a
-            // bad span simply contains nothing.
-            continue;
+            return None;
         }
         let lo = sentences.partition_point(|&(s, _, _, _)| s < cs);
         let hi = sentences.partition_point(|&(_, e, _, _)| e <= ce);
-        if lo >= hi {
-            // No contained sentence: the chunk's own shingle set is
-            // never needed (the naive scan computed it anyway — a pure
-            // call, so skipping it changes nothing observable).
-            continue;
-        }
-        let chunk_set = shingle_hashes(&text[byte_at[cs]..byte_at[ce]], SHINGLE_WIDTH);
-        for set in sentence_sets[lo..hi].iter() {
-            total += set_dice(set, &chunk_set);
-            count += 1;
-        }
-    }
-    let cohesion = if count == 0 {
+        (lo < hi).then_some((lo, hi))
+    };
+    let has_pair = chunks.iter().any(|&(cs, ce)| containment(cs, ce).is_some());
+    let cohesion = if !has_pair {
         0.0
     } else {
+        // Both the char-to-byte grid and every sentence shingle set are
+        // paid only once a valid contained (sentence, chunk) pair exists.
+        let offsets = CharOffsets::build(text, text_chars);
+        let sentence_sets: Vec<Vec<u64>> = sentences
+            .iter()
+            .map(|&(_, _, bs, be)| shingle_hashes(&text[bs..be], SHINGLE_WIDTH))
+            .collect();
+        let mut total = 0.0f64;
+        let mut count = 0usize;
+        for &(cs, ce) in chunks {
+            let Some((lo, hi)) = containment(cs, ce) else {
+                continue;
+            };
+            let chunk_set = shingle_hashes(offsets.slice(text, cs, ce), SHINGLE_WIDTH);
+            for set in sentence_sets[lo..hi].iter() {
+                total += set_dice(set, &chunk_set);
+                count += 1;
+            }
+        }
         total / count as f64
     };
 
@@ -312,8 +349,8 @@ mod tests {
     fn a_byte_valid_but_past_the_chars_span_is_skipped_not_panicked() {
         // "é" is 1 codepoint, 2 UTF-8 bytes. The span (0, 2) is valid
         // in BYTES and passes a byte-typed range guard (2 > 2 is
-        // false), but `byte_at` has chars + 1 = 2 entries, so
-        // byte_at[2] panicked inside the function documented "never
+        // false), but the char-to-byte grid has chars + 1 = 2 entries, so
+        // indexing it at 2 panicked inside the function documented "never
         // panics on any input" — the guard must compare against the
         // CODEPOINT count and SKIP the span (the "skip rather than
         // panic" contract): no (sentence, chunk) pair exists, so the
@@ -336,5 +373,43 @@ mod tests {
                 cohesion: 0.0
             }
         );
+    }
+
+    #[test]
+    fn invalid_spans_are_skipped_by_both_metrics() {
+        let text = "One two three. Four five six.";
+        // A boundary at 4 crosses the first sentence when counted; the
+        // reversed span and the one past the codepoint count are both
+        // skipped, so neither integrity nor cohesion sees them.
+        assert_eq!(
+            chunk_quality(&[(5, 2)], text, 0),
+            ChunkQuality {
+                integrity: 1.0,
+                cohesion: 0.0
+            }
+        );
+        assert_eq!(
+            chunk_quality(&[(4, 999)], text, 0),
+            ChunkQuality {
+                integrity: 1.0,
+                cohesion: 0.0
+            }
+        );
+        let valid = chunk_quality(&[(0, 29)], text, 0);
+        assert_eq!(chunk_quality(&[(0, 29), (4, 999)], text, 0), valid);
+    }
+
+    #[test]
+    fn multibyte_sentence_sized_chunks_score_perfect_on_both() {
+        for text in ["éé. üü. ßß.", "東京。大阪。京都。", "🦀. 🐙. 🐠."] {
+            let chunks: Vec<(usize, usize)> = sentence_spans(text)
+                .iter()
+                .map(|&(s, e, _, _)| (s, e))
+                .collect();
+            assert!(!chunks.is_empty(), "no sentences in {text:?}");
+            let q = chunk_quality(&chunks, text, 0);
+            assert_eq!(q.integrity, 1.0, "{text:?}");
+            assert_eq!(q.cohesion, 1.0, "{text:?}");
+        }
     }
 }

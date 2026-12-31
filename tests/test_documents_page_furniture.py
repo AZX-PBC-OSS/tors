@@ -146,6 +146,8 @@ def test_running_header_and_folio_expose_all_fields_and_structural_equality() ->
     assert report != detect_page_furniture(pages[:4])
 
     patterns = report.patterns
+    assert report.patterns is not patterns
+    assert report.patterns == patterns
     assert [pattern.band for pattern in patterns] == ["header", "footer"]
     header, footer = patterns
     assert isinstance(header, FurniturePattern)
@@ -178,6 +180,8 @@ def test_running_header_and_folio_expose_all_fields_and_structural_equality() ->
     first_page_lines = report.page_lines(0)
     assert [line.line_index for line in first_page_lines] == [0, 2]
     assert report.page_lines(4) == []
+    detached_pattern = detect_page_furniture(pages).patterns[0]
+    assert detached_pattern == header
 
 
 def test_report_types_are_frozen_and_repr_previews_are_bounded() -> None:

@@ -27,7 +27,7 @@ from hypothesis import strategies as st
 
 import tors
 import tors.aio
-from loop_harness import assert_heartbeat_clean, min_wall_ms
+from loop_harness import assert_grows_linearly, assert_heartbeat_clean
 
 # Arbitrary Unicode for the offset round-trip property: the property must
 # hold for ANY text the pipeline can see (surrogates excluded, never
@@ -115,6 +115,25 @@ class TestOracleDifferential:
         assert tors.grounding_report(text, sources, query, threshold=threshold) == reference_report(
             text, sources, query, threshold
         )
+
+    def test_multi_source_over_cap_matches_the_naive_composition(self) -> None:
+        # The report's coverage reuses per-source prepared norms capped in
+        # source order instead of re-tokenizing the joined sources; the
+        # two spellings must stay exactly equal past the 16384-token cap.
+        # source0 parks the running token count near the cap, source1
+        # carries the grounding signal where the joined tokenization
+        # crosses it and then floods past it.
+        text = "The pump failed. Replaced. The bushing torque spec was 42 Nm."
+        filler = "filler " * 8_000
+        signal = "the bushing torque spec was 42 Nm"
+        sources = [filler, f"{signal} {filler} {filler}"]
+        for kwargs in ({}, {"query": "torque"}):
+            assert tors.grounding_report(text, sources, **kwargs) == reference_report(
+                text, sources, **kwargs
+            )
+        # Non-vacuous: the signal scores from inside the cap, so this is
+        # not the all-zero shape a pre-cap fixture would degenerate to.
+        assert tors.grounding_report(text, sources)["aggregate"]["coverage"] > 0.0
 
     def test_it_agrees_with_ground_sentences_per_sentence_scores(self) -> None:
         # The per-sentence spans/offsets are ground_sentences' own (the
@@ -364,12 +383,13 @@ class TestScaling:
             srcs = [sentence * 5] * sources
             return tors.grounding_report(text, srcs)
 
-        small_ms = min_wall_ms(run, 25, 1, samples=5)
-        large_ms = min_wall_ms(run, 50, 2, samples=5)
         # 4x the pairs is 2 doublings of work: allowed 3^2 = 9x.
-        assert large_ms < 9.0 * small_ms, (
-            f"{small_ms:.2f}ms -> {large_ms:.2f}ms for 4x the (sentence, source) pairs: "
-            "grounding_report grew superlinear in sentences x sources"
+        assert_grows_linearly(
+            lambda: run(25, 1),
+            lambda: run(50, 2),
+            factor=4,
+            gate=3.0,
+            label="grounding_report sentences x sources",
         )
 
 

@@ -1,9 +1,12 @@
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyDict, PyList, PySequence, PyString};
+use pyo3::types::{PyAny, PyDict, PyList};
 
 use crate::lsh_impl;
-use crate::py::_borrow::{extract_index, validate_unit_interval};
+use crate::py::_borrow::{
+    MAX_BATCH_ITEMS, MAX_BATCH_ROWS, bounded_sequence_walk, bounded_u64_rows, extract_index,
+    too_many_items_err, validate_unit_interval,
+};
 
 /// The `bands`/`rows` extraction shared by all three LSH functions: the
 /// `__index__` protocol first (int-likes work, `bool` rejected), narrowed
@@ -21,99 +24,74 @@ fn extract_rows(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
     extract_band_param(obj, "rows")
 }
 
-/// One signature's extraction: a sequence of exact non-negative ints,
-/// each within 2^64 - 1 (the values `minhash_signature` returns). Batch
-/// elements are strict, the bytes-element surfaces' convention (`list[
-/// bytes]` refuses a bytearray): elements are exact ints, `bool`
-/// rejected, no per-element `__index__` dispatch (one dunder hop per
-/// element is an O(n * num_perm) interpreter cost no corpus-scale
-/// caller should buy; int-likes are the scalar-parameter courtesy,
-/// which `bands`/`rows` keep). A negative element is a `ValueError`
-/// (MinHash values are unsigned; a negative is a caller bug, the
-/// simhash-fingerprint convention) and an element past 2^64 - 1 raises
-/// `OverflowError` (the out-of-range-int pattern). A bare `str` is
-/// refused before the sequence cast (its characters would silently
-/// extract one by one, the `Vec` footgun); any other non-sequence is a
-/// `TypeError`.
-fn extract_signature(obj: &Bound<'_, PyAny>, position: usize) -> PyResult<Vec<u64>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(format!(
-            "signatures[{position}] must be a sequence of ints, not str"
-        )));
-    }
-    let seq = obj.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "signatures[{position}] must be a sequence of ints, not {}",
-            obj.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        ))
-    })?;
-    let mut rows: Vec<u64> = Vec::new();
-    for item in seq.try_iter()? {
-        let item = item?;
-        if item.is_instance_of::<PyBool>() {
-            return Err(PyTypeError::new_err(format!(
-                "signatures[{position}] elements must be ints, not bool"
-            )));
-        }
-        match item.extract::<u64>() {
-            Ok(value) => rows.push(value),
-            Err(_) => return Err(signature_element_error(&item, position)),
-        }
-    }
-    Ok(rows)
+/// One signature's rows: the shared bounded strict-u64 row walk
+/// ([`bounded_u64_rows`], the element convention documented there) under
+/// this signature's `signatures[{position}]` subject label, capped at
+/// `max_rows`: the smaller of the signature's declared shape length and
+/// the batch budget plus the one-row guard margin supplied by
+/// [`extract_signatures_with_budget`]. The cap keeps a signature from
+/// yielding past its declared `bands * rows` length, and bounds an endless
+/// inner sequence catchably without ever refusing a valid finite shape
+/// inside the aggregate row budget.
+fn extract_signature(
+    obj: &Bound<'_, PyAny>,
+    position: usize,
+    max_rows: usize,
+) -> PyResult<Vec<u64>> {
+    bounded_u64_rows(obj, &format!("signatures[{position}]"), max_rows)
 }
 
-/// The precise error for an element the fast u64 extraction refused:
-/// re-derive WHICH contract failed (negative, past 2^64 - 1, or not an
-/// int at all) instead of surfacing the generic conversion message.
-fn signature_element_error(item: &Bound<'_, PyAny>, position: usize) -> PyErr {
-    let type_name = item
-        .get_type()
-        .qualname()
-        .map(|q| q.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "object".into());
-    match item.extract::<i128>() {
-        Ok(value) if value < 0 => PyValueError::new_err(format!(
-            "signatures[{position}] elements must be non-negative ints: MinHash \
-             values are unsigned"
-        )),
-        Ok(value) => PyOverflowError::new_err(format!(
-            "signatures[{position}] element {value} is too large for a u64 MinHash \
-             value (max 2**64 - 1)"
-        )),
-        Err(_) => PyTypeError::new_err(format!(
-            "signatures[{position}] elements must be ints, not {type_name}"
-        )),
-    }
+/// The `signatures` argument's extraction at the public [`MAX_BATCH_ROWS`]
+/// budget (see [`extract_signatures_with_budget`]).
+fn extract_signatures(obj: &Bound<'_, PyAny>, num_perm: usize) -> PyResult<Vec<Vec<u64>>> {
+    extract_signatures_with_budget(obj, num_perm, MAX_BATCH_ROWS)
 }
 
-/// The `signatures` argument's extraction: one walk, each element one
-/// signature's `num_perm` rows (see [`extract_signature`]). The walk
-/// never reads `__len__` to pre-reserve (the lying-`__len__`
-/// capacity-overrun class the bounded walks exist for): the rows vectors
-/// grow by pushing.
-fn extract_signatures(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u64>>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(
-            "signatures must be a sequence of int sequences, not str",
-        ));
-    }
-    let seq = obj.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "signatures must be a sequence of int sequences, not {}",
-            obj.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        ))
-    })?;
+/// The `signatures` argument's extraction: one bounded walk
+/// ([`bounded_sequence_walk`]), each element one signature's rows (see
+/// [`extract_signature`]). The walk never reads `__len__` to pre-reserve
+/// (the lying-`__len__` capacity-overrun class the bounded walks exist
+/// for): the rows vectors grow by pushing. The grid is bounded on every
+/// axis: [`MAX_BATCH_ITEMS`] signatures, each signature at most its
+/// declared `num_perm` rows and never more than the remaining aggregate
+/// row budget plus one row, and `max_batch_rows` (public:
+/// [`MAX_BATCH_ROWS`], 2^26 rows) across the whole batch, so neither an
+/// endless outer sequence, nor an endless inner one, nor an unbounded 2D
+/// grid can hold the GIL growing the batch past the catchable "too many
+/// items" `ValueError`. The one-row margin past the remaining aggregate
+/// budget admits a finite over-budget signature to the aggregate guard
+/// below (which reports its `signatures` refusal); [`bounded_sequence_walk`]
+/// checks after each pushed item, so the transient peak is bounded by
+/// `max_batch_rows + 2` rows (the previous batch plus the current row
+/// walk's margin and post-push check).
+fn extract_signatures_with_budget(
+    obj: &Bound<'_, PyAny>,
+    num_perm: usize,
+    max_batch_rows: usize,
+) -> PyResult<Vec<Vec<u64>>> {
     let mut signatures: Vec<Vec<u64>> = Vec::new();
-    for (position, item) in seq.try_iter()?.enumerate() {
-        signatures.push(extract_signature(&item?, position)?);
-    }
+    let mut total_rows = 0usize;
+    bounded_sequence_walk(
+        obj,
+        "signatures",
+        "int sequences",
+        MAX_BATCH_ITEMS,
+        |item| {
+            let position = signatures.len();
+            let remaining = max_batch_rows.saturating_sub(total_rows);
+            // One row past the remaining aggregate budget reaches the
+            // aggregate guard below instead of stopping in the inner walk;
+            // anything longer still stops catchably in the inner walk.
+            let max_rows = num_perm.min(remaining.saturating_add(1));
+            let rows = extract_signature(item, position, max_rows)?;
+            total_rows += rows.len();
+            if total_rows > max_batch_rows {
+                return Err(too_many_items_err("signatures"));
+            }
+            signatures.push(rows);
+            Ok(())
+        },
+    )?;
     Ok(signatures)
 }
 
@@ -169,20 +147,29 @@ fn validate_bands_rows(bands: i64, rows: i64) -> PyResult<usize> {
 /// `dedup_near_dup`), never a verdict: the same recall-biased contract
 /// LSH banding has everywhere.
 ///
-/// Bounds: `bands` and `rows` must each be at least 1 and every
-/// signature's length must equal `bands * rows`, each a `ValueError`
-/// before any work runs; the two shape parameters ride `__index__`
-/// (int-likes work, `bool` rejected); signature elements are STRICT, the
-/// bytes-element surfaces' convention: exact non-negative ints within
-/// 2**64 - 1 (negative: `ValueError`, past the range: `OverflowError`,
-/// non-int including bool: `TypeError`; no per-element `__index__`
-/// dispatch, so numpy int-likes convert first). An empty `signatures`
-/// list gives `{"pairs": []}`.
+/// Bounds: `bands` and `rows` must each be at least 1, their product must
+/// fit a `u32` (at most 2**32 - 1, else `ValueError` naming the product),
+/// and every signature's length must equal `bands * rows`, each a
+/// `ValueError` before any work runs; the two shape parameters ride
+/// `__index__` (int-likes work, `bool` rejected); signature elements are
+/// STRICT, the bytes-element surfaces' convention: exact non-negative ints
+/// within 2**64 - 1 (negative: `ValueError`, past the range:
+/// `OverflowError`, non-int including bool: `TypeError`; no per-element
+/// `__index__` dispatch, so numpy int-likes convert first). The
+/// `signatures` walk is bounded and never trusts a reported `__len__`: at
+/// most 1,000,000 signatures, each signature at most its declared
+/// `bands * rows` rows, and at most 67,108,864 rows (2^26) across the
+/// whole batch (an empty `signatures` list still accepts any valid shape).
+/// An outer or inner `Sequence` yielding past its bound aborts the call
+/// with a catchable `ValueError`, the same backstop the other batch walks
+/// carry. An empty `signatures` list gives `{"pairs": []}`.
 ///
-/// Cost: one pass, `O(n * num_perm)` band hashing plus pair emission
-/// ONLY inside shared buckets, which is O(output): nothing is quadratic
-/// in the bucket sizes beyond the pairs they contribute. Memory is one
-/// band's bucket table plus the sorted pair accumulator's merge scratch, `O(n + pairs)`.
+/// Cost: `O(n * num_perm)` band hashing plus `O(bands * n log n)`
+/// comparisons to order the flat postings. Pair emission is ONLY inside
+/// shared buckets, and per-band pair sorting and merge-dedup never scan
+/// non-candidates pairwise. Memory is one band's flat posting scratch,
+/// reused across bands, plus the sorted pair accumulator's merge scratch,
+/// `O(n + pairs)`.
 ///
 /// GIL model: the `signatures` walk (one int extraction per element, the
 /// standard O(n * num_perm) arg-walk class) and the bounds validation
@@ -198,7 +185,7 @@ pub fn lsh_candidates(
     #[pyo3(from_py_with = extract_rows)] rows: i64,
 ) -> PyResult<Py<PyAny>> {
     let num_perm = validate_bands_rows(bands, rows)?;
-    let signatures = extract_signatures(&signatures)?;
+    let signatures = extract_signatures(&signatures, num_perm)?;
     for (position, sig) in signatures.iter().enumerate() {
         if sig.len() != num_perm {
             return Err(PyValueError::new_err(format!(
@@ -302,4 +289,54 @@ fn validate_shape(bands: i64, rows: i64) -> PyResult<(usize, usize)> {
         )));
     }
     Ok((bands as usize, rows as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::PyList;
+
+    #[test]
+    fn aggregate_row_budget_refuses_a_batch_one_row_past_the_budget() {
+        Python::initialize();
+        Python::attach(|py| {
+            // Two signatures of two and four rows under a five-row aggregate
+            // budget: the first fits (2 <= 5), the second is admitted only
+            // through the one-row guard margin and must be refused by the
+            // aggregate guard (total 6 > 5), not silently accepted.
+            let first = PyList::new(py, [1u64, 2]).expect("first signature list");
+            let second = PyList::new(py, [1u64, 2, 3, 4]).expect("second signature list");
+            let outer = PyList::new(py, [first.into_any(), second.into_any()]).expect("outer list");
+            let err = extract_signatures_with_budget(outer.as_any(), 4, 5)
+                .expect_err("the aggregate row budget must refuse the over-budget batch");
+            assert!(
+                err.to_string()
+                    .contains("signatures yielded too many items"),
+                "{err}"
+            );
+
+            let a = PyList::new(py, [1u64, 2, 3, 4]).expect("a signature list");
+            let b = PyList::new(py, [1u64, 2, 3, 4]).expect("b signature list");
+            let exact = PyList::new(py, [a.into_any(), b.into_any()]).expect("outer list");
+            let done = extract_signatures_with_budget(exact.as_any(), 4, 8)
+                .expect("a batch exactly at the aggregate budget is accepted");
+            assert_eq!(done.len(), 2);
+        });
+    }
+
+    #[test]
+    fn inner_row_walk_is_capped_at_the_declared_shape_length() {
+        Python::initialize();
+        Python::attach(|py| {
+            let overlong = PyList::new(py, [1u64, 2, 3]).expect("three-row signature");
+            let outer = PyList::new(py, [overlong.into_any()]).expect("outer list");
+            let err = extract_signatures_with_budget(outer.as_any(), 2, 100)
+                .expect_err("a signature yielding past its declared shape must be refused");
+            assert!(
+                err.to_string()
+                    .contains("signatures[0] yielded too many items"),
+                "{err}"
+            );
+        });
+    }
 }

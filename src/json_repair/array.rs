@@ -21,10 +21,11 @@
 //!   [`Parser::parse_array`] runs on every exit path, Err included: the
 //!   `with self.context.enter(ARRAY)` translation `parser.rs`'s docs pin.
 //! - The repairer never stays borrowed across parser mutation: the resolver
-//!   runs once per `parse_array` call to an activity bit plus an owned
-//!   config copy, and every later schema-layer access re-acquires the
-//!   repairer through the take/put-back helper ([`with_repairer`], the
-//!   same shape `parser.rs` pins for its own repairer calls).
+//!   runs once per `parse_array` call to an activity bit plus a config
+//!   borrowing the heap-stable root tree, and every later schema-layer
+//!   access re-acquires the repairer through the take/put-back helper
+//!   ([`with_repairer`], the same shape `parser.rs` pins for its own
+//!   repairer calls).
 //! - Python passes `None` schema slots into `repair_value`; the pinned Rust
 //!   signature takes `&Value`, and upstream's `resolve_schema(None) is True`
 //!   (no constraints) makes `Value::Bool(true)` the None spelling at that
@@ -50,15 +51,16 @@
 //! runs), plus the array-context strict case of
 //! `tests/test_strict_mode.py`-adjacent behavior (the contextual close in
 //! strict mode, which must not raise). The assertions that intentionally
-//! live only in the pytest corpus (`tests/test_json_repair.py`, agent C's):
-//! the serialized-string forms of these inputs, the `logging=True`
-//! log-text assertions (e.g. the missed-closing-bracket log), and every
-//! case whose behavior belongs to `string.rs`/`parser.rs`'s own batteries.
+//! live only in the pytest corpus (`tests/test_json_repair_*.py`):
+//! the serialized-string forms of these inputs and every case whose
+//! behavior belongs to `string.rs`/`parser.rs`'s own batteries.
 
 use super::parser::{Ctx, Parser};
 use super::{STRING_DELIMITERS, Value};
-use crate::json_schema_impl::{ArraySchemaConfig, SchemaRepairer, resolve_parser_array_schema};
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::is_py_whitespace;
+use crate::json_schema_impl::{
+    ArraySchemaConfig, SchemaRepairer, TRUE_SCHEMA, resolve_parser_array_schema,
+};
 
 /// `parser.rs`'s `with_repairer` take/put-back pattern, replicated for this
 /// file (the landed helper is private to `parser`'s module): every
@@ -90,11 +92,11 @@ fn is_strictly_empty(value: &Value) -> bool {
 /// Python's `raw_schema is not None and not isinstance(raw_schema, (dict,
 /// bool))` raise shape, over the Value domain: an items-list slot must be
 /// null (Python `None`), bool, or dict.
-fn as_schema_slot(value: &Value) -> Result<Option<Value>, String> {
+fn as_schema_slot(value: &Value) -> Result<Option<&Value>, String> {
     match value {
         // JSON null is Python's None spelling for "no schema here".
         Value::Null => Ok(None),
-        Value::Bool(_) | Value::Object(_) => Ok(Some(value.clone())),
+        Value::Bool(_) | Value::Object(_) => Ok(Some(value)),
         _ => Err("Schema must be an object.".into()),
     }
 }
@@ -103,39 +105,43 @@ fn as_schema_slot(value: &Value) -> Result<Option<Value>, String> {
 /// `idx`: the tuple form's per-index slot (then additionalItems, with the
 /// drop flag when it is `false`), the single-schema form for every index,
 /// or `true` when nothing narrows the items. Returns
-/// `(item_schema, drop_item)`.
-fn resolve_array_item_schema(
-    schema_config: Option<&ArraySchemaConfig>,
+/// `(item_schema, drop_item)`; the schema reference borrows the repairer's
+/// root tree.
+fn resolve_array_item_schema<'a>(
+    schema_config: Option<&ArraySchemaConfig<'a>>,
     idx: usize,
-) -> Result<(Option<Value>, bool), String> {
+) -> Result<(Option<&'a Value>, bool), String> {
     let Some(schema_config) = schema_config else {
         return Ok((None, false));
     };
 
-    let item_schema: Option<Value>;
+    let item_schema: Option<&'a Value>;
     let mut drop_item = false;
     // The tuple form: `items` was a list (array_schema_config carries it
     // as items_list; items_schema is only ever the single-schema form).
-    let tuple_form: Option<&Vec<Value>> = schema_config.items_list.as_ref();
-    if let Some(items_schema) = tuple_form {
+    if let Some(items_schema) = schema_config.items_list {
         if idx < items_schema.len() {
             item_schema = as_schema_slot(&items_schema[idx])?;
-        } else if matches!(schema_config.additional_items, Some(Value::Bool(false))) {
-            // additionalItems: false: extra tuple items are dropped.
-            drop_item = true;
-            item_schema = None;
-        } else if let Some(dict @ Value::Object(_)) = &schema_config.additional_items {
-            item_schema = Some(dict.clone());
         } else {
-            item_schema = Some(Value::Bool(true));
+            match schema_config.additional_items {
+                Some(Value::Bool(false)) => {
+                    // additionalItems: false: extra tuple items are dropped.
+                    drop_item = true;
+                    item_schema = None;
+                }
+                Some(additional) if matches!(additional, Value::Object(_)) => {
+                    item_schema = Some(additional);
+                }
+                _ => item_schema = Some(&TRUE_SCHEMA),
+            }
         }
-    } else if let Some(dict @ Value::Object(_)) = &schema_config.items_schema {
-        // The single-schema form: every item follows it.
-        item_schema = Some(dict.clone());
     } else {
-        // No usable items schema (absent, bool, or any other spelling):
-        // upstream's `True`.
-        item_schema = Some(Value::Bool(true));
+        // The single-schema form guides every item; absent, bool, and any
+        // other spelling are upstream's `True`.
+        item_schema = match schema_config.items_schema {
+            Some(single) if matches!(single, Value::Object(_)) => Some(single),
+            _ => Some(&TRUE_SCHEMA),
+        };
     }
 
     Ok((item_schema, drop_item))
@@ -152,12 +158,20 @@ impl Parser<'_> {
         path: &str,
         closing_delimiter: char,
     ) -> Result<Value, String> {
-        let (repairer, _schema, schema_config) =
-            resolve_parser_array_schema(self.schema_repairer.as_ref(), schema)?;
-        // The resolver's repairer reference borrows self only long enough to
-        // answer "is schema-guided array parsing active"; every later
-        // schema-layer access goes back through with_repairer.
-        let repairer_active = repairer.is_some();
+        // The root handle is a local owned Arc so the borrowed config and
+        // schema references stay valid while the parser is mutated; every
+        // later schema-layer access goes back through with_repairer.
+        let root_handle = self
+            .schema_repairer
+            .as_ref()
+            .map(SchemaRepairer::root_handle);
+        let (repairer_active, _schema, schema_config) =
+            match (self.schema_repairer.as_ref(), root_handle.as_deref()) {
+                (Some(repairer), Some(root)) => {
+                    resolve_parser_array_schema(Some(repairer), root, schema)?
+                }
+                _ => (false, schema, None),
+            };
         let salvage_mode = repairer_active
             && self
                 .schema_repairer
@@ -188,7 +202,7 @@ impl Parser<'_> {
         repairer_active: bool,
         salvage_mode: bool,
         array_is_object_value: bool,
-        schema_config: Option<&ArraySchemaConfig>,
+        schema_config: Option<&ArraySchemaConfig<'_>>,
         path: &str,
         closing_delimiter: char,
     ) -> Result<Vec<Value>, String> {
@@ -208,8 +222,7 @@ impl Parser<'_> {
             // Python's None schema slot resolves to `true` at the
             // repair_value boundary (resolve_schema(None) is True): one
             // shared no-constraints spelling.
-            let no_constraints = Value::Bool(true);
-            let schema_arg = item_schema.as_ref().unwrap_or(&no_constraints);
+            let schema_arg = item_schema.unwrap_or(&TRUE_SCHEMA);
 
             let value = if let Some(delimiter) = ch
                 && STRING_DELIMITERS.contains(&delimiter)
@@ -257,7 +270,7 @@ impl Parser<'_> {
                         // unbounded-recursion SIGSEGV class (see object.rs's
                         // merge guard and the recursion-grammar sweep in
                         // tests/test_json_repair_native.py).
-                        let parsed = self.parse_object(item_schema.as_ref(), &item_path)?;
+                        let parsed = self.parse_object(item_schema, &item_path)?;
                         with_repairer(self, |repairer| match repairer {
                             Some(repairer) => repairer.repair_value(parsed, schema_arg, &item_path),
                             // Unreachable from the active gate (the resolver
@@ -293,7 +306,7 @@ impl Parser<'_> {
                 // Use schema-aware parsing to guide nested repairs when
                 // configured.
                 if active {
-                    self.parse_json(item_schema.as_ref(), &item_path, true, false)?
+                    self.parse_json(item_schema, &item_path, true, false)?
                 } else {
                     self.parse_json(None, "$", true, false)?
                 }
@@ -319,11 +332,11 @@ impl Parser<'_> {
                     if let Some(repairer) = repairer {
                         repairer.record(
                             "drop_item",
-                            &item_path,
-                            "Dropped extra array item not allowed by the schema",
-                            Some(value),
-                            None,
-                            None,
+                            || item_path.clone(),
+                            || "Dropped extra array item not allowed by the schema".into(),
+                            || Some(value),
+                            || None,
+                            || None,
                         );
                     }
                 });

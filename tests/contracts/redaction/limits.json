@@ -1,0 +1,257 @@
+{
+  "comment": "We pin the shared input, span, and round limit vocabulary across the standalone scrubbers and the compiled redactor, covering both throw and fail-closed redact policies, plus the compiled redactor's folded execution over repeated Authorization records. The null round-budget case declares Rust and Node because Python's direct mapping raises a TypeError without a kind for that wrong-typed option, while Rust's typed option cannot carry null and reports a refusal at the portable boundary.",
+  "schema_version": 1,
+  "domain": "limits",
+  "cases": [
+    {
+      "id": "log-input-cap-throws",
+      "domain": "limits",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Authorization: Bearer TOPSECRET123",
+      "options": {"max_input_chars": 5, "on_limit_exceeded": "throw"},
+      "expected_error_kind": "input_limit_exceeded",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "log-input-cap-redacts",
+      "domain": "limits",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Authorization: Bearer TOPSECRET123",
+      "options": {
+        "max_input_chars": 5,
+        "on_limit_exceeded": "redact",
+        "overflow_replacement": "[too long]"
+      },
+      "expected_text": "[too long]",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "log-input-cap-at-boundary-accepts",
+      "domain": "limits",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Authorization: Bearer TOPSECRET123",
+      "options": {"max_input_chars": 34, "on_limit_exceeded": "throw"},
+      "expected_text": "Authorization: Bearer ***",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": ["Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "log-input-cap-over-boundary-throws",
+      "domain": "limits",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Authorization: Bearer TOPSECRET123",
+      "options": {"max_input_chars": 33, "on_limit_exceeded": "throw"},
+      "expected_error_kind": "input_limit_exceeded",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "log-input-cap-counts-astral-scalars",
+      "domain": "limits",
+      "operation": "scrub_log_text",
+      "spec": ["auth_headers"],
+      "input": "Authorization: Bearer TOPSECRET123 \ud83c\udf89",
+      "options": {"max_input_chars": 36, "on_limit_exceeded": "throw"},
+      "expected_text": "Authorization: Bearer *** \ud83c\udf89",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": ["Authorization: Bearer ", " \ud83c\udf89"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "secrets-input-cap-throws",
+      "domain": "limits",
+      "operation": "scrub_secrets",
+      "spec": "default",
+      "input": "AKIA%%IOSFODNN7EXAMPLE",
+      "options": {
+        "salt": "contract-salt",
+        "max_input_chars": 5,
+        "on_limit_exceeded": "throw"
+      },
+      "expected_error_kind": "input_limit_exceeded",
+      "must_not_contain": ["AKIA%%IOSFODNN7EXAMPLE"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "pii-input-cap-redacts",
+      "domain": "limits",
+      "operation": "scrub_pii",
+      "spec": {"rules": ["contact_email"]},
+      "input": "ada@example.com",
+      "options": {
+        "salt": "contract-salt",
+        "max_input_chars": 5,
+        "on_limit_exceeded": "redact",
+        "overflow_replacement": "[too long]"
+      },
+      "expected_text": "[too long]",
+      "must_not_contain": ["ada@example.com"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-span-limit-throws",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123 and TOPSECRET123",
+      "options": {"max_spans": 1},
+      "expected_error_kind": "span_limit_exceeded",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-span-limit-at-cap-accepts",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123 and TOPSECRET123",
+      "options": {"max_spans": 2},
+      "expected_text": "*** and ***",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [" and "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-span-limit-redacts",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123 and TOPSECRET123",
+      "options": {
+        "max_spans": 1,
+        "on_limit_exceeded": "redact",
+        "overflow_replacement": "[overflow]"
+      },
+      "expected_text": "[overflow]",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-input-cap-redacts",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123",
+      "options": {
+        "max_input_chars": 5,
+        "on_limit_exceeded": "redact",
+        "overflow_replacement": "[too long]"
+      },
+      "expected_text": "[too long]",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-round-limit-throws",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "double", "literals": ["a"], "replace": "aa"}],
+      "input": "a",
+      "options": {"max_rounds": 2},
+      "expected_error_kind": "round_limit_exceeded",
+      "must_not_contain": [],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-round-limit-redacts",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "double", "literals": ["a"], "replace": "aa"}],
+      "input": "a",
+      "options": {
+        "max_rounds": 2,
+        "on_limit_exceeded": "redact",
+        "overflow_replacement": "[overflow]"
+      },
+      "expected_text": "[overflow]",
+      "must_not_contain": [],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "folded-redactor-input-cap-refuses",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["TOPSECRET123"]}],
+      "input": "TOPSECRET123",
+      "options": {"max_input_chars": 5, "fold_mode": "minimal"},
+      "expected_error_kind": "input_limit_exceeded",
+      "must_not_contain": ["TOPSECRET123"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-zero-round-budget-refuses",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["a"]}],
+      "input": "a",
+      "options": {"max_rounds": 0},
+      "expected_error_kind": "refused",
+      "must_not_contain": [],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "redactor-null-round-budget-refuses",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [{"kind": "literals", "name": "marker", "literals": ["a"]}],
+      "input": "a",
+      "options": {"max_rounds": null},
+      "expected_error_kind": "refused",
+      "must_not_contain": [],
+      "must_preserve": [],
+      "surfaces": ["rust", "node"]
+    },
+    {
+      "id": "folded-repeated-authorization-scaling",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "auth_headers", "builtin": "log:auth_headers"}
+      ],
+      "input": "authorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nauthorization: a key=b\nAuthorization: Bearer SECRETVALUE",
+      "options": {"max_rounds": 2, "fold_mode": "nfkc_renderless"},
+      "expected_text": "authorization: a ***\nauthorization: a ***\nauthorization: a ***\nauthorization: a ***\nAuthorization: Bearer ***",
+      "must_not_contain": ["key=b", "SECRETVALUE"],
+      "must_preserve": ["authorization: a ", "Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "folded-repeated-strict-authorization-masks",
+      "domain": "limits",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "authorization: a key=b\nauthorization: a key=b\n",
+      "options": {"max_rounds": 2, "fold_mode": "nfkc_renderless"},
+      "expected_text": "authorization: ***\nauthorization: ***",
+      "must_not_contain": ["a key=b"],
+      "must_preserve": ["authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    }
+  ],
+  "reserved_ids": []
+}

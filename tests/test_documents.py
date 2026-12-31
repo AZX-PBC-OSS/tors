@@ -25,9 +25,9 @@ splits on repeated-flank contexts) apply to line and char diffs alike, so
 the gate pins structural validity plus one hand-derived golden.
 
 One cell is marked ``timing`` (the marker lane registered in
-pyproject.toml): a wall band for normalize+finalize over ~2 MiB built from
-the extracted markdown text, the sanity band that document-scale text
-stays in tors's measured class, not a race.
+pyproject.toml): a calling-thread CPU band for normalize+finalize over ~2 MiB
+built from the extracted markdown text, the sanity band that document-scale
+text stays in tors's measured class, not a race.
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
-import time
 from pathlib import Path
 
 import pytest
@@ -53,6 +52,7 @@ from documents import (
     generate_msg_structure,
     write_corpus,
 )
+from loop_harness import min_thread_cpu_ms
 from reference import (
     assert_opcodes_are_valid,
     reference_find_patterns,
@@ -303,31 +303,20 @@ def test_finalize_utf8_replace_flows_corrupted_document_bytes() -> None:
     )
 
 
-# --- one timing-lane wall cell --------------------------------------------------------
-
-
-def _min_wall_ms(op, samples: int = 3, warmup: int = 1) -> float:
-    for _ in range(warmup):
-        op()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.perf_counter()
-        op()
-        best = min(best, time.perf_counter() - started)
-    return best * 1000.0
+# --- one timing-lane CPU cell --------------------------------------------------------
 
 
 @pytest.mark.timing
-def test_document_scale_normalize_finalize_wall_band() -> None:
+def test_document_scale_normalize_finalize_cpu_band() -> None:
     """The sanity band: normalize+finalize over ~2 MiB built by repeating
     the extracted markdown text stays comfortably inside the corpus-class
-    wall tors measures on this shape (measured ~20-30ms each on the dev box
-    at ambient load ~2; the 400ms ceiling is the ~15x sanity margin that
-    only an accidental quadratic or per-char regression would blow through).
-    The timing lane's slow, load-sensitive cells live behind the marker,
-    CI runs this once on the 3.12 leg."""
+    calling-thread CPU band tors measures on this shape (measured ~20-30ms
+    each on the dev box at ambient load ~2; the 400ms ceiling is the ~15x
+    sanity margin that only an accidental quadratic or per-char regression
+    would blow through). The timing lane's slow, load-sensitive cells live
+    behind the marker, CI runs this once on the 3.12 leg."""
     corpus_text = extract("md")
     text = corpus_text * (2 * 1024 * 1024 // len(corpus_text.encode("utf-8")) + 1)
     assert len(text.encode("utf-8")) >= 2 * 1024 * 1024
-    assert _min_wall_ms(lambda: tors.normalize(text)) < 400.0
-    assert _min_wall_ms(lambda: tors.finalize(text)) < 400.0
+    assert min_thread_cpu_ms(tors.normalize, text) < 400.0
+    assert min_thread_cpu_ms(tors.finalize, text) < 400.0

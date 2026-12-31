@@ -184,7 +184,7 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
 use self::vtt::{TranscriptDialect, looks_like_srt, looks_like_vtt};
-use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
+use self::xlsx::xlsx_markdown;
 use self::zip::{
     audit_anydoc_container, audit_oxide_container, sniff_zip_bounded, sniff_zip_parts,
 };
@@ -231,7 +231,7 @@ pub use self::types::{
     OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure, OdsStructure, OdtStructure, PageGeometry,
     PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape, PptxSlide, PptxStructure,
     PptxTable, StructureOptions, StructurePayload, StructureReport, VttCue, VttStructure, XlsxCell,
-    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure, XlsxTab,
     validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};
@@ -276,7 +276,13 @@ fn engine_name(engine: Engine) -> &'static str {
 /// One size for the ceiling refusal, legible at every scale: MiB where
 /// that rounding stays honest, raw bytes below it (a 52 KiB refusal used
 /// to round to "0.0 MiB … 0.0 MiB": two sizes, neither readable).
-fn render_size(size: usize) -> String {
+///
+/// `tors-documents` is the binding's production caller: its pre-read
+/// refusal and the core's post-read refusal must render identically, so
+/// the spelling lives here once, shared through the hidden seam (the
+/// [`to_markdown_with_cow`] convention).
+#[doc(hidden)]
+pub fn render_size(size: usize) -> String {
     let mib = size as f64 / (1024.0 * 1024.0);
     if mib < 0.1 {
         format!("{size} bytes")
@@ -557,7 +563,8 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// document marker, and the CSV delimiter heuristic; for a ZIP package the
 /// bounded tail window and, past it, the
 /// bounded central-directory region (capped at 17 MiB via
-/// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries; see
+/// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries, with a bounded
+/// request-local signature index and directory-state memo; see
 /// [`crate::zip_audit::with_seekable_zip_parts`]) plus the same capped metadata
 /// parts the byte-slice sniffer reads; for a compound file the guarded directory
 /// and its root storage names. A container whose metadata does not resolve
@@ -601,8 +608,9 @@ pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
 /// [`sniff_reader`]'s ZIP lane: the bounded seekable directory walk, classified
 /// by the same metadata rule the byte-slice sniffer uses. An unresolvable or
 /// over-cap directory (including a valid directory larger than the 17 MiB
-/// `SEEK_DIRECTORY_REGION_CAP`, which in-memory [`sniff`] still resolves)
-/// answers `None`. An I/O failure stays an error.
+/// `SEEK_DIRECTORY_REGION_CAP`, which in-memory [`sniff`] still resolves, or a
+/// walk that crosses the request-local signature-index or directory-state memo
+/// caps) answers `None`. An I/O failure stays an error.
 fn sniff_zip_reader<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     len: u64,
@@ -1507,12 +1515,8 @@ fn office_markdown(bytes: Cow<'_, [u8]>, kind: Kind) -> Result<String, DocumentE
     };
     let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
-    if let Some(xlsx) = doc.as_xlsx()
-        && xlsx_has_sparse_empty_columns(xlsx)
-    {
-        let mut compacted = xlsx.clone();
-        compact_sparse_xlsx_columns(&mut compacted);
-        return Ok(compacted.to_markdown());
+    if let Some(xlsx) = doc.as_xlsx() {
+        return Ok(xlsx_markdown(xlsx));
     }
     Ok(doc.to_markdown())
 }

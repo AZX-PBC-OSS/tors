@@ -49,16 +49,16 @@
 //! crate GIL model there); the criterion bench drives this path directly.
 //!
 //! The module also carries the shared low-level tag scanner (`scan_tag`,
-//! reused by `documents_impl`) and, under `full`, `tors.strip_html_tags`: a
-//! single-pass plain-text extraction that deletes tags, comments,
+//! reused by `documents_impl`) and, under `normalize`, `tors.strip_html_tags`:
+//! a single-pass plain-text extraction that deletes tags, comments,
 //! declarations, and the subtrees of selected elements, then optionally runs
 //! the entity pass above and collapses whitespace runs. It is not a
 //! sanitizer: the tag scan runs before the entity decode, so an
 //! entity-encoded tag (`&lt;script&gt;`) decodes to literal markup in the
-//! output. The tag scanner is hand-rolled because `html5ever` is optional
-//! under the `documents` feature rather than part of the lean base `full`
-//! feature. Callers that need full HTML5 tree construction and layout-aware
-//! extraction belong on `tors.documents`.
+//! output. The tag scanner is hand-rolled so the base `normalize` surface
+//! needs no HTML engine; `html5ever` is optional under `documents`. Callers
+//! that need full HTML5 tree construction and layout-aware extraction belong
+//! on `tors.documents`.
 
 use std::borrow::Cow;
 
@@ -66,9 +66,11 @@ use memchr::memchr;
 
 use crate::html_table::{HTML5_ENTITIES, INVALID_CHARREFS, INVALID_CODEPOINTS};
 
-#[cfg(feature = "full")]
-use memchr::{memchr2, memmem};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "normalize", feature = "documents"))]
+use memchr::memchr2;
+#[cfg(feature = "normalize")]
+use memchr::memmem;
+#[cfg(feature = "normalize")]
 use std::cmp::Ordering;
 
 /// The one error `unescape_checked` can raise: a decimal numeric reference
@@ -359,14 +361,7 @@ pub fn unescape_checked(
 
 /// One tag token's byte geometry: where its name sits and where the tag
 /// ends. Produced by [`scan_tag`] for both the strip scan and
-/// `documents_impl::strip_markup`.
-#[cfg_attr(
-    not(feature = "full"),
-    expect(
-        dead_code,
-        reason = "documents_impl reads only the tag end; the full strip scan reads the name and the self-closing marker"
-    )
-)]
+/// `documents_impl`'s markup scans.
 pub(crate) struct ScannedTag {
     /// First name byte (just after `<` or `</`).
     pub(crate) name_start: usize,
@@ -487,18 +482,18 @@ pub(crate) fn scan_tag(bytes: &[u8], lt: usize) -> Option<ScannedTag> {
 /// The default `drop_elements` set: the elements whose content is script,
 /// styling, or non-prose, so a plain-text extraction deletes the subtree.
 /// Sorted for binary search.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 pub const DEFAULT_DROP_ELEMENTS: [&str; 5] = ["noscript", "script", "style", "svg", "template"];
 
 /// The cap on [`StripHtmlOptions::drop_elements`] entries, the same bound
 /// `tors.documents` puts on `exclude_tags=`.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 pub const MAX_DROP_ELEMENTS: usize = 256;
 
 /// What to insert between two surviving text spans that a deleted markup span
 /// separates. The default, [`TagSeparator::None`], is the plain concatenation
 /// `strip_html_tags` has always produced.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TagSeparator {
@@ -511,7 +506,7 @@ pub enum TagSeparator {
     Newline,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 impl TagSeparator {
     /// The bytes to insert (empty for [`TagSeparator::None`]): at most one
     /// byte, so a deletion of the shortest markup span (two bytes) still
@@ -530,7 +525,7 @@ impl TagSeparator {
 /// keep whitespace as written, insert no separator. Construct it with
 /// [`Default`] and override the fields (the struct is non-exhaustive, so
 /// external code cannot build it with a literal).
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StripHtmlOptions<'a> {
@@ -550,7 +545,7 @@ pub struct StripHtmlOptions<'a> {
     pub tag_separator: TagSeparator,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 impl Default for StripHtmlOptions<'_> {
     fn default() -> Self {
         Self {
@@ -565,7 +560,7 @@ impl Default for StripHtmlOptions<'_> {
 /// A `drop_elements` slice the strip core refuses: more than
 /// [`MAX_DROP_ELEMENTS`] names, or a name outside the bare HTML tag shape
 /// (`^[A-Za-z][A-Za-z0-9-]*$`).
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StripHtmlConfigError {
@@ -575,7 +570,7 @@ pub enum StripHtmlConfigError {
     InvalidDropElement { index: usize },
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 impl std::fmt::Display for StripHtmlConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -590,13 +585,13 @@ impl std::fmt::Display for StripHtmlConfigError {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 impl std::error::Error for StripHtmlConfigError {}
 
 /// Whether `name` is one bare HTML tag name: ASCII letters, digits, or `-`,
 /// starting with a letter. Custom elements (`my-widget`) are included on
 /// purpose; the vocabulary is the document's, not a fixed list.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 pub(crate) fn is_valid_drop_element_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     matches!(bytes.next(), Some(first) if first.is_ascii_alphabetic())
@@ -604,7 +599,7 @@ pub(crate) fn is_valid_drop_element_name(name: &str) -> bool {
 }
 
 /// The validated `drop_elements` shape the scanner consults.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 #[derive(Debug)]
 pub(crate) enum DropElementSet {
     /// [`DEFAULT_DROP_ELEMENTS`], no allocation.
@@ -615,7 +610,7 @@ pub(crate) enum DropElementSet {
     Custom(Vec<String>),
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 impl DropElementSet {
     /// Validate a public `drop_elements` slice and normalise it.
     pub(crate) fn from_options(
@@ -672,7 +667,7 @@ impl DropElementSet {
 
 /// Byte-order ASCII case-insensitive comparison, for the sorted ground-truth
 /// sets; the scanner only ever compares ASCII tag names.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn ascii_case_cmp(a: &[u8], b: &[u8]) -> Ordering {
     a.iter()
         .map(u8::to_ascii_lowercase)
@@ -681,7 +676,7 @@ fn ascii_case_cmp(a: &[u8], b: &[u8]) -> Ordering {
 
 /// The 14 HTML void elements, sorted; a void element never opens a subtree, so
 /// it is stripped as a tag even when named in `drop_elements`.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 const VOID_ELEMENTS: [&[u8]; 14] = [
     b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta", b"param",
     b"source", b"track", b"wbr",
@@ -694,7 +689,7 @@ const VOID_ELEMENTS: [&[u8]; 14] = [
 /// `<` prose, an unmatched `<tag` tail at EOF, ampersands that do not decode).
 /// An unclosed element in [`DEFAULT_DROP_ELEMENTS`] consumes the remainder of
 /// the input.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 #[must_use]
 pub fn strip_html_tags(text: &str) -> Cow<'_, str> {
     strip_html_tags_with_options(text, StripHtmlOptions::default())
@@ -704,7 +699,7 @@ pub fn strip_html_tags(text: &str) -> Cow<'_, str> {
 /// `strip_html_tags(text, ...)` with explicit options. The error is a
 /// malformed `drop_elements` slice, reported before any scanning starts.
 /// An unclosed element in `drop_elements` consumes the remainder of the input.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 pub fn strip_html_tags_with_options<'a>(
     text: &'a str,
     options: StripHtmlOptions<'_>,
@@ -748,7 +743,7 @@ pub(crate) fn strip_html_tags_prepared<'a>(
 /// collapse. Stage 2 preserves stage 1's borrowed/owned state when it borrows;
 /// stage 3 does the same. A final byte-identical comparison restores the
 /// borrow, so `strip_html_tags(s) is s` exactly when the value is unchanged.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn strip_html_tags_core<'a>(
     text: &'a str,
     drop: &DropElementSet,
@@ -765,7 +760,7 @@ fn strip_html_tags_core<'a>(
         };
     }
     if collapse_whitespace {
-        current = match crate::normalize_impl::collapse_whitespace_runs_cow(&current) {
+        current = match crate::char_class_impl::collapse_whitespace_runs_cow(&current) {
             Cow::Borrowed(_) => current,
             Cow::Owned(out) => Cow::Owned(out),
         };
@@ -780,7 +775,7 @@ fn strip_html_tags_core<'a>(
 }
 
 /// What one `<` turned out to be.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 enum MarkupAt {
     /// A deleted span: `[lt..end)`.
     Tag { end: usize },
@@ -795,7 +790,7 @@ enum MarkupAt {
 /// separator inserted once between two non-empty spans that a deleted markup
 /// span separates. `O(1)` state beyond the output itself, and the buffer is
 /// allocated only once (on the first deletion or surviving span).
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 struct SpanJoiner<'separator> {
     separator: &'separator str,
     capacity: usize,
@@ -804,7 +799,7 @@ struct SpanJoiner<'separator> {
     pending_separator: bool,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 impl<'separator> SpanJoiner<'separator> {
     fn new(separator: &'separator str, capacity: usize) -> Self {
         Self {
@@ -860,7 +855,7 @@ impl<'separator> SpanJoiner<'separator> {
 /// subtrees and joining the surviving spans with `separator`. No `Vec`, no
 /// backtracking, no buffer until the first actual deletion; the scanner's own
 /// state is `O(1)`.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn strip_tags_only<'a>(
     text: &'a str,
     drop: &DropElementSet,
@@ -892,7 +887,7 @@ fn strip_tags_only<'a>(
 }
 
 /// Dispatch on the byte after `<`.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn scan_markup_at(bytes: &[u8], lt: usize, drop: &DropElementSet) -> MarkupAt {
     match bytes.get(lt + 1) {
         // A trailing `<` at EOF is text.
@@ -923,7 +918,7 @@ fn scan_markup_at(bytes: &[u8], lt: usize, drop: &DropElementSet) -> MarkupAt {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn scan_markup_at_end_tag(bytes: &[u8], lt: usize) -> MarkupAt {
     match scan_tag(bytes, lt) {
         Some(tag) => MarkupAt::Tag { end: tag.end },
@@ -931,7 +926,7 @@ fn scan_markup_at_end_tag(bytes: &[u8], lt: usize) -> MarkupAt {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn scan_markup_at_start_tag(bytes: &[u8], lt: usize, drop: &DropElementSet) -> MarkupAt {
     let Some(tag) = scan_tag(bytes, lt) else {
         return MarkupAt::Unterminated;
@@ -949,48 +944,47 @@ fn scan_markup_at_start_tag(bytes: &[u8], lt: usize, drop: &DropElementSet) -> M
 /// tag, or the end of the input when it never closes (fail closed: an
 /// unterminated drop element swallows the rest, exactly like a browser's open
 /// element).
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn skip_dropped_element(bytes: &[u8], from: usize, name: &[u8], self_closing: bool) -> usize {
     let foreign = name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math");
     if foreign && self_closing {
         return from;
     }
     if name.eq_ignore_ascii_case(b"script") {
-        return skip_script_data(bytes, from);
+        return skip_script_data(bytes, from).unwrap_or(bytes.len());
     }
     if name.eq_ignore_ascii_case(b"plaintext") {
         return bytes.len();
     }
     if is_raw_text_element(name) {
-        return skip_raw_text(bytes, from, name);
+        return skip_raw_text(bytes, from, name).unwrap_or(bytes.len());
     }
     skip_drop_container(bytes, from, name, foreign)
 }
 
 /// `style|noscript|xmp|iframe|noembed|noframes|title|textarea`: non-nesting,
-/// ignores `/>`, ends at `</name` followed by a tag-name boundary.
-#[cfg(feature = "full")]
-fn skip_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> usize {
+/// ignores `/>`, ends at `</name` followed by a tag-name boundary. Returns
+/// `None` when the element is still open at EOF or its end tag is unfinished.
+#[cfg(any(feature = "normalize", feature = "documents"))]
+pub(crate) fn skip_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
     let mut pos = from;
     while let Some(offset) = memchr(b'<', &bytes[pos..]) {
         let lt = pos + offset;
         if is_end_tag_for(bytes, lt, name) {
-            return match scan_tag(bytes, lt) {
-                Some(tag) => tag.end,
-                None => bytes.len(),
-            };
+            return scan_tag(bytes, lt).map(|tag| tag.end);
         }
         pos = lt + 1;
     }
-    bytes.len()
+    None
 }
 
 /// `script`'s WHATWG script-data states (§13.2.5.17-29), simplified to the
 /// three that decide where `</script>` closes: data, escaped (`<!--`), and
 /// double escaped (a `<script` opener seen while escaped). Non-nesting: a
-/// `<script` opener in plain data is text, and `/>` is ignored.
-#[cfg(feature = "full")]
-fn skip_script_data(bytes: &[u8], from: usize) -> usize {
+/// `<script` opener in plain data is text, and `/>` is ignored. Returns
+/// `None` when the element is still open at EOF or its end tag is unfinished.
+#[cfg(any(feature = "normalize", feature = "documents"))]
+pub(crate) fn skip_script_data(bytes: &[u8], from: usize) -> Option<usize> {
     #[derive(Clone, Copy, PartialEq)]
     enum State {
         Data,
@@ -1056,18 +1050,18 @@ fn skip_script_data(bytes: &[u8], from: usize) -> usize {
             }
         }
     }
-    bytes.len()
+    None
 }
 
-#[cfg(feature = "full")]
-fn script_end(bytes: &[u8], lt: usize) -> usize {
-    scan_tag(bytes, lt).map_or(bytes.len(), |tag| tag.end)
+#[cfg(any(feature = "normalize", feature = "documents"))]
+fn script_end(bytes: &[u8], lt: usize) -> Option<usize> {
+    scan_tag(bytes, lt).map(|tag| tag.end)
 }
 
 /// A nestable container (`svg`, `template`, another non-void custom element):
 /// count matching start tags, nested comments, foreign CDATA, and opaque inner
 /// raw-text/script bodies until the depth returns to zero. `O(1)` space.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn skip_drop_container(bytes: &[u8], from: usize, name: &[u8], foreign: bool) -> usize {
     let mut depth = 1usize;
     let mut pos = from;
@@ -1102,14 +1096,14 @@ fn skip_drop_container(bytes: &[u8], from: usize, name: &[u8], foreign: bool) ->
                     // An inner script or raw-text body may contain a literal
                     // `</outer>`; skip it opaquely so it cannot close us.
                     if inner.eq_ignore_ascii_case(b"script") {
-                        pos = skip_script_data(bytes, tag.end);
+                        pos = skip_script_data(bytes, tag.end).unwrap_or(bytes.len());
                         continue;
                     }
                     if inner.eq_ignore_ascii_case(b"plaintext") {
                         return bytes.len();
                     }
                     if is_raw_text_element(inner) {
-                        pos = skip_raw_text(bytes, tag.end, inner);
+                        pos = skip_raw_text(bytes, tag.end, inner).unwrap_or(bytes.len());
                         continue;
                     }
                 }
@@ -1125,8 +1119,8 @@ fn skip_drop_container(bytes: &[u8], from: usize, name: &[u8], foreign: bool) ->
 /// `<!-->` and `<!--->` recognised only immediately after `<!--` (which is
 /// why `<!--!>` and `<!---!>` stay open, as the tokenizer has them). EOF
 /// consumes to the end.
-#[cfg(feature = "full")]
-fn skip_comment(bytes: &[u8], lt: usize) -> usize {
+#[cfg(any(feature = "normalize", feature = "documents"))]
+pub(crate) fn skip_comment(bytes: &[u8], lt: usize) -> usize {
     let start = lt + 4;
     match bytes.get(start) {
         Some(b'>') => return start + 1,
@@ -1149,8 +1143,8 @@ fn skip_comment(bytes: &[u8], lt: usize) -> usize {
 
 /// A bogus comment or declaration (`<!...`, `<?...`) ends at the first `>`,
 /// or at EOF.
-#[cfg(feature = "full")]
-fn skip_bogus(bytes: &[u8], lt: usize) -> usize {
+#[cfg(any(feature = "normalize", feature = "documents"))]
+pub(crate) fn skip_bogus(bytes: &[u8], lt: usize) -> usize {
     match memchr(b'>', &bytes[lt + 2..]) {
         Some(offset) => lt + 2 + offset + 1,
         None => bytes.len(),
@@ -1158,7 +1152,7 @@ fn skip_bogus(bytes: &[u8], lt: usize) -> usize {
 }
 
 /// A foreign element's `<![CDATA[ ... ]]>` section, opaque to tag scanning.
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn skip_cdata(bytes: &[u8], lt: usize) -> usize {
     let start = lt + b"<![CDATA[".len();
     match memmem::find(bytes.get(start..).unwrap_or_default(), b"]]>") {
@@ -1169,7 +1163,7 @@ fn skip_cdata(bytes: &[u8], lt: usize) -> usize {
 
 /// `<` followed by `/name` and a tag-name boundary (whitespace, `/`, `>`, or
 /// EOF), ASCII case-insensitively.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "normalize", feature = "documents"))]
 fn is_end_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
     if bytes.get(lt) != Some(&b'<') || bytes.get(lt + 1) != Some(&b'/') {
         return false;
@@ -1183,7 +1177,7 @@ fn is_end_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
 
 /// `<` followed by `name` and a tag-name boundary (the start-tag twin of
 /// [`is_end_tag_for`]).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "normalize", feature = "documents"))]
 fn is_start_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
     if bytes.get(lt) != Some(&b'<') {
         return false;
@@ -1197,7 +1191,7 @@ fn is_start_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
 
 /// Whether the byte at `at` (or EOF) ends a tag name: whitespace, `/`, `>`, or
 /// end of input.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "normalize", feature = "documents"))]
 fn is_tag_name_end(bytes: &[u8], at: usize) -> bool {
     match bytes.get(at) {
         None => true,
@@ -1205,14 +1199,14 @@ fn is_tag_name_end(bytes: &[u8], at: usize) -> bool {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn is_void_element(name: &[u8]) -> bool {
     VOID_ELEMENTS
         .binary_search_by(|probe| ascii_case_cmp(probe, name))
         .is_ok()
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "normalize")]
 fn is_raw_text_element(name: &[u8]) -> bool {
     const RAW_TEXT: [&[u8]; 8] = [
         b"style",
@@ -1229,7 +1223,7 @@ fn is_raw_text_element(name: &[u8]) -> bool {
         .any(|probe| name.eq_ignore_ascii_case(probe))
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "normalize", feature = "documents"))]
 fn starts_with(bytes: &[u8], at: usize, prefix: &[u8]) -> bool {
     bytes
         .get(at..at.saturating_add(prefix.len()))
@@ -1484,12 +1478,12 @@ mod tests {
 
     // --- strip_html_tags -----------------------------------------------
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     fn strip(text: &str) -> String {
         strip_html_tags(text).into_owned()
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     fn strip_with(text: &str, drop: Option<&[&str]>, unescape: bool, collapse: bool) -> String {
         strip_html_tags_with_options(
             text,
@@ -1504,7 +1498,7 @@ mod tests {
         .into_owned()
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     fn strip_separated(text: &str, separator: TagSeparator) -> String {
         strip_html_tags_with_options(
             text,
@@ -1517,7 +1511,7 @@ mod tests {
         .into_owned()
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn plain_text_and_literal_angles_borrow() {
         assert!(matches!(strip_html_tags("plain text"), Cow::Borrowed(_)));
@@ -1535,7 +1529,7 @@ mod tests {
         assert!(matches!(strip_html_tags("AT&T"), Cow::Borrowed("AT&T")));
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn tags_are_deleted_without_inserting_separators() {
         assert_eq!(strip("<b>Hel</b>lo"), "Hello");
@@ -1547,7 +1541,7 @@ mod tests {
         assert_eq!(strip("<div\"x>y"), "y");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn comment_forms_and_their_abrupt_close_guards() {
         assert_eq!(strip("a<!-- c -->b"), "ab");
@@ -1562,7 +1556,7 @@ mod tests {
         assert_eq!(strip("a<!-- x -- >b"), "a");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn declarations_and_bogus_markup() {
         assert_eq!(strip("<!DOCTYPE html>a"), "a");
@@ -1573,7 +1567,7 @@ mod tests {
         assert_eq!(strip("</ x>a"), "</ x>a");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn script_data_states_find_the_real_end_tag() {
         assert_eq!(strip("<script>var x = 1;</script>after"), "after");
@@ -1601,7 +1595,7 @@ mod tests {
         assert_eq!(strip("<script/>still text</script>after"), "after");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn raw_text_bodies_are_non_nesting() {
         assert_eq!(
@@ -1616,7 +1610,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn drop_containers_nest_and_skip_opaque_inner_bodies() {
         assert_eq!(strip("<template><b>x</b></template>after"), "after");
@@ -1645,7 +1639,7 @@ mod tests {
         assert_eq!(strip("<template>x"), "");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn foreign_elements_honour_self_closing_and_cdata() {
         assert_eq!(strip("<svg><circle/></svg>after"), "after");
@@ -1658,7 +1652,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn drop_element_selection_modes() {
         assert_eq!(strip("<script>x</script>y"), "y");
@@ -1683,7 +1677,7 @@ mod tests {
         assert_eq!(strip_with("a<br>b", Some(&["br"]), true, false), "ab");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn a_separator_joins_surviving_spans_once_per_deletion_run() {
         let space = TagSeparator::Space;
@@ -1738,7 +1732,7 @@ mod tests {
         assert_eq!(strip_separated("<b>Hel</b>lo", TagSeparator::None), "Hello");
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn a_separator_never_breaks_the_borrow_or_the_deletion_only_bound() {
         // No deletion: the input still borrows, exactly like the default.
@@ -1771,7 +1765,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn the_pipeline_order_is_strip_then_unescape_then_collapse() {
         assert_eq!(strip("<b>&amp;</b>"), "&");
@@ -1800,7 +1794,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn the_over_limit_ref_error_only_reaches_surviving_text() {
         let over = format!("&#{};", "9".repeat(8));
@@ -1836,7 +1830,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn config_errors_are_reported_before_scanning() {
         assert_eq!(
@@ -1872,7 +1866,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "normalize")]
     #[test]
     fn scan_tag_reports_name_geometry_and_self_closing() {
         let tag = scan_tag(b"<div>", 0).expect("closed");

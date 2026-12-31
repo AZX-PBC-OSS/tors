@@ -147,8 +147,7 @@ format-resolution rules, the error taxonomy, the enums, `PdfClassification`,
 `NeedsOcrError`, `tors.documents.aio`) is the documents section of the
 [API reference](api.md#torsdocuments).
 
-The native docstrings live in `tors-documents/src/lib.rs`, held by the
-documents suites under `tests/` (`test_documents_*.py`, `test_pdf.py`).
+The native docstrings live in `tors-documents/src/lib.rs`.
 
 `PdfDocument` is the reusable handle for a pipeline that reads one PDF more
 than once: `open` pays the scans, parse, unlock, page-tree walk, and page
@@ -495,9 +494,19 @@ The rules in brief:
   pass does not trust declared sizes: the parts are re-inflated under a
   hard bound of one byte past what the earlier parts left of the total,
   through one reused 64 KiB buffer, measuring the compressed bytes
-  actually consumed for the ratio. A refusal is a `ValueError` naming the
-  ceiling; on the anydoc lane it keeps that engine's own
-  `resource limit exceeded (max_entry_count | max_entry_bytes |
+  actually consumed for the ratio. The directory walk that resolves the
+  central directory carries request-local bounds independent of
+  `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct `(base, delta)`
+  directory states, signature-index tables of 262,144 central-directory
+  offsets and 65,536 ZIP64 matches, and a cumulative central-directory
+  record-walk budget. Crossing them fails closed: typed surfaces raise
+  `ValueError`, and `sniff` returns `None` on both the `data=` and `path=`
+  input lanes. An audit refusal is a `ValueError`; the entry-count and
+  byte-ceiling refusals name their numeric ceiling, while the ratio
+  refusals name the inflation-ratio limit above its floor and the
+  directory-walk refusals name the cap, budget, or resolution failure that
+  stopped the walk. On the anydoc lane, resource-limit refusals keep that
+  engine's own `resource limit exceeded (max_entry_count | max_entry_bytes |
   max_total_bytes)` vocabulary. office_oxide's own package-wide account,
   inflate-ratio floor, nesting, and truncate-with-notice text budgets
   stand underneath it, and the structure lane opens the package under the
@@ -552,13 +561,11 @@ per-page vectors—so malformed page trees fail consistently with `ValueError`
 across all sibling surfaces (`pdf_security` still reports locked encrypted
 documents without traversing their encrypted page trees). All detected
 over-depth, over-ceiling, and malformed-tree shapes raise the
-malformed-document `ValueError` on every entry point (pinned in
-`tests/test_documents_pdf_crashes.py`, `tests/test_pdf_prescan_hostility.py`,
-and `tests/test_pdf.py`). The real cap
-belongs upstream (issue yfedoseev/pdf_oxide#1474, fix commit 68da2cf8,
-0.3.79+); the in-repo layers stay as defense-in-depth after it ships, and
-see `SECURITY.md` for coordination status and isolation guidance when
-parsing untrusted PDFs.
+malformed-document `ValueError` on every entry point. The real cap belongs
+upstream (fixed in `pdf_oxide` 0.3.82);
+the in-repo layers stay as defense-in-depth after the dependency moves off
+0.3.78, and see `SECURITY.md` for coordination status and isolation guidance
+when parsing untrusted PDFs.
 
 ## PDF outlines and AcroForm fields
 
@@ -583,9 +590,8 @@ action only.
 
 ```python
 import tors.documents
-from tests.documents import generate_pdf_outline_guide  # run from the repository root
 
-items = tors.documents.pdf_outlines(data=generate_pdf_outline_guide())
+items = tors.documents.pdf_outlines("outlines.pdf")
 [(item.level, item.parent, item.title, item.page_index) for item in items]
 # [(0, None, 'Overview', 0), (1, 0, 'Install', 1), (2, 1, 'Web manual', None), (0, None, 'Appendix', 1)]
 ```
@@ -629,9 +635,8 @@ and Pushbutton bits fail closed with `ValueError`.
 
 ```python
 import tors.documents
-from tests.documents import generate_pdf_form_survey  # run from the repository root
 
-fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
+fields = tors.documents.pdf_form_fields("form.pdf")
 [(field.name, field.field_type, field.value) for field in fields]
 # [('applicant.name', 'text', 'Ada Lovelace'),
 #  ('applicant.agree', 'checkbox', True),
@@ -639,7 +644,7 @@ fields = tors.documents.pdf_form_fields(data=generate_pdf_form_survey())
 #  ('applicant.contact', 'radio', 'email'),
 #  ('applicant.signature', 'signature', True)]
 repr(fields[0])
-# PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)
+# 'PdfFormField(name="applicant.name", field_type="text", value_set=True, options=0, widgets=1)'
 ```
 
 `PdfFormField.__repr__` never prints `value` or `tooltip` (form values can
@@ -712,11 +717,7 @@ reader, and WebVTT/SRT transcript parser are routed per format family:
 head-to-head measurement for the third-party families, while the crate's own
 bounded readers serve `.msg` (no third-party engine in the tree reads
 MS-OXMSG), ODF structure, and native WebVTT/SRT transcripts. The full
-comparison lives in the `documents_impl` crate docs; the suites pinning it are
-`tests/test_documents_engines.py` (the conversion matrix),
-`tests/test_documents_pdf_surfaces.py` (the PDF-only family's backend lanes),
-`tests/test_documents_msg.py` (the `.msg` row), and
-`tests/test_documents_vtt.py` (the transcript row).
+comparison lives in the `documents_impl` crate docs.
 `backend="auto"` is the measured-best lane; a forced backend raises on a format
 its engine cannot read, never a silent fallback:
 
@@ -765,12 +766,18 @@ engines' output on its own corpus; office_oxide's one measured win is exact
 entity text (no `&`-escaping, which anydoc does and the plain-text strip
 normalizes back). The opt-in lane carries its own bounds: the 32 MiB input
 ceiling (or the caller's `max_bytes=`), and the seam's container audit that
-both office lanes share — 100,000 entries, 128 MiB for one part, 512 MiB
+both office lanes share: 100,000 entries, 128 MiB for one part, 512 MiB
 across all parts, and a 1,000x inflate ratio above a 16 MiB floor, checked
 on the declared sizes first and then on the bytes the parts actually
 produce (re-inflated under a hard remaining-budget bound of one byte past
-what the earlier parts left, so a lying header cannot get past it).
-office_oxide's own package/ratio/nesting bounds stand underneath, and the
+what the earlier parts left, so a lying header cannot get past it). The
+directory walk also carries request-local bounds independent of
+`ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct `(base, delta)`
+directory states, signature-index tables of 262,144 central-directory
+offsets and 65,536 ZIP64 matches, and a cumulative central-directory
+record-walk budget. Crossing them fails closed: typed surfaces raise
+`ValueError`, and `sniff` returns `None` on both the `data=` and `path=`
+input lanes. office_oxide's own package/ratio/nesting bounds stand underneath, and the
 structure lane opens the package under the seam's own entry, per-part, and
 package numbers with lazy pictures.
 
@@ -788,16 +795,13 @@ and conversion contract is in [WebVTT and SRT transcripts](#webvtt-and-srt-trans
 below. See [Outlook messages](#outlook-messages-msg) below for the message
 lane's scope and bounds.
 
-Every probe-able cell above was verified against the committed fixtures in
-`tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
-`ppsx` fixtures are [Content_Types].xml rewrites of the base generators,
-converted byte-identically to their bases and pinned as such). The legacy
-`doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
-in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
-the crate-side tests (`src/documents_impl/tests/geometry.rs`) and the Python suite
-(`tests/test_documents_page_layout.py`). The `.msg` row's conversions and refusals
-run against the suite's deterministic CFB v3 message builder in
-`tests/documents.py`, since no Outlook-authored sample is committed.
+The OOXML alias containers (`docm`/`xlsm`/`ppsx`) share their base formats'
+package structure. When an alias differs from its base only in the
+`[Content_Types].xml` declaration, conversion is byte-identical; macro parts
+and other additional package content remain significant. The legacy
+`doc`/`xls`/`ppt` formats are read through the same OLE lane, and the `.msg`
+row's conversions and refusals cover the message envelope, body parts, and
+attachment metadata.
 
 ## Outlook messages (.msg)
 
@@ -894,13 +898,9 @@ their `tors.documents.aio` twins, the same `asyncio.to_thread` discipline as
 every other document call.
 
 ```python
-import sys
-sys.path.insert(0, "tests")
 import tors.documents
 
-from documents import generate_msg_structure
-
-fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+fmt, markdown = tors.documents.to_markdown("message.msg")
 # (Format.MSG, "# Quarterly & <numbers> é\n\n**From:** Alice & Bob
 #  <alice@example.com>\n\n...")
 ```
@@ -1393,18 +1393,22 @@ Three honesty laws ride on the boxes, and one flag:
 
 - **`tables_refused` is the deliberate-decline marker.** TRUE iff the
   surface declined a page whose inputs indicate possible table content:
-  the frame-incoherent `/Rotate` classes or the edge cap. Reading rule:
-  `tables_refused: true` + `geometry.rotation != 0` → **frame
-  incoherence** — on pages where `/Rotate` and the drawn content disagree
-  (notably /Rotate 180 with ruled tables), the detector compares text in
-  one frame against rulings in another: a ruled table vanishes there, a
-  180-symmetric one comes back with every cell's text 180°-swapped — so
-  this surface reports no tables rather than wrong ones. `tables_refused:
-  true` at rotation 0 → **the edge cap** (more table primitives than the
-  markdown lane's own 1500-edge bail-out; detection skipped). FALSE for
-  no-tables pages, for content-stream failures (unknowable — `tables: []`
-  stays indistinguishable from a no-tables page by design), and on office
-  rows (their marker is `format`).
+  the frame-incoherent `/Rotate` classes, the edge cap, or an unreadable
+  path walk. Rotation 0 excludes frame incoherence. **The edge cap** (more
+  table primitives than the markdown lane's own 1500-edge bail-out;
+  detection skipped) and **an unreadable path walk** can occur at any
+  rotation; with a non-zero rotation, TRUE means the edge cap, **frame
+  incoherence**, or an unreadable path walk. Frame incoherence is the
+  `/Rotate`-versus-content disagreement (notably
+  /Rotate 180 with ruled tables): the detector compares text in one frame
+  against rulings in another, so a ruled table vanishes there and a
+  180-symmetric one comes back with every cell's text 180°-swapped. An
+  unreadable path walk refuses fail-closed rather than deciding "no
+  rulings" from input it could not read. FALSE for no-tables pages, for
+  table-extraction failures after a readable path walk (unknowable -
+  `tables: []` stays indistinguishable from a no-tables page by design), and
+  on office rows
+  (their marker is `format`).
 - **Cell boxes are GEOMETRY, not ownership.** A cell's box is the
   engine's box for that cell; its regime is per-branch and not observable
   from the return value (intersection cells: ruling rectangles, always
@@ -1519,11 +1523,14 @@ Budget accounting is placement-count vs unique-source: `max_images` (default
 `data:` URL). A logo placed repeatedly emits several placements sharing one
 `Arc<[u8]>` and charges `max_total_bytes` once, so `sum(img.size_bytes)` can
 legitimately exceed `max_total_bytes` while native retained payload stays
-bounded by it. An explicit `max_bytes` binds before the authoritative read:
-auto-detected path reads inspect at most the bounded 64 KiB prefix for non-ZIP
-capability refusals, while explicit `max_bytes` binds before ZIP directory
-inspection as well as any authoritative read (OOXML path default 512 MiB; HTML
-path default 32 MiB; caller-held `data=` is scanned as supplied).
+bounded by it. Auto-detected path reads inspect at most the bounded 64 KiB
+prefix for non-ZIP capability refusals; for a ZIP prefix they walk the central
+directory once to resolve the kind and XLSB-workbook flag, and reuse both the
+prefix and that parsed directory for extraction. If a closer-to-EOF candidate
+exceeded a directory cap, extraction repeats the walk to preserve fail-closed
+selected-read behavior. An explicit `max_bytes` binds before ZIP directory
+inspection or any authoritative read (OOXML path default 512 MiB; HTML path
+default 32 MiB; caller-held `data=` is scanned as supplied).
 
 Security notes: returned bytes are raw, unsanitized document payloads (an SVG
 can carry active script/XSS vectors if rendered unsanitized); `source_path`,
@@ -1581,6 +1588,12 @@ call past it by at most one image's inflation (that entry refuses, scope
 `call`; entries already served stand); `max_image_bytes=`
 overrides the per-image ceiling (raising it past the engine's env-read
 `PDF_OXIDE_MAX_DECOMPRESS_MB` cannot make the ENGINE decode more). The
+caps bind the served bytes, not the decode's transient peak: the PDF
+engine serves a decode only by borrow (no owned accessor), so serving a
+decoded image copies its buffer into the payload and transiently peaks at
+twice the decoded size - with the default per-image cap, up to ~768 MiB
+(256 MiB already served plus the last image's 256 MiB decoded buffer and
+its 256 MiB copy). Raising `max_image_bytes` can increase this peak. The
 payload describes itself (`components`/`bpc` are the buffer's stride;
 `pixel_format` is a display tag that can lie; `samples_are_raw` TRUE is the
 common case — "nothing transformed this buffer", never "undecoded"; `ccitt`
@@ -1685,7 +1698,7 @@ values, sheet bounds) as their own engines see it.
 | format | structure surface | engine | note |
 |---|---|---|---|
 | docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images, `has_macros` | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
-| xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; chart/dialog tabs named in `chartsheets` |
+| xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, declared tab order, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; declared tab order exposed in `tabs`; chart/dialog tabs named in `chartsheets` |
 | pptx (incl. `ppsx`) | `PptxStructure` — slides, flattened shapes, paragraphs, tables, notes, comments, picture metadata | office_oxide (raw layer, `as_pptx`) | shape geometry is `page_geometry`'s answer; image bytes never cross the surface; `ppsx` resolves as `pptx` and is served identically on both lanes |
 | odt | `OdtStructure` — blocks, footnote/endnote/comment bodies, tables, links, image metadata | this crate's streaming `content.xml` reader | served on `backend="auto"` only (the reader is the crate's own, like `.msg`); extracts `content.xml`, never exposes `styles.xml` or media bytes |
 | ods | `OdsStructure` — sheets, typed cell values, formulas, spans, covered cells, header rows | the same reader | `max_cell_chars` caps typed string values (including `date`/`time` strings) and formulas; trailing empty filler repeats never grow the grid |
@@ -1779,8 +1792,8 @@ The surface-wide laws:
   ONE running budget that counts every materialized entry OBJECT: docx
   blocks, nested tables, table cells, links, images, section breaks, and
   reported footnote/endnote/comment counts; xlsx metadata entries
-  (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
-  names, merged cells, hyperlinks, comments) AND cells; pptx slides,
+  (worksheets, chartsheets, tabs, unreadable sheets, unreadable parts,
+  defined names, merged cells, hyperlinks, comments) AND cells; pptx slides,
   shapes, paragraphs, tables, cells, links, images, comments, notes, and
   unreadable parts; ODF blocks, tables and their cells, links, images,
   note/comment bodies, sheets, slides, and unreadable parts; html nodes AND
@@ -1837,7 +1850,8 @@ The surface-wide laws:
   fields are worksheet names (`XlsxSheet.name`), declared dimensions
   (`XlsxSheet.declared_dimension`), worksheet damage notices
   (`XlsxSheet.damage`), merged-cell range strings
-  (`XlsxSheet.merged_cells`), chartsheet names (`XlsxStructure.chartsheets`),
+  (`XlsxSheet.merged_cells`), tab names (`XlsxTab.name`), chartsheet
+  names (`XlsxStructure.chartsheets`),
   unreadable-sheet names (`XlsxStructure.unreadable_sheets`),
   unreadable-part names (`XlsxStructure.unreadable_parts`), defined
   name/value/local-sheet-name fields (`XlsxDefinedName.text_truncated`),
@@ -1849,7 +1863,8 @@ The surface-wide laws:
   across the payload (including per-cell `number_format` strings)
   additionally stays inside the shared 64 MiB budget in two phases: bounded metadata first (defined names, chartsheet
   names, unreadable-sheet names, unreadable-part names, then worksheet
-  headers, merged ranges, hyperlinks, and comments), followed by cells in
+  headers, merged ranges, hyperlinks, and comments, then the declared tab
+  list), followed by cells in
   document order (charging value + formula + `number_format` bytes
   atomically per cell). Generated
   or static fields whose width is bounded by construction (`XlsxCell.ref`,
@@ -2023,8 +2038,8 @@ Per-format disclosures a consumer should read before relying on the fields:
   `raw_serial=None` and `number_format_id=None`, and `"xl/styles.xml"` is
   recorded in `XlsxStructure.unreadable_parts`. All file-controlled
   variable-length text (sheet names, declared dimensions, worksheet damage
-  notices, merged-cell ranges, chartsheet, unreadable-sheet, and
-  unreadable-part names, defined names, hyperlinks, comments, cell
+  notices, merged-cell ranges, tab names, chartsheet names, unreadable-sheet
+  names, and unreadable-part names, defined names, hyperlinks, comments, cell
   string/error values, and formulas) is bounded at the per-field cap
   (32,768 scalar values by default — one above Excel's documented 32,767-
   character in-cell limit; see `max_cell_chars`), with per-item truncation
@@ -2039,7 +2054,18 @@ Per-format disclosures a consumer should read before relying on the fields:
   `has_cached_value` is `False` while the cached value itself remains on
   the cell. The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
-  `<dimension>` rides beside it for provenance, never as the source.
+  `<dimension>` rides beside it for provenance, never as the source. The
+  workbook's declared tab order is reported in `XlsxStructure.tabs` in
+  `xl/workbook.xml` `<sheets>` order, each entry a declared name and a
+  closed kind (`worksheet`, `macro`, `chart`, `dialog`, `unreadable`,
+  `unknown`; unmatched, mixed-duplicate and ambiguous declarations report
+  `unknown`); `tabs[i]` is the declared workbook ordinal for the emitted
+  prefix. In the untruncated case `sheets` lists parsed worksheets/macros in
+  the same order as their resolved tabs, except that an ambiguous
+  duplicate-name group keeps its parsed sheets while all its tabs are
+  `unknown`. The shared entry or text budget stops `tabs` at a prefix,
+  while `sheets` and other metadata may be complete or partial depending on
+  charge order.
 - **vtt/srt.** One unified `VttStructure` serves both wire formats; the wire
   format is `report.format`, never a payload field. The dialect, sniffing,
   timestamp recovery, speaker, `NOTE`, and budget rules are in
@@ -2315,7 +2341,9 @@ length does not match the report's page count or a selected matched line or
 its terminator was modified. Unselected bands are not revalidated. The
 report keeps matched lines and expected text in packed buffers rather than
 one heap object per line, so its memory is linear in matched lines and
-bounded by the page and slot limits (see Honest limits below).
+bounded by the page and slot limits (see Honest limits below). Pattern leaves
+are built from the report on each `patterns` access, so retaining a
+`FurniturePattern` does not keep the report or its sibling patterns alive.
 
 Each `FurniturePattern` carries its `band` (`"header"` or `"footer"`), its
 `slot` (the zero-based non-empty-line rank from that edge), the
@@ -2410,16 +2438,8 @@ official pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat
 gap 23.6 ms on a 9-page document, growing with document size), so this
 payload calls the crate's Rust API directly under `py.detach` instead.
 
-The bands are pinned by the heartbeat-granularity gates in
-`tests/test_documents_engines.py`, `tests/test_documents_html_main_content.py`,
-`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-`tests/test_documents_structure.py`, `tests/test_pdf.py`, and
-`tests/test_gil_release.py` (`timing`-lane
-marked; CI's matrix legs deselect the lane, one 3.12 leg runs it), alongside
-the 8-thread byte-identical concurrency gates in
-`tests/test_documents_engines.py`, `tests/test_documents_html.py`,
-`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
-and `tests/test_pdf.py`.
+These input-scaling document functions use this detached native-pass model,
+and concurrent conversions from eight threads return byte-identical results.
 
 `asyncio.to_thread` is uncancellable mid-pass (the aio docstrings carry this
 too): a `wait_for` timeout returns control while the thread runs the

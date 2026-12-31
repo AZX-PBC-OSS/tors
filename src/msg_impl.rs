@@ -36,6 +36,13 @@
 //! entry count from the FAT before that allocation and rejects an
 //! under-declared DIFAT chain before cfb can amplify its repeated FAT reads.
 //!
+//! `MessageReader` builds one bounded directory index in a single walk over
+//! that validated directory and resolves every root sub-storage, property
+//! presence/length, and stream read against it. Stream bytes are read
+//! sequentially from the same in-memory container along the validated
+//! FAT/MiniFAT chains, so `cfb`'s sibling-tree lookups are never repeated per
+//! recipient, attachment, or property.
+//!
 //! Attachments are metadata-only in V1: the structure lane reads an
 //! attachment's property table and its payload stream's *declared* length,
 //! never the payload bytes — a `37010102` payload is never opened (the
@@ -89,6 +96,9 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use crate::bounded_io::read_bounded_into;
 
+mod cfb_directory;
+use cfb_directory::{DirectoryIndex, NodeId, ROOT};
+
 /// The [MS-CFB] compound-file signature.
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
@@ -139,12 +149,15 @@ const HEADER_BYTE_ORDER: usize = 28;
 const HEADER_SECTOR_SHIFT: usize = 30;
 const HEADER_NUM_FAT_SECTORS: usize = 44;
 const HEADER_FIRST_DIR_SECTOR: usize = 48;
+const HEADER_FIRST_MINIFAT_SECTOR: usize = 60;
 const HEADER_FIRST_DIFAT_SECTOR: usize = 68;
 const HEADER_DIFAT: usize = 76;
 const HEADER_DIFAT_ENTRIES: usize = 109;
 
 const CFB_FREE_SECTOR: u32 = 0xFFFF_FFFF;
 const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+const CFB_FAT_SECTOR: u32 = 0xFFFF_FFFD;
+const CFB_DIFAT_SECTOR: u32 = 0xFFFF_FFFC;
 const CFB_MAX_REGULAR_SECTOR: u32 = 0xFFFF_FFFA;
 
 /// MS-OXMSG property ids the conversion and structure surfaces read. The
@@ -709,15 +722,16 @@ fn sector_offset(id: u32, sector_size: usize) -> Option<u64> {
 }
 
 /// Read the FAT's sector ids from the header and, when needed, its DIFAT
-/// chain. The declared count is bounded by the file's actual sector count,
-/// and every DIFAT sector is range- and cycle-checked before it is read.
+/// chain, returning both the FAT sector ids and the DIFAT chain sector ids.
+/// The declared count is bounded by the file's actual sector count, and every
+/// DIFAT sector is range- and cycle-checked before it is read.
 fn read_fat_sector_ids<R: Read + Seek>(
     reader: &mut R,
     header: &[u8],
     total_sectors: u64,
     sector_size: usize,
     entries_per_fat_sector: usize,
-) -> Result<Vec<u32>, MsgError> {
+) -> Result<(Vec<u32>, Vec<u32>), MsgError> {
     let malformed = |what: &str| {
         MsgError::Container(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -750,6 +764,7 @@ fn read_fat_sector_ids<R: Read + Seek>(
 
     let mut current = le32(header, HEADER_FIRST_DIFAT_SECTOR).ok_or(MsgError::NotMsg)?;
     let mut seen = std::collections::HashSet::new();
+    let mut difat_sector_ids = Vec::new();
     while ids.len() < num_fat_sectors {
         if current > CFB_MAX_REGULAR_SECTOR || u64::from(current) >= total_sectors {
             return Err(malformed(
@@ -759,6 +774,7 @@ fn read_fat_sector_ids<R: Read + Seek>(
         if !seen.insert(current) {
             return Err(malformed("the DIFAT chain contains a cycle"));
         }
+        difat_sector_ids.push(current);
         let offset = sector_offset(current, sector_size)
             .ok_or_else(|| malformed("the DIFAT sector id overflows the file offset"))?;
         let sector = read_at(reader, offset, sector_size).map_err(MsgError::Container)?;
@@ -787,7 +803,7 @@ fn read_fat_sector_ids<R: Read + Seek>(
             "the DIFAT chain continues after all declared FAT sectors are named",
         ));
     }
-    Ok(ids)
+    Ok((ids, difat_sector_ids))
 }
 
 /// Guard the directory chain before `cfb` opens the container.
@@ -840,7 +856,7 @@ fn check_directory_entries<R: Read + Seek>(reader: &mut R) -> Result<(), MsgErro
         return Err(MsgError::NotMsg);
     }
 
-    let fat_sector_ids = read_fat_sector_ids(
+    let (fat_sector_ids, _) = read_fat_sector_ids(
         reader,
         &header,
         total_sectors,
@@ -1200,29 +1216,32 @@ fn parse_entries(bytes: &[u8], header_len: usize) -> Result<HashMap<u32, Propert
 /// selected body or header field that cannot be read is worse than no
 /// document at all). Resource-safety refusals fail both lanes.
 struct MessageReader<'a> {
-    container: cfb::CompoundFile<Cursor<&'a [u8]>>,
+    index: DirectoryIndex<'a>,
     budget: ReadBudget,
     losses: Option<Losses>,
 }
 
 impl<'a> MessageReader<'a> {
+    fn new(bytes: &'a [u8], losses: Option<Losses>) -> Result<Self, MsgError> {
+        // Validate the container through cfb's guarded open first; the index
+        // then walks the already-validated directory once.
+        open_guarded(Cursor::new(bytes))?;
+        Ok(Self {
+            index: DirectoryIndex::build(bytes)?,
+            budget: ReadBudget::for_input(bytes.len()),
+            losses,
+        })
+    }
+
     /// The conversion lane's reader: a per-property defect is an error.
     fn open(bytes: &'a [u8]) -> Result<Self, MsgError> {
-        Ok(Self {
-            container: open_guarded(Cursor::new(bytes))?,
-            budget: ReadBudget::for_input(bytes.len()),
-            losses: None,
-        })
+        Self::new(bytes, None)
     }
 
     /// The structure lane's reader: a per-property defect is recorded in
     /// the payload's `unreadable_parts` instead of failing the call.
     fn open_reporting_losses(bytes: &'a [u8]) -> Result<Self, MsgError> {
-        Ok(Self {
-            container: open_guarded(Cursor::new(bytes))?,
-            budget: ReadBudget::for_input(bytes.len()),
-            losses: Some(Losses::default()),
-        })
+        Self::new(bytes, Some(Losses::default()))
     }
 
     /// The accumulated loss record, taken from the reader at the end of a
@@ -1259,15 +1278,31 @@ impl<'a> MessageReader<'a> {
     /// cannot cover fails before a byte is buffered rather than after the
     /// read discovers it.
     fn read_stream(&mut self, name: &str, ceiling: usize) -> Result<Option<Vec<u8>>, MsgError> {
-        let mut stream = match self.container.open_stream(name) {
-            Ok(stream) => stream,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(MsgError::Container(err)),
+        self.read_stream_in(None, name, ceiling)
+    }
+
+    /// Read one stream by name from `storage` (or the root storage when
+    /// `storage` is `None`), resolving the directory entry through the index.
+    fn read_stream_in(
+        &mut self,
+        storage: Option<NodeId>,
+        name: &str,
+        ceiling: usize,
+    ) -> Result<Option<Vec<u8>>, MsgError> {
+        let parent = storage.unwrap_or(ROOT);
+        let Some(entry) = self.index.find_child(parent, name) else {
+            return Ok(None);
+        };
+        let Some(mut stream) = self.index.stream_reader(entry) else {
+            return Err(MsgError::Container(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Not a stream: {:?}", self.index.stream_path(storage, name)),
+            )));
         };
         let declared = stream.len();
         if declared > ceiling as u64 {
             return Err(MsgError::StreamTooLarge {
-                stream: name.to_string(),
+                stream: self.index.stream_path(storage, name),
                 declared,
                 ceiling,
             });
@@ -1297,7 +1332,8 @@ impl<'a> MessageReader<'a> {
             return Err(MsgError::Container(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "stream {name:?} declares {declared} bytes but yielded {}",
+                    "stream {:?} declares {declared} bytes but yielded {}",
+                    self.index.stream_path(storage, name),
                     bytes.len()
                 ),
             )));
@@ -1325,8 +1361,8 @@ impl<'a> MessageReader<'a> {
             if !entry.readable() {
                 return self.lost(format!("property {id:#06X} is marked unreadable"));
             }
-            let path = fields.stream_path(substg_stream_name(id, typ));
-            let Some(bytes) = self.read_stream(&path, ceiling)? else {
+            let stream_name = substg_stream_name(id, typ);
+            let Some(bytes) = self.read_stream_in(fields.storage, &stream_name, ceiling)? else {
                 return self.lost(format!("property {id:#06X} has no value stream"));
             };
             return Ok(Some((typ, bytes)));
@@ -1407,20 +1443,20 @@ impl<'a> MessageReader<'a> {
     /// by the object number in their name — the message's own attachment or
     /// recipient order — with a name that carries no number last. Any
     /// non-storage root entry matching `prefix` is recorded as a sanitized
-    /// loss so collection entries are never silently dropped. The walk is
-    /// one level deep (no `walk`/`walk_storage`) over a directory the
-    /// pre-open guard already capped, and reads no stream bytes.
-    fn collect_sub_storages(&mut self, prefix: &str, collection: &str) -> Vec<String> {
-        let mut names = Vec::new();
+    /// loss so collection entries are never silently dropped. Resolution is
+    /// against the single-walk root directory index, not a per-object CFB
+    /// lookup, and reads no stream bytes.
+    fn collect_sub_storages(&mut self, prefix: &str, collection: &str) -> Vec<NodeId> {
+        let mut storages = Vec::new();
         let mut non_storage_matches = 0usize;
-        for entry in self.container.read_root_storage() {
-            if !entry.name().starts_with(prefix) {
+        for &entry in self.index.root_children() {
+            if !self.index.node_name(entry).starts_with(prefix) {
                 continue;
             }
-            if entry.is_storage() {
-                names.push(entry.name().to_string());
-            } else {
+            if self.index.is_stream(entry) {
                 non_storage_matches += 1;
+            } else {
+                storages.push(entry);
             }
         }
         if non_storage_matches > 0 {
@@ -1433,18 +1469,32 @@ impl<'a> MessageReader<'a> {
                 "{non_storage_matches} non-storage {collection} root {noun} ignored"
             ));
         }
-        let order = |name: &str| object_number(name, prefix).map_or((true, 0), |n| (false, n));
-        names.sort_by(|a, b| order(a).cmp(&order(b)).then_with(|| a.cmp(b)));
-        names
+        let order = |storage: NodeId| {
+            object_number(self.index.node_name(storage), prefix).map_or((true, 0), |n| (false, n))
+        };
+        storages.sort_by(|&left, &right| {
+            order(left)
+                .cmp(&order(right))
+                .then_with(|| self.index.node_name(left).cmp(self.index.node_name(right)))
+        });
+        storages
     }
 
     /// Read one sub-storage's property table. `Ok(None)` means the storage
     /// carries no readable property table; `subject` names the object in the
     /// loss record (a fixed phrase plus its number, never the container's
     /// own storage name).
-    fn object_fields(&mut self, storage: &str, subject: &str) -> Result<Option<Fields>, MsgError> {
-        let path = format!("{storage}/{PROPERTY_STREAM_NAME}");
-        let Some(bytes) = self.read_stream(&path, MAX_PROPERTIES_STREAM_BYTES)? else {
+    fn object_fields(
+        &mut self,
+        storage: NodeId,
+        subject: &str,
+    ) -> Result<Option<Fields>, MsgError> {
+        let Some(bytes) = self.read_stream_in(
+            Some(storage),
+            PROPERTY_STREAM_NAME,
+            MAX_PROPERTIES_STREAM_BYTES,
+        )?
+        else {
             return self.lost(format!("{subject} has no property table"));
         };
         // A missing table is an independent metadata loss; a present but
@@ -1453,7 +1503,7 @@ impl<'a> MessageReader<'a> {
         let properties = Properties::parse_object(&bytes)?;
         Ok(Some(Fields {
             properties,
-            storage: Some(storage.to_string()),
+            storage: Some(storage),
         }))
     }
 }
@@ -1463,8 +1513,9 @@ impl<'a> MessageReader<'a> {
 /// field read never has to reconstruct the path (and cannot forget it).
 struct Fields {
     properties: Properties,
-    /// The storage holding the value streams; `None` for the root storage.
-    storage: Option<String>,
+    /// The indexed storage holding the value streams; `None` for the root
+    /// storage.
+    storage: Option<NodeId>,
 }
 
 impl Fields {
@@ -1472,14 +1523,6 @@ impl Fields {
         Self {
             properties,
             storage: None,
-        }
-    }
-
-    /// The container path of one value stream.
-    fn stream_path(&self, name: String) -> String {
-        match &self.storage {
-            Some(storage) => format!("{storage}/{name}"),
-            None => name,
         }
     }
 }
@@ -2157,12 +2200,11 @@ impl MessageReader<'_> {
             ))?;
             return Ok(true);
         }
-        let path = fields.stream_path(substg_stream_name(PID_TAG_RTF_COMPRESSED, PT_BINARY));
-        let present = match self.container.entry(&path) {
-            Ok(entry) => entry.is_stream(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(MsgError::Container(err)),
-        };
+        let stream_name = substg_stream_name(PID_TAG_RTF_COMPRESSED, PT_BINARY);
+        let present = self
+            .index
+            .find_child(fields.storage.unwrap_or(ROOT), &stream_name)
+            .is_some_and(|entry| self.index.is_stream(entry));
         if present {
             return Ok(true);
         }
@@ -2192,16 +2234,16 @@ impl MessageReader<'_> {
     /// one over it marks the payload truncated.
     fn recipients(&mut self, fields: &Fields, codepage: u32) -> Result<RecipientLists, MsgError> {
         let cap = MAX_RECIPIENT_COUNT as usize;
-        let names = self.collect_sub_storages(RECIPIENT_STORAGE_PREFIX, "recipient");
+        let storages = self.collect_sub_storages(RECIPIENT_STORAGE_PREFIX, "recipient");
         let declared = fields.properties.declared_recipients;
-        self.note_declared_count_mismatch(declared, names.len(), "recipient");
-        let truncated = names.len() > cap || declared > MAX_RECIPIENT_COUNT;
+        self.note_declared_count_mismatch(declared, storages.len(), "recipient");
+        let truncated = storages.len() > cap || declared > MAX_RECIPIENT_COUNT;
         let mut lists = RecipientLists {
             truncated,
             ..Default::default()
         };
-        for (position, name) in names.iter().take(cap).enumerate() {
-            let Some(recipient) = self.object_fields(name, &format!("recipient {position}"))?
+        for (position, &storage) in storages.iter().take(cap).enumerate() {
+            let Some(recipient) = self.object_fields(storage, &format!("recipient {position}"))?
             else {
                 continue;
             };
@@ -2233,17 +2275,20 @@ impl MessageReader<'_> {
         codepage: u32,
     ) -> Result<(Vec<MsgAttachment>, bool), MsgError> {
         let cap = MAX_ATTACHMENT_COUNT as usize;
-        let names = self.collect_sub_storages(ATTACHMENT_STORAGE_PREFIX, "attachment");
+        let storages = self.collect_sub_storages(ATTACHMENT_STORAGE_PREFIX, "attachment");
         let declared = fields.properties.declared_attachments;
-        self.note_declared_count_mismatch(declared, names.len(), "attachment");
-        let truncated = names.len() > cap || declared > MAX_ATTACHMENT_COUNT;
+        self.note_declared_count_mismatch(declared, storages.len(), "attachment");
+        let truncated = storages.len() > cap || declared > MAX_ATTACHMENT_COUNT;
         let mut out = Vec::new();
-        for name in names.iter().take(cap) {
-            let Some(index) = object_number(name, ATTACHMENT_STORAGE_PREFIX) else {
+        for &storage in storages.iter().take(cap) {
+            let Some(index) =
+                object_number(self.index.node_name(storage), ATTACHMENT_STORAGE_PREFIX)
+            else {
                 self.note("an attachment sub-storage name carries no object number".into());
                 continue;
             };
-            let Some(attachment) = self.object_fields(name, &format!("attachment {index}"))? else {
+            let Some(attachment) = self.object_fields(storage, &format!("attachment {index}"))?
+            else {
                 continue;
             };
             let filename = self.first_text(
@@ -2271,7 +2316,7 @@ impl MessageReader<'_> {
             let method = attachment_method(
                 self.integer_property(&attachment.properties, PID_TAG_ATTACHMENT_METHOD)?,
             );
-            let size_bytes = self.payload_size(name, index, method);
+            let size_bytes = self.payload_size(storage, index, method);
             out.push(MsgAttachment {
                 index,
                 filename,
@@ -2291,21 +2336,18 @@ impl MessageReader<'_> {
     /// DLP-stripped shape and is noted; every other method keeps its payload
     /// elsewhere (an embedded message or OLE storage, or outside the
     /// container), so there is no size to declare.
-    fn payload_size(&mut self, storage: &str, index: u32, method: &str) -> Option<u64> {
+    fn payload_size(&mut self, storage: NodeId, index: u32, method: &str) -> Option<u64> {
         if method != "by_value" {
             return None;
         }
-        let path = format!(
-            "{storage}/{}",
-            substg_stream_name(PID_TAG_ATTACH_DATA_BINARY, PT_BINARY)
-        );
-        match self.container.entry(&path) {
-            Ok(entry) if entry.is_stream() => Some(entry.len()),
-            _ => {
-                self.note(format!("attachment {index} payload stream is missing"));
-                None
-            }
+        let stream_name = substg_stream_name(PID_TAG_ATTACH_DATA_BINARY, PT_BINARY);
+        if let Some(entry) = self.index.find_child(storage, &stream_name)
+            && let Some(len) = self.index.stream_len(entry)
+        {
+            return Some(len);
         }
+        self.note(format!("attachment {index} payload stream is missing"));
+        None
     }
 }
 
@@ -4861,6 +4903,744 @@ mod tests {
             .write_all(b"not a message")
             .unwrap();
         compound.into_inner().into_inner()
+    }
+
+    #[test]
+    fn a_regular_fat_stream_reads_through_the_directory_index() {
+        let text = "large body chunk ".repeat(600);
+        let bytes = MsgBuilder::new()
+            .string(PID_TAG_BODY, &text)
+            .build_with_version(cfb::Version::V4);
+        let body_stream_size = (text.len() * 2 + 2) as u64;
+        assert!(body_stream_size > 4096);
+        assert_eq!(parse(&bytes).unwrap().body, Body::Plain(text.clone()));
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(structure.body_text.as_deref(), Some(text.as_str()));
+        assert!(structure.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn a_missing_rtf_value_stream_is_a_loss_but_keeps_the_rtf_presence() {
+        let bytes = MsgBuilder::new()
+            .raw_entry(
+                PID_TAG_RTF_COMPRESSED,
+                PT_BINARY,
+                READABLE_WRITABLE,
+                [0u8; 8],
+            )
+            .build();
+        let parsed = structure(&bytes).unwrap();
+        assert!(parsed.has_rtf);
+        assert_eq!(parsed.body_format, "rtf");
+        assert_eq!(
+            parsed.unreadable_parts,
+            vec![format!(
+                "property {:#06X} has no value stream",
+                PID_TAG_RTF_COMPRESSED
+            )]
+        );
+        assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn duplicate_case_folded_directory_names_fail_closed() {
+        let mut bytes = directory_chain_fixture(1);
+        let directory = CFB_HEADER_LEN * 2;
+        write_directory_entry(&mut bytes[directory..], "Root Entry", 5, 1);
+        write_directory_entry(
+            &mut bytes[directory + 128..],
+            "__attach_version1.0_#00000000",
+            2,
+            u32::MAX,
+        );
+        bytes[directory + 128 + 72..directory + 128 + 76].copy_from_slice(&2u32.to_le_bytes());
+        write_directory_entry(
+            &mut bytes[directory + 256..],
+            "__ATTACH_VERSION1.0_#00000000",
+            2,
+            u32::MAX,
+        );
+
+        let err = structure(&bytes).unwrap_err();
+        assert!(matches!(err, MsgError::Container(_)), "got {err:?}");
+        assert!(err.to_string().contains("name ordering"), "{err}");
+        assert!(matches!(parse(&bytes), Err(MsgError::Container(_))));
+    }
+
+    #[test]
+    fn case_folded_property_stream_names_still_resolve() {
+        let mut table = MsgBuilder::new();
+        table
+            .raw_entry(PID_TAG_SUBJECT, PT_STRING, READABLE_WRITABLE, [0u8; 8])
+            .raw_stream(
+                "__substg1.0_0037001f",
+                &utf16le_stream("case-folded subject"),
+            );
+        let bytes = table.build();
+        assert_eq!(
+            parse(&bytes).unwrap().header.subject.as_deref(),
+            Some("case-folded subject")
+        );
+        assert_eq!(
+            structure(&bytes).unwrap().subject.as_deref(),
+            Some("case-folded subject")
+        );
+    }
+
+    #[test]
+    fn cfb_distinct_unicode_names_are_not_duplicates() {
+        // cfb's Unicode exception table keeps LATIN SMALL LETTER LAMBDA WITH
+        // STROKE distinct from LATIN CAPITAL LETTER LAMBDA WITH STROKE. The
+        // index must not replace that validation with Rust's ordinary uppercase mapping.
+        let bytes = MsgBuilder::new()
+            .raw_stream("ƛ", b"first")
+            .raw_stream("Ƛ", b"second")
+            .build();
+
+        assert_eq!(parse(&bytes).unwrap().body, Body::None);
+        assert_eq!(structure(&bytes).unwrap().body_format, "none");
+    }
+
+    #[test]
+    fn version_three_stream_lengths_ignore_the_reserved_high_bits() {
+        let mut bytes = MsgBuilder::new().string(PID_TAG_BODY, "v3 body").build();
+        let name = substg_stream_name(PID_TAG_BODY, PT_STRING);
+        let (_, declared) = stream_location(&bytes, &name).expect("the body stream is indexed");
+        assert!(patch_stream_declared_size(
+            &mut bytes,
+            &name,
+            declared | (0xDEAD_BEEFu64 << 32),
+        ));
+
+        assert_eq!(parse(&bytes).unwrap().body, Body::Plain("v3 body".into()));
+        assert_eq!(
+            structure(&bytes).unwrap().body_text.as_deref(),
+            Some("v3 body")
+        );
+    }
+
+    #[test]
+    fn header_fat_entries_beyond_the_declared_count_remain_readable() {
+        let text = "large regular stream ".repeat(8_000);
+        let mut bytes = MsgBuilder::new().string(PID_TAG_BODY, &text).build();
+        assert!(le32(&bytes, HEADER_NUM_FAT_SECTORS).unwrap() > 1);
+        bytes[HEADER_NUM_FAT_SECTORS..HEADER_NUM_FAT_SECTORS + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+
+        assert_eq!(parse(&bytes).unwrap().body, Body::Plain(text.clone()));
+        assert_eq!(
+            structure(&bytes).unwrap().body_text.as_deref(),
+            Some(text.as_str())
+        );
+    }
+
+    #[test]
+    fn difat_fat_entries_beyond_the_declared_count_remain_readable() {
+        const PAYLOAD: &[u8] = &[0x5A; 4096];
+        let declared_fat_sectors = HEADER_DIFAT_ENTRIES as u32 + 1;
+        let mut bytes = directory_chain_fixture_with_gap(1, 14_000);
+        assert!(
+            le32(&bytes, HEADER_NUM_FAT_SECTORS).unwrap() > declared_fat_sectors,
+            "the fixture has FAT entries beyond the declared count"
+        );
+        let fat_sectors = le32(&bytes, HEADER_NUM_FAT_SECTORS).unwrap();
+        let difat_sectors = le32(&bytes, 72).unwrap();
+        let directory = fat_sectors + difat_sectors;
+        let mini_stream = directory + 1;
+        let minifat = directory + 2;
+        let last_body_sector = le32(&bytes, HEADER_FIRST_DIR_SECTOR).unwrap();
+        let first_body_sector = last_body_sector - 7;
+        assert!(
+            first_body_sector as usize / 128 >= declared_fat_sectors as usize,
+            "the body stream's FAT entries are beyond the declared count"
+        );
+
+        bytes[HEADER_NUM_FAT_SECTORS..HEADER_NUM_FAT_SECTORS + 4]
+            .copy_from_slice(&declared_fat_sectors.to_le_bytes());
+        bytes[HEADER_FIRST_DIR_SECTOR..HEADER_FIRST_DIR_SECTOR + 4]
+            .copy_from_slice(&directory.to_le_bytes());
+        bytes[HEADER_FIRST_MINIFAT_SECTOR..HEADER_FIRST_MINIFAT_SECTOR + 4]
+            .copy_from_slice(&minifat.to_le_bytes());
+        bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+        for sector in [directory, mini_stream, minifat] {
+            assert!(patch_fat_entry(&mut bytes, sector, CFB_END_OF_CHAIN));
+        }
+
+        let directory_at = CFB_HEADER_LEN * (directory as usize + 1);
+        write_directory_entry(&mut bytes[directory_at..], "Root Entry", 5, 2);
+        bytes[directory_at + 116..directory_at + 120].copy_from_slice(&mini_stream.to_le_bytes());
+        bytes[directory_at + 120..directory_at + 128].copy_from_slice(&64u64.to_le_bytes());
+        let properties_at = directory_at + 128;
+        write_directory_entry(
+            &mut bytes[properties_at..],
+            PROPERTY_STREAM_NAME,
+            2,
+            u32::MAX,
+        );
+        bytes[properties_at + 116..properties_at + 120].copy_from_slice(&0u32.to_le_bytes());
+        bytes[properties_at + 120..properties_at + 128].copy_from_slice(&48u64.to_le_bytes());
+        let name = substg_stream_name(PID_TAG_HTML, PT_BINARY);
+        let body_at = directory_at + 256;
+        write_directory_entry(&mut bytes[body_at..], &name, 2, u32::MAX);
+        bytes[body_at + 72..body_at + 76].copy_from_slice(&1u32.to_le_bytes());
+        bytes[body_at + 116..body_at + 120].copy_from_slice(&first_body_sector.to_le_bytes());
+        bytes[body_at + 120..body_at + 128].copy_from_slice(&(PAYLOAD.len() as u64).to_le_bytes());
+
+        let mini_stream_at = CFB_HEADER_LEN * (mini_stream as usize + 1);
+        bytes[mini_stream_at + 32..mini_stream_at + 36]
+            .copy_from_slice(&property_tag(PID_TAG_HTML, PT_BINARY).to_le_bytes());
+        bytes[mini_stream_at + 36..mini_stream_at + 40]
+            .copy_from_slice(&READABLE_WRITABLE.to_le_bytes());
+        bytes[mini_stream_at + 40..mini_stream_at + 44]
+            .copy_from_slice(&(PAYLOAD.len() as u32).to_le_bytes());
+        let minifat_at = CFB_HEADER_LEN * (minifat as usize + 1);
+        bytes[minifat_at..minifat_at + CFB_HEADER_LEN].fill(0xFF);
+        bytes[minifat_at..minifat_at + 4].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        for sector in first_body_sector..=last_body_sector {
+            let next = if sector == last_body_sector {
+                CFB_END_OF_CHAIN
+            } else {
+                sector + 1
+            };
+            let fat_at = CFB_HEADER_LEN * (sector as usize / 128 + 1) + (sector as usize % 128) * 4;
+            bytes[fat_at..fat_at + 4].copy_from_slice(&next.to_le_bytes());
+        }
+        let body_at = CFB_HEADER_LEN * (first_body_sector as usize + 1);
+        bytes[body_at..body_at + PAYLOAD.len()].copy_from_slice(PAYLOAD);
+
+        assert_eq!(
+            parse(&bytes).unwrap().body,
+            Body::Html("Z".repeat(PAYLOAD.len()))
+        );
+    }
+
+    #[test]
+    fn stream_ceiling_precedes_mini_stream_chain_validation() {
+        let mut bytes = MsgBuilder::new().string(PID_TAG_SUBJECT, "subject").build();
+        assert!(patch_stream_declared_size(
+            &mut bytes,
+            PROPERTY_STREAM_NAME,
+            MAX_PROPERTIES_STREAM_BYTES as u64 + 1,
+        ));
+        let first_directory = le32(&bytes, HEADER_FIRST_DIR_SECTOR).unwrap() as usize;
+        let root = CFB_HEADER_LEN * (first_directory + 1);
+        let out_of_range_sector = (bytes.len() / CFB_HEADER_LEN - 1) as u32;
+        bytes[root + 116..root + 120].copy_from_slice(&out_of_range_sector.to_le_bytes());
+
+        let err = parse(&bytes).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MsgError::StreamTooLarge {
+                    ceiling: MAX_PROPERTIES_STREAM_BYTES,
+                    ..
+                }
+            ),
+            "the declared property ceiling must win over the unreadable mini stream: {err:?}"
+        );
+    }
+
+    #[test]
+    fn directory_index_builds_over_a_difat_backed_fat() {
+        let mut bytes = directory_chain_fixture_with_gap(1, 14_000);
+        assert!(
+            le32(&bytes, HEADER_NUM_FAT_SECTORS).unwrap() > HEADER_DIFAT_ENTRIES as u32,
+            "the fixture places its FAT beyond the header DIFAT window"
+        );
+        let first_directory = le32(&bytes, HEADER_FIRST_DIR_SECTOR).unwrap() as usize;
+        let directory = CFB_HEADER_LEN * (first_directory + 1);
+        write_directory_entry(&mut bytes[directory..], "Root Entry", 5, 1);
+        write_directory_entry(&mut bytes[directory + 128..], "WordDocument", 2, u32::MAX);
+
+        let index = super::cfb_directory::DirectoryIndex::build(&bytes)
+            .expect("the DIFAT-backed container indexes");
+        let entry = index
+            .find_child(super::cfb_directory::ROOT, "WordDocument")
+            .expect("the root stream is indexed");
+        assert!(index.is_stream(entry));
+        assert_eq!(index.stream_len(entry), Some(0));
+        assert!(
+            index
+                .find_child(super::cfb_directory::ROOT, "Missing")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn directory_index_enforces_the_directory_entry_cap() {
+        let Err(err) =
+            super::cfb_directory::DirectoryIndex::build(&directory_chain_fixture(12_501))
+        else {
+            panic!("an over-cap directory must be refused");
+        };
+        assert!(
+            matches!(err, MsgError::DirectoryTooLarge { .. }),
+            "got {err:?}"
+        );
+    }
+
+    struct SpineEntry {
+        name: String,
+        obj_type: u8,
+        stream: Option<Vec<u8>>,
+        children: Vec<usize>,
+        start_sector: u32,
+        stream_len: u64,
+    }
+
+    fn push_spine_stream(entries: &mut Vec<SpineEntry>, name: String, data: Vec<u8>) -> usize {
+        let id = entries.len();
+        entries.push(SpineEntry {
+            name,
+            obj_type: 2,
+            stream: Some(data),
+            children: Vec::new(),
+            start_sector: 0,
+            stream_len: 0,
+        });
+        id
+    }
+
+    fn push_spine_storage(entries: &mut Vec<SpineEntry>, name: String) -> usize {
+        let id = entries.len();
+        entries.push(SpineEntry {
+            name,
+            obj_type: 1,
+            stream: None,
+            children: Vec::new(),
+            start_sector: 0,
+            stream_len: 0,
+        });
+        id
+    }
+
+    fn spine_property_table(header: &[u8], entries: &[(u32, u32, [u8; 8])]) -> Vec<u8> {
+        let mut out = header.to_vec();
+        for &(tag, flags, inline) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&inline);
+        }
+        out
+    }
+
+    fn cfb_name_order(left: &str, right: &str) -> std::cmp::Ordering {
+        left.len().cmp(&right.len()).then_with(|| {
+            left.bytes()
+                .map(|byte| byte.to_ascii_uppercase())
+                .cmp(right.bytes().map(|byte| byte.to_ascii_uppercase()))
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fixture directory-entry writer mirrors the CFB directory entry layout"
+    )]
+    fn write_spine_dir_entry(
+        slot: &mut [u8],
+        name: &str,
+        obj_type: u8,
+        left: u32,
+        right: u32,
+        child: u32,
+        start_sector: u32,
+        stream_len: u64,
+    ) {
+        slot.fill(0);
+        let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        assert!(units.len() * 2 <= 64, "fixture name is too long");
+        for (index, unit) in units.iter().enumerate() {
+            slot[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        slot[64..66].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+        slot[66] = obj_type;
+        slot[67] = 1; // black
+        slot[68..72].copy_from_slice(&left.to_le_bytes());
+        slot[72..76].copy_from_slice(&right.to_le_bytes());
+        slot[76..80].copy_from_slice(&child.to_le_bytes());
+        slot[116..120].copy_from_slice(&start_sector.to_le_bytes());
+        slot[120..128].copy_from_slice(&stream_len.to_le_bytes());
+    }
+
+    /// Build a valid CFB message whose root storage holds `recipients`
+    /// recipient storages and `attachments` attachment storages, all linked
+    /// as one right-leaning sibling spine over the present root/property/
+    /// value streams. Every object carries present property and value streams
+    /// so extraction exercises stream-read hits, not only absent-stream
+    /// misses.
+    fn unbalanced_spine_message(recipients: u32, attachments: u32) -> Vec<u8> {
+        const NO_STREAM: u32 = u32::MAX;
+        const FAT_SECTOR_ENTRY: u32 = 0xFFFF_FFFD;
+        const ENTRIES_PER_DIR_SECTOR: usize = 4;
+        const FAT_ENTRIES_PER_SECTOR: usize = 512 / 4;
+
+        let mut entries = vec![SpineEntry {
+            name: "Root Entry".into(),
+            obj_type: 5,
+            stream: None,
+            children: Vec::new(),
+            start_sector: 0,
+            stream_len: 0,
+        }];
+        let mut root_children = Vec::new();
+
+        let subject = utf16le_stream("spine subject");
+        let body = utf16le_stream("spine body");
+        let subject_id = push_spine_stream(
+            &mut entries,
+            substg_stream_name(PID_TAG_SUBJECT, PT_STRING),
+            subject.clone(),
+        );
+        let body_id = push_spine_stream(
+            &mut entries,
+            substg_stream_name(PID_TAG_BODY, PT_STRING),
+            body.clone(),
+        );
+        let root_table = spine_property_table(
+            &root_property_header(recipients, attachments),
+            &[
+                (
+                    property_tag(PID_TAG_SUBJECT, PT_STRING),
+                    READABLE_WRITABLE,
+                    variable_size(subject.len() as u32),
+                ),
+                (
+                    property_tag(PID_TAG_BODY, PT_STRING),
+                    READABLE_WRITABLE,
+                    variable_size(body.len() as u32),
+                ),
+            ],
+        );
+        let root_properties_id =
+            push_spine_stream(&mut entries, PROPERTY_STREAM_NAME.into(), root_table);
+        root_children.extend([subject_id, body_id, root_properties_id]);
+
+        for index in 0..recipients {
+            let kind = if index % 2 == 0 {
+                RECIPIENT_TYPE_TO
+            } else {
+                RECIPIENT_TYPE_CC
+            };
+            let display = utf16le_stream(&format!("recipient {index}"));
+            let smtp = utf16le_stream(&format!("recipient{index}@example.com"));
+            let storage = push_spine_storage(
+                &mut entries,
+                format!("{RECIPIENT_STORAGE_PREFIX}{index:08X}"),
+            );
+            let table = spine_property_table(
+                &[0u8; OBJECT_PROPERTY_HEADER_LEN],
+                &[
+                    (
+                        property_tag(PID_TAG_RECIPIENT_TYPE, PT_I4),
+                        READABLE_WRITABLE,
+                        inline_u32(kind),
+                    ),
+                    (
+                        property_tag(PID_TAG_DISPLAY_NAME, PT_STRING),
+                        READABLE_WRITABLE,
+                        variable_size(display.len() as u32),
+                    ),
+                    (
+                        property_tag(PID_TAG_SMTP_ADDRESS, PT_STRING),
+                        READABLE_WRITABLE,
+                        variable_size(smtp.len() as u32),
+                    ),
+                ],
+            );
+            entries[storage].children = vec![
+                push_spine_stream(&mut entries, PROPERTY_STREAM_NAME.into(), table),
+                push_spine_stream(
+                    &mut entries,
+                    substg_stream_name(PID_TAG_DISPLAY_NAME, PT_STRING),
+                    display,
+                ),
+                push_spine_stream(
+                    &mut entries,
+                    substg_stream_name(PID_TAG_SMTP_ADDRESS, PT_STRING),
+                    smtp,
+                ),
+            ];
+            root_children.push(storage);
+        }
+
+        for index in 0..attachments {
+            let filename = format!("file-{index:05}.bin");
+            let mime = "application/octet-stream";
+            let content_id = format!("cid-{index}");
+            let payload = format!("payload-{index:05}");
+            let filename_stream = utf16le_stream(&filename);
+            let mime_stream = utf16le_stream(mime);
+            let content_id_stream = utf16le_stream(&content_id);
+            let storage = push_spine_storage(
+                &mut entries,
+                format!("{ATTACHMENT_STORAGE_PREFIX}{index:08X}"),
+            );
+            let table = spine_property_table(
+                &[0u8; OBJECT_PROPERTY_HEADER_LEN],
+                &[
+                    (
+                        property_tag(PID_TAG_ATTACHMENT_METHOD, PT_I4),
+                        READABLE_WRITABLE,
+                        inline_u32(1),
+                    ),
+                    (
+                        property_tag(PID_TAG_ATTACH_MIME_TAG, PT_STRING),
+                        READABLE_WRITABLE,
+                        variable_size(mime_stream.len() as u32),
+                    ),
+                    (
+                        property_tag(PID_TAG_ATTACH_CONTENT_ID, PT_STRING),
+                        READABLE_WRITABLE,
+                        variable_size(content_id_stream.len() as u32),
+                    ),
+                    (
+                        property_tag(PID_TAG_ATTACH_LONG_FILENAME, PT_STRING),
+                        READABLE_WRITABLE,
+                        variable_size(filename_stream.len() as u32),
+                    ),
+                    (
+                        property_tag(PID_TAG_ATTACH_DATA_BINARY, PT_BINARY),
+                        READABLE_WRITABLE,
+                        variable_size(payload.len() as u32),
+                    ),
+                ],
+            );
+            entries[storage].children = vec![
+                push_spine_stream(&mut entries, PROPERTY_STREAM_NAME.into(), table),
+                push_spine_stream(
+                    &mut entries,
+                    substg_stream_name(PID_TAG_ATTACH_MIME_TAG, PT_STRING),
+                    mime_stream,
+                ),
+                push_spine_stream(
+                    &mut entries,
+                    substg_stream_name(PID_TAG_ATTACH_CONTENT_ID, PT_STRING),
+                    content_id_stream,
+                ),
+                push_spine_stream(
+                    &mut entries,
+                    substg_stream_name(PID_TAG_ATTACH_LONG_FILENAME, PT_STRING),
+                    filename_stream,
+                ),
+                push_spine_stream(
+                    &mut entries,
+                    substg_stream_name(PID_TAG_ATTACH_DATA_BINARY, PT_BINARY),
+                    payload.into_bytes(),
+                ),
+            ];
+            root_children.push(storage);
+        }
+        entries[0].children = root_children;
+
+        let mut mini_stream = Vec::new();
+        let mut minifat = Vec::new();
+        for entry in &mut entries {
+            let Some(data) = entry.stream.take() else {
+                continue;
+            };
+            if data.is_empty() {
+                entry.start_sector = CFB_END_OF_CHAIN;
+                entry.stream_len = 0;
+                continue;
+            }
+            let start = minifat.len();
+            let mini_count = data.len().div_ceil(64);
+            for step in 0..mini_count {
+                minifat.push(if step + 1 == mini_count {
+                    CFB_END_OF_CHAIN
+                } else {
+                    (start + step + 1) as u32
+                });
+            }
+            let base_len = mini_stream.len();
+            mini_stream.extend_from_slice(&data);
+            mini_stream.resize(base_len + mini_count * 64, 0);
+            entry.start_sector = start as u32;
+            entry.stream_len = data.len() as u64;
+        }
+
+        let left = vec![NO_STREAM; entries.len()];
+        let mut right = vec![NO_STREAM; entries.len()];
+        let mut child = vec![NO_STREAM; entries.len()];
+        for node in 0..entries.len() {
+            let mut children = std::mem::take(&mut entries[node].children);
+            children.sort_by(|&a, &b| cfb_name_order(&entries[a].name, &entries[b].name));
+            for pair in children.windows(2) {
+                right[pair[0]] = pair[1] as u32;
+            }
+            if let Some(&first) = children.first() {
+                child[node] = first as u32;
+            }
+        }
+
+        let dir_sectors = entries.len().div_ceil(ENTRIES_PER_DIR_SECTOR);
+        let mini_sectors = mini_stream.len().div_ceil(512);
+        let minifat_sectors = (minifat.len() * 4).div_ceil(512);
+        assert!(mini_sectors > 0, "fixture streams fill the mini stream");
+        let data_sectors = dir_sectors + mini_sectors + minifat_sectors;
+        let mut fat_sectors = 1usize;
+        loop {
+            let needed = (fat_sectors + data_sectors).div_ceil(FAT_ENTRIES_PER_SECTOR);
+            if needed == fat_sectors {
+                break;
+            }
+            fat_sectors = needed;
+        }
+        assert!(
+            fat_sectors <= HEADER_DIFAT_ENTRIES,
+            "fixture fits in the header DIFAT"
+        );
+        let total_sectors = fat_sectors + data_sectors;
+        let dir_start = fat_sectors;
+        let mini_start = dir_start + dir_sectors;
+        let minifat_start = mini_start + mini_sectors;
+        let first_minifat = if minifat_sectors == 0 {
+            CFB_END_OF_CHAIN
+        } else {
+            minifat_start as u32
+        };
+        entries[0].start_sector = mini_start as u32;
+        entries[0].stream_len = (minifat.len() * 64) as u64;
+
+        let mut fat = vec![CFB_FREE_SECTOR; fat_sectors * FAT_ENTRIES_PER_SECTOR];
+        for slot in fat.iter_mut().take(fat_sectors) {
+            *slot = FAT_SECTOR_ENTRY;
+        }
+        for (start, count) in [
+            (dir_start, dir_sectors),
+            (mini_start, mini_sectors),
+            (minifat_start, minifat_sectors),
+        ] {
+            for index in 0..count {
+                let sector = start + index;
+                fat[sector] = if index + 1 == count {
+                    CFB_END_OF_CHAIN
+                } else {
+                    (sector + 1) as u32
+                };
+            }
+        }
+
+        let mut out = vec![0u8; CFB_HEADER_LEN * (total_sectors + 1)];
+        {
+            let header = &mut out[..CFB_HEADER_LEN];
+            header[..8].copy_from_slice(&CFB_MAGIC);
+            header[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+            header[26..28].copy_from_slice(&3u16.to_le_bytes());
+            header[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            header[30..32].copy_from_slice(&9u16.to_le_bytes());
+            header[32..34].copy_from_slice(&6u16.to_le_bytes());
+            header[44..48].copy_from_slice(&(fat_sectors as u32).to_le_bytes());
+            header[48..52].copy_from_slice(&(dir_start as u32).to_le_bytes());
+            header[56..60].copy_from_slice(&0x1000u32.to_le_bytes());
+            header[60..64].copy_from_slice(&first_minifat.to_le_bytes());
+            header[64..68].copy_from_slice(&(minifat_sectors as u32).to_le_bytes());
+            header[68..72].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+            header[72..76].copy_from_slice(&0u32.to_le_bytes());
+            for slot in 0..HEADER_DIFAT_ENTRIES {
+                let value = if slot < fat_sectors {
+                    slot as u32
+                } else {
+                    CFB_FREE_SECTOR
+                };
+                let at = HEADER_DIFAT + 4 * slot;
+                header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        for (index, entry) in fat.iter().enumerate() {
+            let at = CFB_HEADER_LEN + index * 4;
+            out[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+        }
+        let dir_base = CFB_HEADER_LEN * (dir_start + 1);
+        for (index, entry) in entries.iter().enumerate() {
+            let slot = dir_base + index * 128;
+            write_spine_dir_entry(
+                &mut out[slot..slot + 128],
+                &entry.name,
+                entry.obj_type,
+                left[index],
+                right[index],
+                child[index],
+                entry.start_sector,
+                entry.stream_len,
+            );
+        }
+        let mini_base = CFB_HEADER_LEN * (mini_start + 1);
+        out[mini_base..mini_base + mini_stream.len()].copy_from_slice(&mini_stream);
+        let minifat_base = CFB_HEADER_LEN * (minifat_start + 1);
+        for (index, entry) in minifat.iter().enumerate() {
+            let at = minifat_base + index * 4;
+            out[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn unbalanced_spine_resolves_present_streams_in_linear_lookup_work() {
+        const RECIPIENTS: u32 = 1024;
+        const ATTACHMENTS: u32 = 1024;
+        let bytes = unbalanced_spine_message(RECIPIENTS, ATTACHMENTS);
+
+        super::cfb_directory::reset_name_comparisons();
+        let parsed = structure(&bytes).expect("the unbalanced message extracts");
+        let comparisons = super::cfb_directory::name_comparisons();
+
+        assert_eq!(parsed.subject.as_deref(), Some("spine subject"));
+        assert_eq!(parsed.body_text.as_deref(), Some("spine body"));
+        assert_eq!(parsed.body_format, "plain");
+        assert_eq!(parsed.to.len() as u32, RECIPIENTS / 2);
+        assert_eq!(parsed.cc.len() as u32, RECIPIENTS / 2);
+        for (position, person) in parsed.to.iter().enumerate() {
+            let index = (position * 2) as u32;
+            assert_eq!(person.name, Some(format!("recipient {index}")));
+            assert_eq!(
+                person.address,
+                Some(format!("recipient{index}@example.com"))
+            );
+            assert_eq!(person.address_type.as_deref(), Some("SMTP"));
+        }
+        for (position, person) in parsed.cc.iter().enumerate() {
+            let index = (position * 2 + 1) as u32;
+            assert_eq!(person.name, Some(format!("recipient {index}")));
+            assert_eq!(
+                person.address,
+                Some(format!("recipient{index}@example.com"))
+            );
+            assert_eq!(person.address_type.as_deref(), Some("SMTP"));
+        }
+        assert_eq!(parsed.attachments.len() as u32, ATTACHMENTS);
+        for (position, attachment) in parsed.attachments.iter().enumerate() {
+            let index = position as u32;
+            assert_eq!(attachment.index, index);
+            assert_eq!(attachment.filename, Some(format!("file-{index:05}.bin")));
+            assert_eq!(
+                attachment.mime_type.as_deref(),
+                Some("application/octet-stream")
+            );
+            assert_eq!(attachment.content_id, Some(format!("cid-{index}")));
+            assert_eq!(attachment.method, "by_value");
+            assert!(attachment.is_inline);
+            assert_eq!(
+                attachment.size_bytes,
+                Some(format!("payload-{index:05}").len() as u64)
+            );
+        }
+        assert!(parsed.unreadable_parts.is_empty());
+        assert!(!parsed.entries_truncated);
+
+        // Every present property/attachment stream hit is resolved through
+        // the directory index. On this unbalanced spine, a per-object CFB
+        // tree search or a linear name scan would do quadratic comparisons;
+        // indexed lookups stay linear in the object count.
+        let objects = (RECIPIENTS + ATTACHMENTS) as usize;
+        assert!(
+            comparisons >= objects * 2,
+            "the index must resolve every object stream lookup, got {comparisons} comparisons"
+        );
+        assert!(
+            comparisons <= objects * 32 + 4096,
+            "indexed lookups grew superlinearly on the unbalanced spine: {comparisons} comparisons for {objects} objects"
+        );
     }
 
     // --- fixture helpers ------------------------------------------------

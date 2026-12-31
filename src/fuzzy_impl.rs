@@ -40,18 +40,18 @@
 //! `TimeoutError`; the fields exist for the message, which names both
 //! numbers. The budget arithmetic itself (`budget_from_ms`'s saturating
 //! ms→`Duration` conversion and the elapsed-vs-budget comparison) is not
-//! reimplemented here: it is `diff_impl::elapsed_exceeds` (which itself
-//! calls `diff_impl::budget_from_ms`), the same shared helper
+//! reimplemented here: it is `deadline_impl::elapsed_exceeds` (which itself
+//! calls `deadline_impl::budget_from_ms`), the same shared helper
 //! `grounded_impl`'s `is_grounded_fuzzy` reuses, kept dry across every
 //! `deadline_ms`-bearing primitive in the crate. Only the
 //! `DeadlineExceeded` type is local: its own field set and its own
 //! function-named `message()`, `diff_impl`'s documented convention for why
 //! each caller keeps a distinct wrapper.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::diff_impl::elapsed_exceeds;
+use crate::char_class_impl::char_count;
+use crate::deadline_impl::elapsed_exceeds;
 
 /// The deadline outcome, mirroring `diff_impl`'s shape: the call exceeded
 /// its caller-supplied budget, so the (partial) result is discarded.
@@ -74,7 +74,7 @@ impl DeadlineExceeded {
 }
 
 /// The shared expiry tail every `deadline_ms`-bearing primitive here uses:
-/// `diff_impl::elapsed_exceeds` against the wall clock and the caller's
+/// `deadline_impl::elapsed_exceeds` against the wall clock and the caller's
 /// budget, packed into this module's own [`DeadlineExceeded`]. `None` means
 /// no budget was set (unbounded) or it hasn't been exceeded yet.
 fn exceeded_after(started: Instant, deadline_ms: Option<f64>) -> Option<DeadlineExceeded> {
@@ -123,7 +123,7 @@ impl Budget {
     }
 
     /// The mid-loop expiry check: `Err` carries both message numbers, via
-    /// the shared `diff_impl::elapsed_exceeds` arithmetic. Never fires for
+    /// the shared `deadline_impl::elapsed_exceeds` arithmetic. Never fires for
     /// an unbounded budget.
     pub(crate) fn expired(&self) -> Result<(), DeadlineExceeded> {
         #[cfg(test)]
@@ -150,9 +150,13 @@ impl Budget {
 /// substitute each cost 1) between `a` and `b`, in character counts.
 ///
 /// Degenerate fast paths, all inside any sane budget and none of them
-/// allocating the DP: identical operands → 0 (one native equality scan),
-/// an empty operand → the other side's char count. Otherwise a two-row DP
-/// over char vectors, the deadline checked once per row. Symmetric by
+/// allocating the DP or materializing either operand: identical operands
+/// yield 0 (one native equality scan), an empty operand yields the other
+/// side's char count (counted without collecting a `Vec<char>`).
+/// Otherwise the shorter operand (when at most 64 characters) is prepared
+/// into a Myers bit-vector pass over the longer operand's characters, with
+/// the two-row DP as the fallback beyond that range; the deadline is
+/// consulted per row or every 1024 text characters. Symmetric by
 /// construction: the DP's recurrence is symmetric in its two operands
 /// (every operation cost is 1 on both axes), and the symmetry is pinned
 /// over the full test battery below: `levenshtein(a, b) ==
@@ -160,6 +164,11 @@ impl Budget {
 /// pinned against `strsim::levenshtein`.
 pub fn levenshtein(a: &str, b: &str, deadline_ms: Option<f64>) -> Result<usize, DeadlineExceeded> {
     let budget = Budget::new(deadline_ms);
+    levenshtein_within(a, b, &budget)
+}
+
+/// The single-clock spelling the public [`levenshtein`] runs through.
+fn levenshtein_within(a: &str, b: &str, budget: &Budget) -> Result<usize, DeadlineExceeded> {
     if a == b {
         // Identical operands: one O(n) equality scan, exact; no DP, no
         // char vectors. The scan is still work the budget bounds: a
@@ -167,16 +176,14 @@ pub fn levenshtein(a: &str, b: &str, deadline_ms: Option<f64>) -> Result<usize, 
         budget.expired()?;
         return Ok(0);
     }
+    if a.is_empty() || b.is_empty() {
+        let non_empty = if a.is_empty() { b } else { a };
+        let chars = char_count(non_empty);
+        budget.expired()?;
+        return Ok(chars);
+    }
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
-    if a_chars.is_empty() {
-        budget.expired()?;
-        return Ok(b_chars.len());
-    }
-    if b_chars.is_empty() {
-        budget.expired()?;
-        return Ok(a_chars.len());
-    }
     // Beyond the Myers range, preserve the public metric's original operand
     // order: swapping asymmetric operands would change both its allocation
     // profile and the number of cells between per-row deadline checks.
@@ -190,7 +197,7 @@ pub fn levenshtein(a: &str, b: &str, deadline_ms: Option<f64>) -> Result<usize, 
     } else {
         (a_chars, b_chars)
     };
-    PreparedPattern::from_chars(pattern).distance(&text, &budget)
+    PreparedPattern::from_chars(pattern).distance(&text, budget)
 }
 
 /// A pattern prepared once for repeated distance queries, plus the bounded
@@ -203,16 +210,44 @@ pub fn levenshtein(a: &str, b: &str, deadline_ms: Option<f64>) -> Result<usize, 
 /// state. The token alignment prepares one of these per query token instead
 /// of rebuilding the table for every candidate haystack token.
 ///
-/// Patterns outside the single-block range (empty, or longer than one
-/// machine word) keep their characters and use the two-row DP instead;
-/// `peq` is empty for them, which is what selects the fallback.
+/// ASCII patterns use a direct 128-entry table indexed by scalar value;
+/// patterns with any non-ASCII scalar use a sorted sparse fallback, so
+/// every Unicode pattern and haystack stays exact. Patterns outside the
+/// single-block range (empty, or longer than one machine word) keep their
+/// characters and use the two-row DP instead.
 pub(crate) struct PreparedPattern {
     chars: Vec<char>,
     /// `Peq[c]`: bit `i` set iff `chars[i] == c`. Populated only for the
     /// 1..=64-character single-block range.
-    peq: HashMap<char, u64>,
+    peq: Peq,
     all_ones: u64,
     last_bit: u64,
+}
+
+/// Number of ASCII scalar values, the direct lookup table's length.
+const ASCII_PEQ_LEN: usize = 128;
+
+/// Pattern-character lookup table for the Myers inner loop.
+enum Peq {
+    /// Direct table indexed by ASCII scalar value. A haystack scalar
+    /// outside ASCII has no pattern match.
+    Ascii(Box<[u64; ASCII_PEQ_LEN]>),
+    /// Sorted `(char, bits)` pairs for a pattern with any non-ASCII scalar.
+    Sparse(Vec<(char, u64)>),
+    /// Outside the 1..=64-character single-block range.
+    Disabled,
+}
+
+impl Peq {
+    fn get(&self, c: char) -> u64 {
+        match self {
+            Self::Ascii(table) => table.get(c as usize).copied().unwrap_or(0),
+            Self::Sparse(pairs) => pairs
+                .binary_search_by_key(&c, |&(ch, _)| ch)
+                .map_or(0, |i| pairs[i].1),
+            Self::Disabled => 0,
+        }
+    }
 }
 
 impl PreparedPattern {
@@ -222,26 +257,40 @@ impl PreparedPattern {
     }
 
     /// The owned-character spelling, for callers that already materialized
-    /// the pattern (the public [`levenshtein`], whose degenerate checks
-    /// collect both operands first).
+    /// the pattern (the public [`levenshtein`], after its empty fast paths).
     fn from_chars(chars: Vec<char>) -> Self {
         let m = chars.len();
         if m == 0 || m > 64 {
             return Self {
                 chars,
-                peq: HashMap::new(),
+                peq: Peq::Disabled,
                 all_ones: 0,
                 last_bit: 0,
             };
         }
         let all_ones: u64 = if m == 64 { u64::MAX } else { (1u64 << m) - 1 };
         let last_bit: u64 = 1u64 << (m - 1);
-        // Peq[c]: bit i set iff chars[i] == c. A HashMap, not a fixed-size
-        // table, since a `char` is a full Unicode scalar value, not a byte.
-        let mut peq: HashMap<char, u64> = HashMap::with_capacity(m);
-        for (i, &c) in chars.iter().enumerate() {
-            *peq.entry(c).or_insert(0) |= 1u64 << i;
-        }
+        // Peq[c]: bit i set iff chars[i] == c. A pattern of ASCII scalars
+        // takes the direct table the Myers inner loop indexes in O(1);
+        // any non-ASCII scalar takes the sorted sparse fallback.
+        let peq = if chars.iter().all(|c| c.is_ascii()) {
+            let mut table = Box::new([0u64; ASCII_PEQ_LEN]);
+            for (i, &c) in chars.iter().enumerate() {
+                table[c as usize] |= 1u64 << i;
+            }
+            Peq::Ascii(table)
+        } else {
+            let mut pairs: Vec<(char, u64)> = Vec::new();
+            for (i, &c) in chars.iter().enumerate() {
+                if let Some((_, bits)) = pairs.iter_mut().find(|(ch, _)| *ch == c) {
+                    *bits |= 1u64 << i;
+                } else {
+                    pairs.push((c, 1u64 << i));
+                }
+            }
+            pairs.sort_unstable_by_key(|&(c, _)| c);
+            Peq::Sparse(pairs)
+        };
         Self {
             chars,
             peq,
@@ -257,7 +306,7 @@ impl PreparedPattern {
 
     /// Whether this pattern uses the 1..=64-character single-block Myers pass.
     pub(crate) fn uses_myers(&self) -> bool {
-        !self.peq.is_empty()
+        !matches!(&self.peq, Peq::Disabled)
     }
 
     /// The exact unit-cost edit distance from the prepared pattern to
@@ -271,7 +320,7 @@ impl PreparedPattern {
             budget.expired()?;
             return Ok(text.len());
         }
-        if !self.peq.is_empty() {
+        if self.uses_myers() {
             let distance = self.myers_distance(text, budget)?;
             // Single-call callers (such as `levenshtein`) rely on a tail check
             // so texts shorter than the 1024-character in-loop cadence still
@@ -304,7 +353,7 @@ impl PreparedPattern {
             let distance = text.len();
             return Ok((distance <= max_dist).then_some(distance));
         }
-        if !self.peq.is_empty() {
+        if self.uses_myers() {
             let distance = self.myers_distance(text, budget)?;
             return Ok((distance <= max_dist).then_some(distance));
         }
@@ -341,8 +390,9 @@ impl PreparedPattern {
     /// 46(3), 1999) for unit-cost edit distance, single-block form: the
     /// prepared pattern (at most 64 characters, one `u64` register per DP
     /// column-delta) against `text` of any length, in O(text) time and O(1)
-    /// auxiliary space (`peq` is O(distinct characters in the pattern),
-    /// never O(pattern × text)); the plain DP is O(pattern · text). This is
+    /// auxiliary space (`peq` is a 128-entry ASCII table or O(distinct
+    /// characters) for non-ASCII patterns, never O(pattern × text)); the
+    /// plain DP is O(pattern · text). This is
     /// a different algorithm from the same author's O(ND) diff search
     /// backing `diff_opcodes`; the two solve different problems and share no
     /// code.
@@ -374,7 +424,7 @@ impl PreparedPattern {
         let mut score: i64 = m as i64;
 
         for (idx, c) in text.into_iter().enumerate() {
-            let eq = self.peq.get(&c).copied().unwrap_or(0);
+            let eq = self.peq.get(c);
             let xv = eq | mv;
             let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
             let mut ph = mv | !(xh | pv);
@@ -540,19 +590,17 @@ pub fn jaro(a: &str, b: &str, deadline_ms: Option<f64>) -> Result<f64, DeadlineE
 /// the caller's budget (one clock for the whole compound call), with the
 /// degenerates consulting it before returning.
 fn jaro_within(a: &str, b: &str, budget: &Budget) -> Result<f64, DeadlineExceeded> {
+    if a.is_empty() || b.is_empty() {
+        budget.expired()?;
+        let score = if a.is_empty() && b.is_empty() {
+            1.0
+        } else {
+            0.0
+        };
+        return Ok(score);
+    }
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
-    if a_chars.is_empty() && b_chars.is_empty() {
-        budget.expired()?;
-        return Ok(1.0);
-    }
-    if a_chars.is_empty() || b_chars.is_empty() {
-        // The materialization of the non-empty side is work the budget
-        // bounds: a multi-MiB operand can outlive a tight budget on the
-        // collect alone.
-        budget.expired()?;
-        return Ok(0.0);
-    }
     jaro_core(&a_chars, &b_chars, budget)
 }
 
@@ -873,6 +921,21 @@ mod tests {
         (0..len)
             .map(|_| alphabet[(xorshift(state) as usize) % alphabet.len()])
             .collect()
+    }
+
+    #[test]
+    fn ascii_table_and_unicode_fallback_match_the_dp() {
+        let budget = Budget::new(None);
+        for pattern in ["abc", "aé", "你好", "a🦀b", "abcdefghij", ""] {
+            let pattern_chars: Vec<char> = pattern.chars().collect();
+            let prepared = PreparedPattern::from_chars(pattern_chars.clone());
+            for text in ["", "abc", "éé", "a🦀c", "你好世界", "abcé🦀"] {
+                let text_chars: Vec<char> = text.chars().collect();
+                let got = prepared.distance(&text_chars, &budget).unwrap();
+                let expected = levenshtein_dp(&pattern_chars, &text_chars, &budget).unwrap();
+                assert_eq!(got, expected, "pattern {pattern:?} text {text:?}");
+            }
+        }
     }
 
     #[test]
@@ -1286,26 +1349,15 @@ mod tests {
         // The contract: deadline_ms bounds the whole call, the fast paths
         // included. Each row below gives its path work that provably
         // outlives its budget: the identical-operand equality scan over
-        // 16 MiB (memcmp, ~0.7 ms measured: a 0.1 ms budget), the
-        // empty-side materialization of 16 MiB (chars().collect, tens of
-        // ms: a 1 ms budget), and the sub-check-point bit-vector tail (a
-        // 200-char pair never reaches the 1024-char in-loop cadence, so only
-        // the tail check in `PreparedPattern::distance` can verdict it).
+        // 16 MiB (memcmp, ~0.7 ms measured: a 0.1 ms budget) and the
+        // sub-check-point bit-vector tail (a 200-char pair never reaches
+        // the 1024-char in-loop cadence, so only the tail check in
+        // `PreparedPattern::distance` can verdict it).
         let big = "a".repeat(16 * 1024 * 1024);
         let err = levenshtein(&big, &big, Some(0.1)).unwrap_err();
         assert!(
             err.elapsed_ms > 0.1,
             "identical-operand scan must consult the budget"
-        );
-        let err = levenshtein("", &big, Some(1.0)).unwrap_err();
-        assert!(
-            err.elapsed_ms > 1.0,
-            "empty-side materialization must consult the budget"
-        );
-        let err = jaro("", &big, Some(1.0)).unwrap_err();
-        assert!(
-            err.elapsed_ms > 1.0,
-            "jaro empty-side materialization must consult the budget"
         );
         // Sub-check-point compute: 200 chars of two-letter noise whose DP
         // cannot outlive 1ms, so a 0.0001ms budget exercises the tail check
@@ -1322,13 +1374,19 @@ mod tests {
             err.elapsed_ms > 0.0001,
             "the jaro tail must verdict short inputs"
         );
-        // The compound call: one clock, so a budget consumed by the Jaro
-        // pass leaves nothing for the prefix scan (the degenerate-empty
-        // jaro plus a 16 MiB prefix scan on the other side's material).
-        let err = jaro_winkler("", &big, Some(1.0)).unwrap_err();
-        assert!(
-            err.elapsed_ms > 1.0,
-            "jaro_winkler must run on one clock end to end"
-        );
+    }
+
+    #[test]
+    fn degenerate_fast_paths_consult_the_budget() {
+        let err = levenshtein_within("", "abc", &Budget::expire_after_checks(0, 1.0)).unwrap_err();
+        assert_eq!(err.deadline_ms, 1.0);
+        let err = levenshtein_within("abc", "", &Budget::expire_after_checks(0, 2.0)).unwrap_err();
+        assert_eq!(err.deadline_ms, 2.0);
+        let err = jaro_within("", "abc", &Budget::expire_after_checks(0, 3.0)).unwrap_err();
+        assert_eq!(err.deadline_ms, 3.0);
+        let err = jaro_within("abc", "", &Budget::expire_after_checks(0, 4.0)).unwrap_err();
+        assert_eq!(err.deadline_ms, 4.0);
+        let err = jaro_within("", "", &Budget::expire_after_checks(0, 5.0)).unwrap_err();
+        assert_eq!(err.deadline_ms, 5.0);
     }
 }

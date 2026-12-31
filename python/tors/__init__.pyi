@@ -277,7 +277,8 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # Normal matches here emit correlation tokens (PII tags and <head>~<digest>
 # tokens rather than "***", which is scrub_log_text's mask), and callers can
 # still set a distinct overflow_replacement if they want an explicit marker.
-# An overflow_replacement configured under "throw" is refused.
+# An overflow_replacement configured under "throw", or longer than 64 KiB,
+# is refused.
 #
 # GIL note: detached_transform_surrogate_safe's shape, the same as
 # strip_controls -- every pass rides the same single detach.
@@ -299,16 +300,20 @@ def scrub_pii(
 # families (semver-visible); list names explicitly for stability.
 KEY_FAMILIES: tuple[str, ...]
 
-# The closed HTTP authentication scheme table recognized by
-# auth_headers_extended and auth_headers_strict, in canonical display casing
-# and longest-first scanner order (which is the order this tuple publishes).
-# Its nineteen entries are the fourteen IANA HTTP Authentication Schemes
-# plus the non-IANA Token, ApiKey, NTLM, AWS4-HMAC-SHA256, and Hawk.
-# Default auth_headers recognizes only Bearer, Token, and Basic. It is the
-# single source of the table every surface mirrors, so a caller can classify
-# an Authorization value exactly the way the scrub does instead of re-spelling
-# the list. The set grows on new schemes (semver-visible); compare ASCII
-# case-insensitively, since that is how the scanner matches.
+# The known HTTP authentication scheme table consulted by every auth-header
+# lane for membership and prefix recognition, including default auth_headers
+# ambiguity decisions, and used by auth_headers_extended and
+# auth_headers_strict as the known-scheme set that selects their per-scheme
+# value grammar, in canonical display casing and longest-first scanner order
+# (which is the order this tuple publishes). Its nineteen entries are the
+# fourteen IANA HTTP Authentication Schemes plus the non-IANA Token, ApiKey,
+# NTLM, AWS4-HMAC-SHA256, and Hawk. A scheme in this table keeps its scheme
+# prefix in every non-strict lane; an unknown scheme candidate outside this
+# table that the opaque arm also claims fails closed across the whole value.
+# It is the single source of the table every surface mirrors, so a caller can
+# test known-scheme membership exactly the way the scanner does instead of
+# re-spelling the list. The set grows on new schemes (semver-visible); compare
+# ASCII case-insensitively, since that is how the scanner matches.
 AUTH_HEADER_SCHEMES: tuple[str, ...]
 
 # The report twin of scrub_pii: the same scrub for the same arguments
@@ -321,7 +326,10 @@ AUTH_HEADER_SCHEMES: tuple[str, ...]
 # signal; always {} when families=None), and the redaction spans under
 # "spans" (ordered by start, codepoint indices into the INPUT text,
 # {"type": <rule> | "api_keys:<family>", "start": int, "end": int}).
-# Empty input is the empty accounting. Same single-detach GIL model.
+# Empty input is the empty accounting. Same single-detach GIL model; the
+# span dict list is built through the shared chunked marshalling (GIL-
+# yielding every ~7ms on large reports), and Rust span names stay borrowed
+# static strings with no per-span owned `String` allocation.
 #
 # max_input_chars caps the Unicode scalar values one call accepts. A report
 # always refuses an oversized text with .kind == "input_limit_exceeded": an
@@ -386,7 +394,9 @@ def scrub_pii_report(
 # on_limit_exceeded picks the answer past it ("throw" raises ValueError with
 # .kind == "input_limit_exceeded", "redact" returns overflow_replacement,
 # default "***", without reading the text). The cap is checked from the str's
-# own length before the UTF-8 borrow and enforced even for rules=[].
+# own length before the UTF-8 borrow and enforced even for rules=[]. An
+# overflow_replacement configured under "throw", or longer than 64 KiB, is
+# refused.
 def scrub_secrets(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
@@ -411,7 +421,10 @@ SECRET_RULES_ALL: tuple[SecretRuleName, ...]
 # codepoint indices into the INPUT text, {"type": ..., "start": int,
 # "end": int}). The scan is one pass, so the spans are input coordinates
 # with no offset mapping. Empty input is the empty accounting. Same
-# single-detach GIL model.
+# single-detach GIL model; the span dict list is built through the shared
+# chunked marshalling (GIL-yielding every ~7ms on large reports), and Rust
+# span names stay borrowed static strings with no per-span owned `String`
+# allocation.
 #
 # max_input_chars caps the Unicode scalar values one call accepts, and a
 # report always refuses an oversized text.
@@ -463,9 +476,18 @@ def scrub_secrets_report(
 # shape guard) and
 # the opt-in auth_headers_extended rule (Authorization,
 # Proxy-Authorization, and the flattened dump's proxy_authorization under the
-# closed AUTH_HEADER_SCHEMES table and the structural
-# RFC 9110 #auth-param / opaque-token value grammar, all four value
-# frames), the opt-in auth_headers_strict rule (the same names and frames,
+# known AUTH_HEADER_SCHEMES table and the structural
+# RFC 9110 #auth-param / opaque-token value grammar plus the eligible
+# unknown-scheme arm: eligible unknown schemes, including RFC 9110 tchar
+# punctuation such as _ . + ~, keep the scheme and mask the proved credential
+# with credential-only atomic spans; known-table schemes keep the scheme;
+# ambiguous opaque-shaped unknown candidates of at least sixteen bytes,
+# including opaque-punctuation shapes the opaque arm claims, fail closed
+# across the whole value with atomic whole-value spans while preserving clean
+# trailing diagnostics, wrapper quotes, query cuts, and exact markers or
+# correlation tokens; short plain lowercase single words stay unmasked unless
+# quoted or listed, all four value frames, and the opt-in
+# auth_headers_strict rule (the same names and frames,
 # keeping known scheme prefixes and ending a bare known-scheme credential at
 # the RFC 9110 single-credential boundary so trailing log prose survives,
 # while nested known schemes, unclosed or quote-desynchronized strings,
@@ -488,11 +510,14 @@ def scrub_secrets_report(
 # private-key header `-----BEGIN PRIVATE KEY-----` or
 # `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----` is preserved unconditionally.
 # URL query parameters are bounded as URI-query fields across all three auth
-# header names when immediately preceded by `?` or `&` with `=` (the bare value
-# stops at ASCII or Python Unicode whitespace, literal \t, `&`, and record
-# `,`/`;` boundaries while compact `,`/`;` stay value content; GET
+# header names when immediately preceded by `?` or `&` with `=`. For recognized
+# schemes and scheme-collapsed correlation tokens the bare value stops at ASCII
+# or Python Unicode whitespace, literal \t, `&`, and record `,`/`;` boundaries
+# while compact `,`/`;` stay value content. Unknown schemes and opaque or
+# punctuation-led values fail closed through a closed quote, a structural
+# closer, `&`, a logfmt field, or end of record, so GET
 # https://x/v1?authorization=tok_secret rejected -> GET
-# https://x/v1?authorization=*** rejected). Under auth_headers_strict and
+# https://x/v1?authorization=***. Under auth_headers_strict and
 # LOG_RULES_ALL, a bare unquoted-key frame holding a scheme-collapsed
 # scrub_secrets correlation token whose head is in
 # AUTH_HEADER_SCHEMES (Authorization: Bearer~<12 lowercase hex>) keeps clean
@@ -674,9 +699,12 @@ def scrub_secrets_report(
 # keeps one stack-allocated per-lane memo with two interval slots (one per
 # query-field context) restricted to
 # stateless unquoted OAuth spans, an exact last-candidate cache keyed by anchor
-# context, cold-path BTreeMaps for multi-anchor chain verdicts and nested
-# legacy empty-header chains, and conninfo's line-scoped sibling-sequence
-# verdict memo, keeping ordinary anchor paths linear and cold
+# context, cold-path BTreeMaps for multi-anchor chain verdicts, multi-step
+# handoff chains, and nested legacy empty-header chains, two verified bare
+# fail-closed record-suffix ranges, a shared two-slot
+# verified prose-tail bank recording clean endpoints and negative-rejection
+# ranges, and conninfo's line-scoped sibling-sequence verdict memo, keeping
+# ordinary anchor paths linear and cold
 # multi-anchor chains O(N log N), with no heap allocation on ordinary
 # single-anchor paths; punctuation,
 # container-bracket, and empty-quote handling is linear in the input, with
@@ -723,8 +751,10 @@ def scrub_secrets_report(
 # failing closed to ***. Every emitted mask span is its own edit, and a prose
 # element or bare-led comma list can emit more than one span: in a
 # CompiledRedactor, allow_exact/allow_prefixes judge each emitted candidate
-# span (credential-only for known-scheme auth lanes, element content for
-# whole-element lanes), literal/template/token replacements apply per emitted
+# span (credential-only for known-scheme auth lanes and unambiguous
+# unknown-scheme non-strict candidates, whole-value for ambiguous or strict
+# unknown-scheme candidates, element content for whole-element lanes),
+# literal/template/token replacements apply per emitted
 # span, and max_spans charges one edit per emitted span. Explicit out-of-scope
 # deferrals: oauth_tokens arrays ({"access_token": ["t1", "t2"]}), Go
 # fmt.Printf unquoted bracket syntax (map[Set-Cookie:[...]]) and bare unquoted
@@ -763,7 +793,9 @@ def scrub_secrets_report(
 # .kind == "input_limit_exceeded", "redact" returns overflow_replacement,
 # default "***", without reading the text). The cap is checked from the str's
 # own length before the UTF-8 borrow and enforced even for rules=[] (the
-# identity lane still refuses an oversized text rather than echoing it).
+# identity lane still refuses an oversized text rather than echoing it). An
+# overflow_replacement configured under "throw", or longer than 64 KiB, is
+# refused.
 #
 # GIL note: detached_transform_surrogate_safe's shape (the rules= name
 # walk under the GIL, the whole bounded multi-round pass under one
@@ -1450,16 +1482,26 @@ class CompiledRedactor:
     keys share one probe bank. The object is immutable and
     shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
-    builders for it), and every scan method releases the GIL.
+    builders for it), and every scan method releases the GIL; the span-report
+    dict lists (``find_spans``, ``find_spans_folded``, ``scrub_report``) are
+    built through the shared chunked marshalling, yielding the GIL every ~7ms
+    on large reports.
 
     ``default_replace`` is the replacement used by rules that carry no
-    ``replace`` field (``None`` means the ``"***"`` literal). ``salt=None``
+    ``replace`` field (``None`` means the ``"***"`` literal). Compilation
+    enforces at most 256 rules and 64 KiB of total rule-spec text (counting
+    ``overflow_replacement``), and refuses an empty or non-ASCII custom
+    charset. ``salt=None``
     salts ``Token`` replacements with the frozen default tag; ``salt=""``
     selects unsalted digests. ``text`` is total over any ``str``: a lone
     surrogate is neutralized 1:1 to ``U+FFFD`` (spans stay exact argument
     character indices; printability-sensitive fold modes treat the neutralized
     surrogate as non-printable, while ``nfkc_invisible`` and
     ``nfkc_default_ignorable`` retain ordinary ``U+FFFD`` behavior).
+    Every integer limit and spec numeric field is parsed through the shared
+    binding-parser ceiling ``0..=u32::MAX`` (4294967295): negative or
+    above-``u32::MAX`` values are refused with ``ValueError`` before any
+    narrower semantic cap (such as ``max_rounds``' ``1..=32``) applies.
     ``max_rounds`` (``1..=32``, default ``1``) bounds how many value-changing
     passes may run over the four stages. One round is the single pass every
     earlier release shipped; a larger value repeats the stages until a round
@@ -1503,9 +1545,11 @@ class CompiledRedactor:
 
     On the ``log:*`` builtin lanes, every emitted mask span of a serialized
     multi-value header array is its own edit: allowlists judge each emitted
-    candidate span (credential-only for known-scheme auth lanes, element
-    content for whole-element lanes; a prose element or bare-led comma list can
-    emit more than one span), literal/template/token replacements apply per
+    candidate span (credential-only for known-scheme auth lanes and
+    unambiguous unknown-scheme non-strict candidates, whole-value for ambiguous
+    or strict unknown-scheme candidates, element content for whole-element
+    lanes; a prose element or bare-led comma list can emit more than one span),
+    literal/template/token replacements apply per
     emitted span, and ``max_spans`` charges one edit per emitted span.
 
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
@@ -1807,9 +1851,11 @@ class Rule:
     # judged separately, while quoted values, frame-led bare values, and
     # leading ``#auth-param`` lists stay atomic. On every ``log:*`` builtin
     # lane, allowlists judge each emitted candidate span of a serialized
-    # multi-value header array (credential-only for known-scheme auth lanes,
-    # element content for whole-element lanes; a prose element or bare-led comma
-    # list can emit more than one span). The engine refuses any
+    # multi-value header array (credential-only for known-scheme auth lanes and
+    # unambiguous unknown-scheme non-strict candidates, whole-value for
+    # ambiguous or strict unknown-scheme candidates, element content for
+    # whole-element lanes; a prose element or bare-led comma list can emit more
+    # than one span). The engine refuses any
     # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(
@@ -2240,11 +2286,17 @@ def truncate_to_bounds(
 # ellipsis is appended byte for byte without normalization or re-segmentation,
 # so a bare combining mark or ZWJ can join the final kept cluster rather than
 # standing alone. The caller owns the marker's shape.
-# "grapheme" and pure-ASCII "word" stop once the byte budget is exceeded;
-# "sentence" skips segmentation on terminator-free ASCII prefixes and
-# otherwise delegates to unicode-segmentation's forward UAX #29 sentence
-# iterator (linear on normal prose, inheriting upstream SB8's quadratic scan
-# on pathological long space/close runs after "." / ATerm).
+# "grapheme", "word", and "sentence" stop once the byte budget is exceeded
+# (O(budget) prefix work on "grapheme" and pure-ASCII "word"). "word" reads
+# at most two non-WB4 codepoints of right context, so an Extend/Format/ZWJ run
+# at the cut can extend that lookahead. "sentence"
+# skips segmentation on terminator-free ASCII prefixes and otherwise segments
+# a bounded slice ending at the first character past the last in-budget
+# cluster boundary (within that slice it still inherits upstream SB8's
+# quadratic scan on pathological long space/close runs after "." / ATerm);
+# only SB8's right-context check after an ATerm can look past the slice,
+# stopping at the first lowercase or blocker character (a long run of
+# SB8-neutral characters there is still scanned).
 # tors.truncate_to_bytes(s, n, boundary, ellipsis) is s exactly when
 # utf8_byte_len(s) <= n, so the identity fast path does not trigger on
 # non-ASCII text whose UTF-8 encoding exceeds n even when its codepoint count
@@ -2403,7 +2455,8 @@ def grounding_coverage(source: str, text: str) -> float: ...
 #
 # GIL note: the argument borrows under the GIL, the whole tokenize/score/
 # select pass under one py.detach (the is_grounded shape): the GIL-held
-# residue is only the O(snippets) dict marshalling.
+# residue is only the O(snippets) dict marshalling, built through the shared
+# chunked marshalling (GIL-yielding every ~7ms on large lists).
 def highlight(
     query: str,
     text: str,
@@ -2444,7 +2497,8 @@ def highlight(
 # GIL note: the argument borrows under the GIL, the whole segment/tokenize/
 # score pass (linear in the text at a bounded query width) under one
 # py.detach (the highlight shape): the GIL-held residue is only the
-# O(sentences) dict marshalling.
+# O(sentences) dict marshalling, built through the shared chunked
+# marshalling (GIL-yielding every ~7ms on large reports).
 def ground_sentences(
     text: str,
     query: str,
@@ -2472,7 +2526,8 @@ def ground_sentences(
 # GIL note: ONE detached pass for the WHOLE report (the composition runs
 # server-side, never one detach per sentence: the underlying primitives
 # already detach their own passes when called directly); the residue is
-# only the O(sentences) dict marshalling.
+# only the O(sentences) dict marshalling, built through the shared chunked
+# marshalling (GIL-yielding every ~7ms on large reports).
 def grounding_report(
     text: str,
     sources: list[str],
@@ -3226,7 +3281,10 @@ def minhash_signature(
 # strict int convention (lsh_candidates's: negative ValueError, past
 # 2**64 - 1 OverflowError, non-int including bool TypeError). Mixing
 # signatures from different engines, parameters, or seeds is a caller
-# error nothing here can detect, so the contract is documentation.
+# error nothing here can detect, so the contract is documentation. Both
+# row walks are bounded at the shared 1,000,000-row batch bound and never
+# trust a reported __len__: a Sequence yielding past the batch bound
+# raises a catchable ValueError.
 # O(len(sig_a)) integer comparisons: no aio twin (the
 # lsh_probability stay-sync class -- the thread hop costs more than the
 # call).
@@ -3298,6 +3356,9 @@ def weighted_minhash_signature(
 # (ValueError naming the shape -- an odd row count is not an ICWS
 # signature); the result is in [0.0, 1.0] and estimates
 # sum_k min(w_a, w_b) / sum_k max(w_a, w_b) over the two token multisets.
+# The row walks are bounded at the shared 1,000,000-row batch bound and
+# never trust a reported __len__: a Sequence yielding past the batch bound
+# raises a catchable ValueError.
 # O(len(sig_a) / 2) integer comparisons: no aio twin (the
 # lsh_probability stay-sync class).
 def minhash_weighted_jaccard(sig_a: Sequence[int], sig_b: Sequence[int]) -> float: ...
@@ -3403,15 +3464,26 @@ def dedup_near_dup(
 # a recall-biased filter to SCORE downstream (shingle_jaccard,
 # dedup_near_dup), never a verdict.
 #
-# Bounds: bands and rows each at least 1 and every signature's length
-# equal to bands * rows, else ValueError before any work; the two shape
-# parameters ride __index__ (int-likes work, bool rejected). Signature
-# elements are STRICT (the bytes-element surfaces' convention): exact
-# non-negative ints within 2**64 - 1 (negative: ValueError, past the
-# range: OverflowError, non-int including bool: TypeError; no per-element
-# __index__ dispatch, so numpy int-likes convert first).
-# Cost: one pass, O(n * num_perm) band hashing plus pair emission ONLY
-# inside shared buckets (O(output)); memory O(n + pairs).
+# Bounds: bands and rows each at least 1, their product at most
+# 2**32 - 1 (u32::MAX; else ValueError naming the product), and every
+# signature's length equal to bands * rows, else ValueError before any
+# work; the two shape parameters ride __index__ (int-likes work, bool
+# rejected). Signature elements are STRICT (the bytes-element surfaces'
+# convention): exact non-negative ints within 2**64 - 1 (negative:
+# ValueError, past the range: OverflowError, non-int including bool:
+# TypeError; no per-element __index__ dispatch, so numpy int-likes convert
+# first). The signatures walk is bounded and never trusts a reported
+# __len__: at most 1,000,000 signatures, each signature at most its
+# declared bands * rows rows, and at most 67,108,864 rows (2**26) across
+# the whole batch; an empty signatures list accepts any valid shape. An
+# outer or inner Sequence yielding past its bound aborts with a catchable
+# ValueError. The cap check runs after processing each yielded item
+# (per-item errors keep precedence) and admits one row past the remaining
+# budget to the aggregate guard, so the transient extraction peak is
+# bounded by 67,108,864 + 2 rows.
+# Cost: O(n * num_perm) band hashing plus O(bands * n log n)
+# comparisons to order flat postings, then pair emission ONLY inside shared
+# buckets; memory O(n + pairs).
 #
 # GIL: the signature walk (one int extraction per element) and the bounds
 # validation under the GIL, the whole banding pass under one detach, then

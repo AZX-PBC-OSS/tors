@@ -7,7 +7,8 @@
 
 use std::borrow::Cow;
 
-use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
 
@@ -284,12 +285,59 @@ impl std::fmt::Display for XmlError {
     }
 }
 
-/// Whether a general entity reference resolves without a DTD: a character
-/// reference or one of XML's five predefined entities.
-pub(super) fn resolves_without_a_dtd(reference: &str) -> bool {
-    // Let quick-xml validate the whole reference, including the numeric
-    // character's syntax and codepoint, rather than accepting every `#` prefix.
-    quick_xml::escape::unescape(&format!("&{reference};")).is_ok()
+/// Resolve one general entity reference without a DTD: a numeric character
+/// reference decodes through quick-xml's character-reference parser, and one
+/// of XML's five predefined entities borrows its static replacement (no
+/// intermediate `&…;` string or unescape buffer). Any other or malformed
+/// reference returns `None` so the caller reports it as DTD-only.
+pub(super) fn resolve_without_a_dtd(reference: &str) -> Option<Cow<'static, str>> {
+    #[cfg(test)]
+    note_entity_resolution();
+    let reference = BytesRef::new(reference);
+    if reference.is_char_ref() {
+        return reference
+            .resolve_char_ref()
+            .ok()
+            .flatten()
+            .map(|resolved| Cow::Owned(resolved.to_string()));
+    }
+    resolve_predefined_entity(reference.as_ref()).map(Cow::Borrowed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SLIDE_XML_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_slide_xml_pass(namespace: OoxmlNs, element: &BytesStart<'_>) {
+    if namespace == OoxmlNs::Presentation && element.local_name().into_inner() == "sld" {
+        SLIDE_XML_PASSES.with(|count| count.set(count.get() + 1));
+    }
+}
+
+/// Number of `p:sld` document roots this thread has streamed through the
+/// checked XML driver. Used to pin that each slide is parsed once.
+#[cfg(test)]
+pub(super) fn slide_xml_passes() -> usize {
+    SLIDE_XML_PASSES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENTITY_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_entity_resolution() {
+    ENTITY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+}
+
+/// Number of general entity references this thread has resolved through the
+/// shared DTD-free resolver. Used to pin one resolution pass per reference.
+#[cfg(test)]
+pub(super) fn entity_resolutions() -> usize {
+    ENTITY_RESOLUTIONS.with(std::cell::Cell::get)
 }
 
 /// The checked streaming XML reader.
@@ -339,6 +387,10 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::TooDeep { limit });
                     }
                     let namespace = classify_namespace(ns);
+                    #[cfg(test)]
+                    if self.depth == 1 {
+                        note_slide_xml_pass(namespace, &element);
+                    }
                     let element = build_element(element, namespace, self.reader.resolver())?;
                     return Ok(Some(XmlEvent::Start(element)));
                 }
@@ -355,6 +407,10 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::TooDeep { limit });
                     }
                     let namespace = classify_namespace(ns);
+                    #[cfg(test)]
+                    if self.depth == 0 {
+                        note_slide_xml_pass(namespace, &element);
+                    }
                     let element = build_element(element, namespace, self.reader.resolver())?;
                     return Ok(Some(XmlEvent::Empty(element)));
                 }
@@ -388,17 +444,12 @@ impl<'a> CheckedXml<'a> {
                     )));
                 }
                 Event::GeneralRef(reference) => {
-                    let raw = reference.as_ref();
                     if self.depth == 0 {
                         return Err(XmlError::EntityOutsideRoot);
                     }
-                    if !resolves_without_a_dtd(raw) {
-                        return Err(XmlError::UnresolvedEntity);
-                    }
-                    let raw_ref = format!("&{raw};");
-                    let resolved = quick_xml::escape::unescape(&raw_ref)
-                        .map_err(|err| XmlError::Malformed(err.to_string()))?;
-                    return Ok(Some(XmlEvent::Text(Cow::Owned(resolved.into_owned()))));
+                    let resolved = resolve_without_a_dtd(reference.as_ref())
+                        .ok_or(XmlError::UnresolvedEntity)?;
+                    return Ok(Some(XmlEvent::Text(resolved)));
                 }
                 Event::DocType(_) => return Err(XmlError::Doctype),
                 Event::Comment(_) | Event::PI(_) | Event::Decl(_) => continue,

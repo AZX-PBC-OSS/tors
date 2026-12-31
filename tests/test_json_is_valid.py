@@ -29,7 +29,7 @@ the scanner module's docs cite.
 
 The GIL-release claim gets its own pin: a co-resident asyncio heartbeat must
 keep ticking at ~10ms granularity while 1 MiB documents scan in a worker
-thread (tests/test_gil_release.py's shared verdict machinery:
+thread (tests/loop_harness.py's shared verdict machinery:
 pass-on-first-clean over the heartbeat budgets, the tiered
 starvation/wall-pin excuses separating a loaded runner's runqueue stalls
 from a lost GIL release, the scan being sub-millisecond so the flat
@@ -478,7 +478,7 @@ assert len(_MIB_DOC) > 1024 * 1024
 
 @pytest.mark.timing
 def test_heartbeat_ticks_while_large_scans_run() -> None:
-    from test_gil_release import _assert_loop_stays_responsive
+    from loop_harness import assert_loop_stays_responsive
 
     scanned: list[int] = []
 
@@ -497,7 +497,7 @@ def test_heartbeat_ticks_while_large_scans_run() -> None:
             count += 1
         scanned.append(count)
 
-    asyncio.run(_assert_loop_stays_responsive(scan_loop))
+    asyncio.run(assert_loop_stays_responsive(scan_loop))
 
     # The throughput floor: the loop really ran scans, at a rate no
     # scheduler hit explains away.

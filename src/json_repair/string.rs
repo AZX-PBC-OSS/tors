@@ -32,7 +32,7 @@
 //! - `str.isdigit()` sites use `char::is_ascii_digit` (documented divergence
 //!   §9.3: Python's isdigit accepts non-ASCII Nd digits); `str.isalnum` uses
 //!   `char::is_alphanumeric`, `str.isspace` uses
-//!   `crate::normalize_impl::is_py_whitespace`.
+//!   `crate::char_class_impl::is_py_whitespace`.
 //! - `\uXXXX` escapes decoding to lone surrogates become U+FFFD (§9.2: a
 //!   Rust `String` cannot hold a lone surrogate); every other 4-hex-digit
 //!   value is a valid codepoint.
@@ -43,7 +43,7 @@
 
 use super::Value;
 use super::parser::{Ctx, LookaheadEntry, LookaheadKey, Parser};
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::is_py_whitespace;
 
 /// parse_string.py's `stream_stable`: not ported (§9.1) and always `False`
 /// upstream, so the guards that read it are constant. Kept as a named const
@@ -2425,29 +2425,6 @@ mod tests {
             "{scanned} chars scanned over {} input chars",
             body.chars().count()
         );
-    }
-
-    #[test]
-    fn buffer_splices_forget_position_keyed_lookahead_and_closing_quote_memos() {
-        let mut parser = parser_in(r#"ab}```"x"y"}"#);
-        parser.index = 0;
-        // No colon anywhere: the memoized answer is "to end".
-        assert_eq!(parser.cached_skip_to_character(&[':'], 1), parser.s.len());
-        parser.index = 2;
-        assert!(parser.has_closing_outer_quote('"', 1));
-        assert!(!parser.lookahead_cache.is_empty());
-        assert!(parser.fence_closing_quote_cache.iter().any(Option::is_some));
-
-        // A splice rewrites the buffer: both memos (and the borrowed
-        // source) describe the old text and must go with it.
-        parser.insert_char(1, ':');
-        parser.index = 0;
-        assert!(parser.lookahead_cache.is_empty());
-        assert!(parser.fence_closing_quote_cache.iter().all(Option::is_none));
-        assert!(parser.raw.is_none());
-        // The cleared memo must find the colon the splice inserted; a stale
-        // "to end" entry would still report none.
-        assert_eq!(parser.cached_skip_to_character(&[':'], 1), 1);
     }
 
     // ---- _skip_inline_container / _starts_nested_inline_container (direct) ----

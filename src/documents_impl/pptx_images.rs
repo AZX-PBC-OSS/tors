@@ -2,10 +2,11 @@
 //! walker.
 //!
 //! Slide order comes from `p:sldIdLst` resolved through the presentation
-//! `.rels` map, never from slide filenames. Each slide is streamed twice
-//! through the shared checked XML driver: one pass extracts the slide name
-//! and any direct `title`/`ctrTitle` placeholder text, and the second walks
-//! shapes and grouped shapes in preorder for picture image references.
+//! `.rels` map, never from slide filenames. Each slide XML is streamed once
+//! through the shared checked XML driver, collecting the slide name, direct
+//! `title`/`ctrTitle` placeholder text, and picture references in preorder
+//! across shapes and grouped shapes; resolved slide metadata is attached to
+//! the slide's emitted placements after the pass.
 
 use crate::zip_audit::ZipPart;
 
@@ -72,13 +73,9 @@ pub(super) fn extract_pptx_package<S: PartSource>(
         let slide_rels = load_rels(&mut reader, parts, &index, Some(&slide_part))?
             .unwrap_or_else(OpcRels::empty);
         let slide_xml = reader.read_xml(&parts[slide_index], PLACEMENT_XML_CAP, "slide")?;
-        let metadata = scan_slide_metadata(&slide_xml)?;
         let context = SlideContext {
             slide_part: &slide_part,
             section,
-            section_label: metadata.name.as_deref(),
-            heading: metadata.title.as_deref(),
-            text_cut: metadata.text_cut,
             parts,
             index: &index,
             content_types: &content_types,
@@ -172,135 +169,14 @@ fn parse_slide_id_list(xml: &[u8]) -> Result<Vec<String>, DocumentError> {
     Ok(rids)
 }
 
+#[derive(Default)]
 struct SlideMetadata {
     name: Option<String>,
+    name_cut: bool,
     title: Option<String>,
-    text_cut: bool,
-}
-
-fn scan_slide_metadata(xml: &[u8]) -> Result<SlideMetadata, DocumentError> {
-    let mut checked = CheckedXml::new(xml, Some(MAX_PLACEMENT_XML_DEPTH));
-    let mut root_seen = false;
-    let mut name = None;
-    let mut name_cut = false;
-    let mut title = None;
-    let mut title_cut = false;
-    let mut shape: Option<TitleShape> = None;
-    let mut in_text = false;
-    let mut alternate_content = AlternateContentTracker::default();
-    while let Some(event) = checked
-        .next_event()
-        .map_err(|err| DocumentError::Convert(format!("document_images: slide {err}")))?
-    {
-        let depth = checked.depth();
-        let empty = matches!(&event, XmlEvent::Empty(_));
-        match event {
-            XmlEvent::Start(element) | XmlEvent::Empty(element) => {
-                let element_depth = if empty { depth + 1 } else { depth };
-                let ns = element.ns;
-                let local = element.local();
-                if !root_seen {
-                    root_seen = true;
-                    if ns != OoxmlNs::Presentation || local != "sld" {
-                        return Err(DocumentError::Convert(
-                            "document_images: slide root is not p:sld".into(),
-                        ));
-                    }
-                }
-                if ns == OoxmlNs::MarkupCompatibility {
-                    alternate_content.start(local, element_depth, empty);
-                    continue;
-                }
-                if alternate_content.skip_content() {
-                    continue;
-                }
-                if matches!((ns, local), (OoxmlNs::Presentation, "sp" | "pic")) {
-                    alternate_content.note_shape();
-                }
-                match (ns, local) {
-                    (OoxmlNs::Presentation, "cSld") => {
-                        let attrs = attributes(&element, &[(XmlAttrNs::Empty, "name")])?;
-                        if let Some(value) = attrs[0].as_ref().filter(|value| !value.is_empty()) {
-                            (name, name_cut) = normalize_text_value(value, false);
-                        }
-                    }
-                    (OoxmlNs::Presentation, "sp") if !empty && shape.is_none() => {
-                        shape = Some(TitleShape {
-                            depth: element_depth,
-                            is_title: false,
-                            draft: String::new(),
-                            paragraph_has_text: false,
-                        });
-                    }
-                    (OoxmlNs::Presentation, "ph") => {
-                        if let Some(shape) = shape.as_mut() {
-                            let attrs = attributes(&element, &[(XmlAttrNs::Empty, "type")])?;
-                            shape.is_title = attrs[0].as_deref().is_some_and(|value| {
-                                value.eq_ignore_ascii_case("title")
-                                    || value.eq_ignore_ascii_case("ctrTitle")
-                            });
-                        }
-                    }
-                    (OoxmlNs::Drawing, "p") => {
-                        if let Some(shape) = shape.as_mut() {
-                            shape.paragraph_has_text = false;
-                        }
-                    }
-                    (OoxmlNs::Drawing, "br") => {
-                        if let Some(shape) = shape.as_mut() {
-                            shape.paragraph_has_text = false;
-                        }
-                    }
-                    (OoxmlNs::Drawing, "t") if !empty => in_text = true,
-                    _ => {}
-                }
-            }
-            XmlEvent::Text(text) => {
-                if !alternate_content.skip_content()
-                    && in_text
-                    && let Some(shape) = shape.as_mut()
-                    && shape.is_title
-                {
-                    if !shape.paragraph_has_text {
-                        if !shape.draft.is_empty() {
-                            shape.draft.push(' ');
-                        }
-                        shape.paragraph_has_text = true;
-                    }
-                    shape.draft.push_str(&text);
-                }
-            }
-            XmlEvent::End(element) => {
-                if element.ns == OoxmlNs::MarkupCompatibility {
-                    alternate_content.end(element.local(), depth + 1);
-                    continue;
-                }
-                if alternate_content.skip_content() {
-                    continue;
-                }
-                if element.ns == OoxmlNs::Drawing && element.local() == "t" {
-                    in_text = false;
-                } else if element.ns == OoxmlNs::Presentation
-                    && element.local() == "sp"
-                    && shape.as_ref().is_some_and(|open| open.depth == depth + 1)
-                {
-                    let shape = shape.take().expect("checked open title shape");
-                    if shape.is_title && title.is_none() {
-                        let (normalized, cut) = normalize_text_value(&shape.draft, false);
-                        if normalized.is_some() {
-                            title = normalized;
-                            title_cut = cut;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(SlideMetadata {
-        name,
-        title,
-        text_cut: name_cut || title_cut,
-    })
+    title_cut: bool,
+    shape: Option<TitleShape>,
+    in_text: bool,
 }
 
 struct TitleShape {
@@ -313,9 +189,6 @@ struct TitleShape {
 struct SlideContext<'a, 'n> {
     slide_part: &'a str,
     section: usize,
-    section_label: Option<&'a str>,
-    heading: Option<&'a str>,
-    text_cut: bool,
     parts: &'a [ZipPart<'n>],
     index: &'a OpcIndex,
     content_types: &'a OpcContentTypes,
@@ -343,6 +216,9 @@ struct SlideWalker<'a, 'n, S: PartSource> {
     alt_scopes: Vec<AltScope>,
     alternate_content: AlternateContentTracker,
     root_seen: bool,
+    metadata: SlideMetadata,
+    emitted: Vec<usize>,
+    walk_error: Option<DocumentError>,
 }
 
 impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
@@ -358,6 +234,9 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
             alt_scopes: Vec::new(),
             alternate_content: AlternateContentTracker::default(),
             root_seen: false,
+            metadata: SlideMetadata::default(),
+            emitted: Vec::new(),
+            walk_error: None,
         }
     }
 
@@ -369,45 +248,70 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
         {
             let depth = checked.depth();
             match event {
-                XmlEvent::Start(element) => {
-                    let (ns, local) = (element.ns, element.local());
-                    self.check_root(ns, local)?;
-                    if ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.start(local, depth, false);
-                    } else if !self.alternate_content.skip_content() {
-                        self.handle_element(&element, depth, false)?;
-                    }
-                }
-                XmlEvent::Empty(element) => {
-                    let (ns, local) = (element.ns, element.local());
-                    self.check_root(ns, local)?;
-                    if ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.start(local, depth + 1, true);
-                    } else if !self.alternate_content.skip_content() {
-                        self.handle_element(&element, depth + 1, true)?;
-                    }
-                }
+                XmlEvent::Start(element) => self.enter_element(&element, depth, false)?,
+                XmlEvent::Empty(element) => self.enter_element(&element, depth + 1, true)?,
                 XmlEvent::End(element) => {
-                    if element.ns == OoxmlNs::MarkupCompatibility {
-                        self.alternate_content.end(element.local(), depth + 1);
-                    } else if !self.alternate_content.skip_content()
-                        && element.ns == OoxmlNs::Presentation
-                        && matches!(element.local(), "pic" | "sp")
-                        && self
-                            .alt_scopes
-                            .last()
-                            .is_some_and(|scope| scope.depth == depth + 1)
-                    {
-                        self.alt_scopes.pop();
-                    }
+                    self.exit_element(element.ns, element.local(), depth + 1);
                 }
-                XmlEvent::Text(_) => {}
-            }
-            if self.collector.is_stopped() {
-                break;
+                XmlEvent::Text(text) => self.push_title_text(&text),
             }
         }
+        // Defer walker errors until the whole slide is validated so a later
+        // XML or metadata refusal is not masked by an earlier placement error.
+        if let Some(err) = self.walk_error.take() {
+            return Err(err);
+        }
+        self.attach_deferred_metadata();
         Ok(())
+    }
+
+    fn enter_element(
+        &mut self,
+        element: &XmlElement<'_>,
+        depth: usize,
+        empty: bool,
+    ) -> Result<(), DocumentError> {
+        let ns = element.ns;
+        let local = element.local();
+        self.check_root(ns, local)?;
+        if ns == OoxmlNs::MarkupCompatibility {
+            self.alternate_content.start(local, depth, empty);
+            return Ok(());
+        }
+        if self.alternate_content.skip_content() {
+            return Ok(());
+        }
+        if matches!((ns, local), (OoxmlNs::Presentation, "sp" | "pic")) {
+            self.alternate_content.note_shape();
+        }
+        self.update_metadata(element, ns, local, depth, empty)?;
+        if self.walk_error.is_none()
+            && !self.collector.is_stopped()
+            && let Err(err) = self.handle_element(element, ns, local, depth, empty)
+        {
+            self.walk_error = Some(err);
+        }
+        Ok(())
+    }
+
+    fn exit_element(&mut self, ns: OoxmlNs, local: &str, closed_depth: usize) {
+        if ns == OoxmlNs::MarkupCompatibility {
+            self.alternate_content.end(local, closed_depth);
+            return;
+        }
+        if self.alternate_content.skip_content() {
+            return;
+        }
+        self.finish_metadata_element(ns, local, closed_depth);
+        if ns == OoxmlNs::Presentation
+            && matches!(local, "pic" | "sp")
+            && self
+                .alt_scopes
+                .last()
+                .is_some_and(|scope| scope.depth == closed_depth)
+        {
+            self.alt_scopes.pop();
+        }
     }
 
     fn check_root(&mut self, ns: OoxmlNs, local: &str) -> Result<(), DocumentError> {
@@ -423,17 +327,103 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
         Ok(())
     }
 
-    fn handle_element(
+    fn update_metadata(
         &mut self,
         element: &XmlElement<'_>,
+        ns: OoxmlNs,
+        local: &str,
         depth: usize,
         empty: bool,
     ) -> Result<(), DocumentError> {
-        let ns = element.ns;
-        let local = element.local();
-        if matches!((ns, local), (OoxmlNs::Presentation, "pic" | "sp")) {
-            self.alternate_content.note_shape();
+        match (ns, local) {
+            (OoxmlNs::Presentation, "cSld") => {
+                let attrs = attributes(element, &[(XmlAttrNs::Empty, "name")])?;
+                if let Some(value) = attrs[0].as_ref().filter(|value| !value.is_empty()) {
+                    (self.metadata.name, self.metadata.name_cut) =
+                        normalize_text_value(value, false);
+                }
+            }
+            (OoxmlNs::Presentation, "sp") if !empty && self.metadata.shape.is_none() => {
+                self.metadata.shape = Some(TitleShape {
+                    depth,
+                    is_title: false,
+                    draft: String::new(),
+                    paragraph_has_text: false,
+                });
+            }
+            (OoxmlNs::Presentation, "ph") => {
+                if let Some(shape) = self.metadata.shape.as_mut() {
+                    let attrs = attributes(element, &[(XmlAttrNs::Empty, "type")])?;
+                    shape.is_title = attrs[0].as_deref().is_some_and(|value| {
+                        value.eq_ignore_ascii_case("title")
+                            || value.eq_ignore_ascii_case("ctrTitle")
+                    });
+                }
+            }
+            (OoxmlNs::Drawing, "p" | "br") => {
+                if let Some(shape) = self.metadata.shape.as_mut() {
+                    shape.paragraph_has_text = false;
+                }
+            }
+            (OoxmlNs::Drawing, "t") if !empty => self.metadata.in_text = true,
+            _ => {}
         }
+        Ok(())
+    }
+
+    fn push_title_text(&mut self, text: &str) {
+        if self.alternate_content.skip_content() || !self.metadata.in_text {
+            return;
+        }
+        let Some(shape) = self.metadata.shape.as_mut() else {
+            return;
+        };
+        if !shape.is_title {
+            return;
+        }
+        if !shape.paragraph_has_text {
+            if !shape.draft.is_empty() {
+                shape.draft.push(' ');
+            }
+            shape.paragraph_has_text = true;
+        }
+        shape.draft.push_str(text);
+    }
+
+    fn finish_metadata_element(&mut self, ns: OoxmlNs, local: &str, closed_depth: usize) {
+        if ns == OoxmlNs::Drawing && local == "t" {
+            self.metadata.in_text = false;
+        } else if ns == OoxmlNs::Presentation
+            && local == "sp"
+            && self
+                .metadata
+                .shape
+                .as_ref()
+                .is_some_and(|open| open.depth == closed_depth)
+        {
+            let shape = self
+                .metadata
+                .shape
+                .take()
+                .expect("checked open title shape");
+            if shape.is_title && self.metadata.title.is_none() {
+                let (normalized, cut) = normalize_text_value(&shape.draft, false);
+                if normalized.is_some() {
+                    self.metadata.title = normalized;
+                    self.metadata.title_cut = cut;
+                }
+            }
+        }
+    }
+
+    fn handle_element(
+        &mut self,
+        element: &XmlElement<'_>,
+        ns: OoxmlNs,
+        local: &str,
+        depth: usize,
+        empty: bool,
+    ) -> Result<(), DocumentError> {
         match (ns, local) {
             (OoxmlNs::Presentation, "pic" | "sp") if !empty => {
                 self.alt_scopes.push(AltScope { depth, descr: None });
@@ -472,11 +462,11 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
             source_path: None,
             location: Some(format!("{}#{}", context.slide_part, rid)),
             section: context.section,
-            section_label: context.section_label.map(str::to_string),
-            heading: context.heading.map(str::to_string),
+            section_label: None,
+            heading: None,
             alt_text: self.alt_scopes.last().and_then(|scope| scope.descr.clone()),
             caption: None,
-            text_cut: context.text_cut,
+            text_cut: false,
         };
         let package = OoxmlPackage {
             parts: context.parts,
@@ -484,7 +474,32 @@ impl<'a, 'n, S: PartSource> SlideWalker<'a, 'n, S> {
             content_types: context.content_types,
             rels: context.rels,
         };
-        admit_ooxml_placement(&package, self.reader, self.collector, &rid, placement)?;
+        if let Some(index) =
+            admit_ooxml_placement(&package, self.reader, self.collector, &rid, placement)?
+        {
+            self.emitted.push(index);
+        }
         Ok(())
     }
+
+    /// Attach the resolved slide name and title to every placement this slide
+    /// emitted. The metadata may appear after the images that inherit it.
+    fn attach_deferred_metadata(&mut self) {
+        if self.emitted.is_empty() {
+            return;
+        }
+        let section_label = self.metadata.name.clone();
+        let section_label_cut = self.metadata.name_cut;
+        let heading = self.metadata.title.clone();
+        let heading_cut = self.metadata.title_cut;
+        for &index in &self.emitted {
+            self.collector
+                .assign_section_label(index, section_label.clone(), section_label_cut);
+            self.collector
+                .assign_heading(index, heading.clone(), heading_cut);
+        }
+    }
 }
+
+#[cfg(test)]
+pub(super) use super::xml::slide_xml_passes;

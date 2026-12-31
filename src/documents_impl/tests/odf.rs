@@ -3,7 +3,10 @@
 //! space-run budget arithmetic.
 
 use super::*;
-use crate::documents_impl::odf::{MAX_XML_EVENTS, structure_odf_with_budget};
+use crate::documents_impl::odf::{
+    MAX_XML_EVENTS, structure_odf_with_budget, xml_attribute_decodes,
+};
+use crate::documents_impl::xml::entity_resolutions;
 
 const ODT_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const TEXT_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
@@ -660,6 +663,24 @@ fn the_odf_manifest_encryption_fails_closed() {
     assert!(
         err.to_string().contains("manifest:encryption-data"),
         "{err}"
+    );
+
+    let raw_control_manifest = manifest.replace("bad=\"&#1;\"", "bad=\"\u{1}\"");
+    let package = zip_of(&[
+        ("content.xml", content.as_bytes()),
+        ("META-INF/manifest.xml", raw_control_manifest.as_bytes()),
+    ]);
+    let err = document_structure(
+        package,
+        Some("secret.odt"),
+        Some("odt"),
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("manifest:encryption-data"),
+        "raw malformed attributes must not downgrade encryption to a manifest loss: {err}"
     );
 }
 
@@ -1548,6 +1569,23 @@ fn all_xml_attributes_are_validated() {
         "{:?}",
         odt.unreadable_parts
     );
+
+    let comment_manifest = zip_of(&[
+        ("content.xml", odf_content("<office:text/>").as_bytes()),
+        (
+            "META-INF/manifest.xml",
+            b"<manifest:manifest><!--\x01--></manifest:manifest>",
+        ),
+    ]);
+    let report = structure_of("plain.odt", &comment_manifest);
+    let StructurePayload::Odt(odt) = report.payload else {
+        panic!("odt payload expected");
+    };
+    assert_eq!(odt.unreadable_parts.len(), 1);
+    assert_eq!(
+        odt.unreadable_parts[0],
+        "META-INF/manifest.xml: its XML carries illegal XML scalar U+0001"
+    );
 }
 
 #[test]
@@ -1576,6 +1614,192 @@ fn the_odf_reader_refuses_illegal_xml_scalars() {
     assert!(
         attribute_control.to_string().contains("illegal XML scalar"),
         "{attribute_control}"
+    );
+}
+
+#[test]
+fn illegal_xml_scalars_fail_closed_across_xml_constructs() {
+    let declaration = odf_content("<office:text/>").replacen(
+        "<?xml version=\"1.0\"?>",
+        "<?xml version=\"1.0\" \u{1}?>",
+        1,
+    );
+    let cases = [
+        (
+            "text",
+            odf_content("<office:text><text:p>before\u{1}after</text:p></office:text>"),
+        ),
+        (
+            "cdata",
+            odf_content("<office:text><text:p><![CDATA[before\u{1}after]]></text:p></office:text>"),
+        ),
+        (
+            "comment",
+            odf_content("<office:text><!--before\u{1}after--><text:p>x</text:p></office:text>"),
+        ),
+        (
+            "processing instruction",
+            odf_content("<office:text><?target before\u{1}after?><text:p>x</text:p></office:text>"),
+        ),
+        (
+            "declaration",
+            declaration,
+        ),
+        (
+            "element name",
+            odf_content("<office:text><text:span\u{1}>x</text:span\u{1}></office:text>"),
+        ),
+        (
+            "end element name",
+            odf_content("<office:text><text:span>x</text:span\u{1}></office:text>"),
+        ),
+        (
+            "attribute name",
+            odf_content("<office:text><text:p bad\u{1}=\"x\">text</text:p></office:text>"),
+        ),
+        (
+            "malformed attribute name",
+            odf_content("<office:text><text:p bad\u{1}>text</text:p></office:text>"),
+        ),
+        (
+            "raw attribute value",
+            odf_content("<office:text><text:p text:style-name=\"before\u{1}after\">text</text:p></office:text>"),
+        ),
+        (
+            "doctype declaration",
+            "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY x \"\u{1}\">]>\
+             <office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\">\
+             <office:body><office:text/></office:body></office:document-content>"
+                .to_string(),
+        ),
+    ];
+    for (label, content) in cases {
+        let err = odt_error(&content);
+        assert_eq!(
+            err.to_string(),
+            "odf: the content.xml carries illegal XML scalar U+0001",
+            "{label}: {err}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_attribute_local_names_keep_the_first_match_and_validate_all() {
+    let duplicate = odf_content(
+        "<office:text><text:p text:style-name=\"first\" x:style-name=\"second\" \
+         xmlns:x=\"urn:example:x\">text</text:p></office:text>",
+    );
+    let report = structure_of(
+        "duplicate.odt",
+        &odf_package("application/vnd.oasis.opendocument.text", &duplicate),
+    );
+    let StructurePayload::Odt(odt) = report.payload else {
+        panic!("odt payload expected");
+    };
+    assert_eq!(odt.blocks[0].style_name.as_deref(), Some("first"));
+
+    let later_duplicate_scalar = odf_content(
+        "<office:text><text:p text:style-name=\"first\" x:style-name=\"bad&#1;\" \
+         xmlns:x=\"urn:example:x\">text</text:p></office:text>",
+    );
+    let err = odt_error(&later_duplicate_scalar);
+    assert_eq!(
+        err.to_string(),
+        "odf: the content.xml carries an invalid attribute: illegal XML scalar U+0001"
+    );
+}
+
+#[test]
+fn an_early_budget_stop_still_validates_the_trailing_xml() {
+    let content = odf_content(
+        "<office:text><text:p>first</text:p><text:p>second\u{1}</text:p></office:text>",
+    );
+    let err = structure_odf_with_budget(
+        &structured_content(&content),
+        Kind::Odt,
+        None,
+        StructureBudget::with_ceilings(1, 1024),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "odf: the content.xml carries illegal XML scalar U+0001"
+    );
+}
+
+#[test]
+fn entity_dense_ods_decodes_each_reference_once_with_exact_text() {
+    let content = odf_content(
+        "<office:spreadsheet><table:table table:name=\"s\"><table:table-row>\
+         <table:table-cell office:value-type=\"string\" office:string-value=\"A &amp; B &#65;\">\
+         <text:p>A &amp; B &#65; &lt;tag&gt;</text:p></table:table-cell>\
+         <table:table-cell table:number-columns-repeated=\"3\" office:value-type=\"string\" office:string-value=\"R&amp;D\">\
+         <text:p>R&amp;D</text:p></table:table-cell>\
+         </table:table-row></table:table></office:spreadsheet>",
+    );
+    let before = entity_resolutions();
+    let report = structure_of(
+        "entities.ods",
+        &odf_package("application/vnd.oasis.opendocument.spreadsheet", &content),
+    );
+    let resolved = entity_resolutions() - before;
+    let StructurePayload::Ods(ods) = report.payload else {
+        panic!("ods payload expected");
+    };
+    let cells = &ods.sheets[0].cells;
+    assert_eq!(cells.len(), 4);
+    assert_eq!(cells[0].text, "A & B A <tag>");
+    assert_eq!(cells[0].value, OdfScalar::Text("A & B A".to_string()));
+    for cell in &cells[1..] {
+        assert_eq!(cell.text, "R&D");
+        assert_eq!(cell.value, OdfScalar::Text("R&D".to_string()));
+    }
+    assert_eq!(
+        resolved, 5,
+        "each general entity reference in element text is resolved once"
+    );
+}
+
+#[test]
+fn cell_attribute_dense_ods_decodes_each_attribute_once_with_exact_cells() {
+    let content = odf_content(
+        "<office:spreadsheet><table:table table:name=\"s\">\
+         <table:table-row table:number-rows-repeated=\"1\">\
+         <table:table-cell table:number-columns-repeated=\"2\" table:number-rows-spanned=\"1\" table:number-columns-spanned=\"1\" office:value-type=\"string\" office:string-value=\"Alpha\" table:formula=\"of:=A1\">\
+         <text:p>Alpha</text:p></table:table-cell>\
+         <table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"/>\
+         <table:table-cell office:value-type=\"float\" office:value=\"1.5\"/>\
+         </table:table-row></table:table></office:spreadsheet>",
+    );
+    let before = xml_attribute_decodes();
+    let report = structure_of(
+        "dense.ods",
+        &odf_package("application/vnd.oasis.opendocument.spreadsheet", &content),
+    );
+    let decodes = xml_attribute_decodes() - before;
+    let StructurePayload::Ods(ods) = report.payload else {
+        panic!("ods payload expected");
+    };
+    let cells = &ods.sheets[0].cells;
+    assert_eq!(cells.len(), 4);
+    assert_eq!(
+        (cells[0].row, cells[0].col, cells[0].text.as_str()),
+        (0, 0, "Alpha")
+    );
+    assert_eq!(cells[0].formula.as_deref(), Some("of:=A1"));
+    assert_eq!(
+        (cells[1].row, cells[1].col, cells[1].text.as_str()),
+        (0, 1, "Alpha")
+    );
+    assert_eq!((cells[2].row, cells[2].col), (0, 2));
+    assert_eq!(cells[2].value, OdfScalar::Bool(true));
+    assert_eq!((cells[3].row, cells[3].col), (0, 3));
+    assert_eq!(cells[3].value, OdfScalar::Number(1.5));
+    // 7 root namespace declarations + table name + row repeat + 6 on the
+    // first cell + 2 on each of the two remaining cells.
+    assert_eq!(
+        decodes, 19,
+        "every raw attribute is decoded exactly once across the whole walk"
     );
 }
 

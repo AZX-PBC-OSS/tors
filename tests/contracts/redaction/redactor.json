@@ -1,0 +1,455 @@
+{
+  "comment": "We pin the compiled redactor over the portable rule spec: builtin lanes, equality-spelled unknown-scheme query frames in the strict and all lanes, custom prefix and kv rules, literal replacements, default replacement, span geometry, and multi-round convergence.",
+  "schema_version": 1,
+  "domain": "redactor",
+  "cases": [
+    {
+      "id": "builtin-log-default-masks-bearer",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "log_default", "builtin": "log:default"}],
+      "input": "Authorization: Bearer SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: Bearer ***",
+      "must_not_contain": ["SECRETALPHA"],
+      "must_preserve": ["Authorization: Bearer "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "prefix-masks-marker-tail",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
+      ],
+      "input": "id sk-TOPSECRET123 ok",
+      "options": {},
+      "expected_text": "id *** ok",
+      "must_not_contain": ["TOPSECRET123", "sk-"],
+      "must_preserve": ["id ", " ok"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "kv-preserves-key-and-sibling",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "kv", "name": "password", "keys": ["password"]}],
+      "input": "password=hunter2 status=200",
+      "options": {},
+      "expected_text": "password=*** status=200",
+      "must_not_contain": ["hunter2"],
+      "must_preserve": ["password=", " status=200"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "literals-template-with-spans",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "literals",
+          "name": "marker",
+          "label": "literal-marker",
+          "literals": ["SECRETVALUE"],
+          "replace": {"mode": "literal", "value": "[redacted]"}
+        }
+      ],
+      "input": "prefix SECRETVALUE suffix",
+      "options": {},
+      "expected_text": "prefix [redacted] suffix",
+      "expected_spans": [
+        {"start": 7, "end": 18, "rule": "marker", "label": "literal-marker"}
+      ],
+      "must_not_contain": ["SECRETVALUE"],
+      "must_preserve": ["prefix ", " suffix"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "default-replace-option-applies",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "literals", "name": "marker", "literals": ["SECRETVALUE"]}
+      ],
+      "input": "x SECRETVALUE y",
+      "options": {"default_replace": "[gone]"},
+      "expected_text": "x [gone] y",
+      "must_not_contain": ["SECRETVALUE"],
+      "must_preserve": ["x ", " y"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "multi-round-converges-within-budget",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "literals", "name": "third", "stage": 2, "literals": ["ccc"], "replace": "bbb"},
+        {"kind": "literals", "name": "second", "stage": 1, "literals": ["bbb"], "replace": "aaa"},
+        {"kind": "literals", "name": "first", "stage": 0, "literals": ["aaa"], "replace": "***"}
+      ],
+      "input": "ccc",
+      "options": {"max_rounds": 3},
+      "expected_text": "***",
+      "must_not_contain": ["ccc", "bbb", "aaa"],
+      "must_preserve": ["***"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "unknown-builtin-refuses",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "unknown", "builtin": "log:not-a-preset"}],
+      "input": "Authorization: Bearer SECRETALPHA",
+      "options": {},
+      "expected_error_kind": "refused",
+      "refusal_code": "invalid_rule",
+      "must_not_contain": ["SECRETALPHA"],
+      "must_preserve": [],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "kv-null-anchors-accept-any-anchor",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "kv",
+          "name": "token",
+          "keys": ["token"],
+          "anchors": null,
+          "quote_modes": ["unquoted"]
+        }
+      ],
+      "input": "/token=abc",
+      "options": {},
+      "expected_text": "/token=***",
+      "must_not_contain": ["abc"],
+      "must_preserve": ["/token="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "prefix-null-maximal-uses-default",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "prefix",
+          "name": "sk",
+          "prefixes": ["sk-"],
+          "min_tail": 4,
+          "maximal": null
+        }
+      ],
+      "input": "id sk-TOPSECRET123 ok",
+      "options": {},
+      "expected_text": "id *** ok",
+      "must_not_contain": ["TOPSECRET123", "sk-"],
+      "must_preserve": ["id ", " ok"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-anchored-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=k1&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-anchored-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "X-Api-Key=k1&Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=***&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-request-line-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+      "options": {},
+      "expected_text": "GET /v1/x?api_key=k1&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["GET /v1/x?api_key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-request-line-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "GET /v1/x?api_key=k1&Authorization=CustomScheme SECRETVALUE HTTP/1.1",
+      "options": {},
+      "expected_text": "GET /v1/x?api_key=***&Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["GET /v1/x?api_key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-semicolon-fragment-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+      "options": {},
+      "expected_text": "upstream 401: X-Api-Key=k1&Authorization=***",
+      "must_not_contain": [";Custom", "SECRETVALUE"],
+      "must_preserve": ["upstream 401: X-Api-Key=k1&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-semicolon-fragment-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "upstream 401: X-Api-Key=k1&Authorization=;Custom SECRETVALUE",
+      "options": {},
+      "expected_text": "upstream 401: X-Api-Key=***&Authorization=***",
+      "must_not_contain": [";Custom", "SECRETVALUE"],
+      "must_preserve": ["upstream 401: X-Api-Key=", "&Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-strict-auth-query-proxy-authorization-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth_headers_strict",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "input": "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=k1&Proxy-Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=k1&Proxy-Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "compiled-all-auth-query-proxy-authorization-unknown-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [{"kind": "builtin", "name": "all", "builtin": "log:all"}],
+      "input": "X-Api-Key=k1&Proxy-Authorization=CustomScheme SECRETVALUE",
+      "options": {},
+      "expected_text": "X-Api-Key=***&Proxy-Authorization=***",
+      "must_not_contain": ["CustomScheme", "SECRETVALUE"],
+      "must_preserve": ["X-Api-Key=", "&Proxy-Authorization="],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-masks-unknown-scheme-credential",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: SSWS SECRETALPHA123",
+      "options": {},
+      "expected_text": "Authorization: SSWS ***",
+      "must_not_contain": ["SECRETALPHA123"],
+      "must_preserve": ["Authorization: SSWS "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-punctuation-scheme-keeps-scheme",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: custom+scheme SECRETALPHA123",
+      "options": {},
+      "expected_text": "Authorization: custom+scheme ***",
+      "must_not_contain": ["SECRETALPHA123"],
+      "must_preserve": ["Authorization: custom+scheme "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-opaque-punctuation-fails-closed-whole",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: opaque_tok_with_digit_123456 SECRETALPHA123",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "expected_spans": [
+        {"start": 15, "end": 58, "rule": "log_default", "label": "log_default"}
+      ],
+      "must_not_contain": ["opaque_tok_with_digit_123456", "SECRETALPHA123"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-log-default-ambiguous-masks-whole-value",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {"kind": "builtin", "name": "log_default", "builtin": "log:default"}
+      ],
+      "input": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "expected_spans": [
+        {"start": 15, "end": 49, "rule": "log_default", "label": "log_default"}
+      ],
+      "must_not_contain": ["AbcdefGhijKlmnop", "SECRETALPHA"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-extended-ambiguous-allowlist-subject-is-whole-value",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "label": "auth",
+          "builtin": "log:auth_headers_extended",
+          "allow_exact": ["AbcdefGhijKlmnop token=SECRETALPHA"]
+        }
+      ],
+      "input": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "expected_spans": [],
+      "must_not_contain": [],
+      "must_preserve": ["AbcdefGhijKlmnop token=SECRETALPHA"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "builtin-extended-ambiguous-credential-suffix-does-not-exempt-whole",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "label": "auth",
+          "builtin": "log:auth_headers_extended",
+          "allow_exact": ["token=SECRETALPHA"]
+        }
+      ],
+      "input": "Authorization: AbcdefGhijKlmnop token=SECRETALPHA",
+      "options": {},
+      "expected_text": "Authorization: ***",
+      "expected_spans": [
+        {"start": 15, "end": 49, "rule": "auth", "label": "auth"}
+      ],
+      "must_not_contain": ["AbcdefGhijKlmnop", "SECRETALPHA"],
+      "must_preserve": ["Authorization: "],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "match-dense-report-spans-across-astral-and-bmp",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "literals",
+          "name": "alpha",
+          "label": "Alpha Marker",
+          "literals": ["SECRETALPHA"]
+        },
+        {
+          "kind": "literals",
+          "name": "beta",
+          "label": "Beta Marker",
+          "literals": ["SECRETBETA"]
+        }
+      ],
+      "input": "🔐 SECRETALPHA é SECRETBETA 𝐀 SECRETALPHA 日本 SECRETBETA🔐 SECRETALPHA é SECRETBETA 𝐀 SECRETALPHA 日本 SECRETBETA🔐 SECRETALPHA é SECRETBETA 𝐀 SECRETALPHA 日本 SECRETBETA end",
+      "options": {},
+      "expected_text": "🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 *** end",
+      "expected_report": {
+        "counts": {"alpha": 6, "beta": 6},
+        "spans": [
+          {"start": 2, "end": 13, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 16, "end": 26, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 29, "end": 40, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 44, "end": 54, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 56, "end": 67, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 70, "end": 80, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 83, "end": 94, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 98, "end": 108, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 110, "end": 121, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 124, "end": 134, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"},
+          {"start": 137, "end": 148, "rule": "alpha", "label": "Alpha Marker", "slice": "SECRETALPHA"},
+          {"start": 152, "end": 162, "rule": "beta", "label": "Beta Marker", "slice": "SECRETBETA"}
+        ]
+      },
+      "must_not_contain": ["SECRETALPHA", "SECRETBETA"],
+      "must_preserve": ["🔐 ", " é ", " 𝐀 ", " 日本 ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "match-dense-folded-report-spans-across-astral-and-bmp",
+      "domain": "redactor",
+      "operation": "redactor",
+      "spec": [
+        {
+          "kind": "literals",
+          "name": "folded",
+          "label": "Folded Marker",
+          "literals": ["FOLDSECRET"]
+        }
+      ],
+      "input": "🔐 ＦＯＬＤ\u200bSECRET é 𝐅𝐎𝐋𝐃\u200bSECRET 𝐀 ＦＯＬＤ\u200bSECRET 日本 𝐅𝐎𝐋𝐃\u200bSECRET🔐 ＦＯＬＤ\u200bSECRET é 𝐅𝐎𝐋𝐃\u200bSECRET 𝐀 ＦＯＬＤ\u200bSECRET 日本 𝐅𝐎𝐋𝐃\u200bSECRET🔐 ＦＯＬＤ\u200bSECRET é 𝐅𝐎𝐋𝐃\u200bSECRET 𝐀 ＦＯＬＤ\u200bSECRET 日本 𝐅𝐎𝐋𝐃\u200bSECRET end",
+      "options": {"fold_mode": "nfkc_invisible"},
+      "expected_text": "🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 ***🔐 *** é *** 𝐀 *** 日本 *** end",
+      "expected_report": {
+        "folded_spans": [
+          {"start": 2, "end": 13, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 16, "end": 27, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 30, "end": 41, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 45, "end": 56, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 58, "end": 69, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 72, "end": 83, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 86, "end": 97, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 101, "end": 112, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 114, "end": 125, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 128, "end": 139, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"},
+          {"start": 142, "end": 153, "rule": "folded", "label": "Folded Marker", "slice": "ＦＯＬＤ\u200bSECRET"},
+          {"start": 157, "end": 168, "rule": "folded", "label": "Folded Marker", "slice": "𝐅𝐎𝐋𝐃\u200bSECRET"}
+        ]
+      },
+      "must_not_contain": ["FOLDSECRET"],
+      "must_preserve": ["🔐 ", " é ", " 𝐀 ", " 日本 ", " end"],
+      "surfaces": ["rust", "python", "node"]
+    }
+  ],
+  "reserved_ids": []
+}

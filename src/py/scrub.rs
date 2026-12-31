@@ -77,11 +77,20 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// the opt-in `auth_headers_extended` and
 /// `auth_headers_strict` rules, which mask
 /// `Authorization`/`Proxy-Authorization` and the flattened
-/// dump's `proxy_authorization` under the closed `AUTH_HEADER_SCHEMES` table
+/// dump's `proxy_authorization` under the known `AUTH_HEADER_SCHEMES` table
 /// (nineteen entries: the fourteen IANA schemes plus the non-IANA `Token`,
 /// `ApiKey`, `NTLM`, `AWS4-HMAC-SHA256`, and `Hawk`) and the structural
-/// RFC 9110 value grammar, the strict rule ending a known-scheme credential at
-/// the RFC 9110 single-credential boundary so trailing log prose survives
+/// RFC 9110 value grammar. The non-strict unknown-scheme arm keeps eligible
+/// unknown schemes, including RFC 9110 `tchar` punctuation such as `_ . + ~`,
+/// and masks only their proved credential with credential-only atomic spans,
+/// keeps known-table schemes in every non-strict lane, and fails an ambiguous
+/// opaque-shaped candidate of at least sixteen bytes (including
+/// opaque-punctuation shapes the opaque arm claims) closed across the whole
+/// value with one atomic span, preserving clean trailing diagnostics, wrapper
+/// quotes, query cuts, and exact markers or correlation tokens; short plain
+/// lowercase single words stay unmasked unless quoted or listed. The strict
+/// rule ends a known-scheme credential at the RFC 9110 single-credential
+/// boundary so trailing log prose survives
 /// while failing closed on nested known schemes, malformed quotes, closer-led
 /// values, glued non-boundary tails, and any value no scheme vouches for
 /// (quoted and mixed strict header lists such as `Authorization: "KEY_ONE",
@@ -96,10 +105,14 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `-----BEGIN PRIVATE KEY-----` or `-----BEGIN <words> PRIVATE KEY[ BLOCK]-----`
 /// is preserved unconditionally. URL query parameters are bounded across all
 /// three auth header names when immediately preceded by `?` or `&` with an
-/// `=` delimiter: the bare value stops at ASCII or Python Unicode whitespace,
-/// a literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
-/// stay value content. `GET https://x/v1?authorization=tok_secret rejected`
-/// becomes `GET https://x/v1?authorization=*** rejected`. Under
+/// `=` delimiter. For recognized schemes and scheme-collapsed correlation
+/// tokens the bare value stops at ASCII or Python Unicode whitespace, a
+/// literal `\t`, `&`, and a record `,`/`;` boundary while compact `,`/`;`
+/// stay value content. Unknown schemes and opaque or punctuation-led values
+/// fail closed through a closed quote, a structural closer, `&`, a logfmt
+/// field, or end of record, so
+/// `GET https://x/v1?authorization=tok_secret rejected` becomes
+/// `GET https://x/v1?authorization=***`. Under
 /// `auth_headers_strict` and `LOG_RULES_ALL`, a bare unquoted-key frame holding
 /// a scheme-collapsed `scrub_secrets` correlation
 /// token whose head is in `AUTH_HEADER_SCHEMES`
@@ -190,9 +203,12 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// iterative and memoized per lane scan (two interval slots, one per
 /// query-field context, restricted to
 /// stateless unquoted OAuth spans, an exact last-candidate cache keyed by
-/// anchor context, cold-path `BTreeMap`s for multi-anchor chains and nested
-/// legacy empty-header chains, and conninfo's line-scoped sibling-sequence
-/// verdict memo), deferred `api_key` owner/fallback
+/// anchor context, cold-path `BTreeMap`s for multi-anchor chains, multi-step
+/// handoff chains, and nested legacy empty-header chains, two verified bare
+/// fail-closed record-suffix ranges, a shared two-slot
+/// verified prose-tail bank recording clean endpoints and negative-rejection
+/// ranges, and conninfo's line-scoped sibling-sequence verdict memo), deferred
+/// `api_key` owner/fallback
 /// suppression's sort/partition path, and conninfo's line container views
 /// (escape arities `0..=8`, at most 9 `O(N)` builds per line with total `O(N)`
 /// work and retained memory, plus `O(log K)` active-container lookup; arity
@@ -319,8 +335,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// slots (one per query-field context) restricted to stateless unquoted OAuth
 /// spans, an exact last-candidate
 /// cache keyed by anchor context, cold-path `BTreeMap`s for multi-anchor
-/// chain verdicts and nested legacy empty-header chains, and conninfo's
-/// line-scoped sibling-sequence verdict memo, keeping non-memo scans
+/// chain verdicts, multi-step handoff chains, and nested legacy empty-header
+/// chains, two verified bare fail-closed record-suffix ranges, a shared
+/// two-slot verified prose-tail bank recording clean
+/// endpoints and negative-rejection ranges, and conninfo's line-scoped
+/// sibling-sequence verdict memo, keeping non-memo scans
 /// linear with no heap allocation on ordinary single-anchor paths; punctuation,
 /// container-bracket, and empty-quote handling is linear in the input, with
 /// container-frame work on an active line bounded by the furthest queried
@@ -355,8 +374,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// Every emitted mask span is its own edit, and a prose element or bare-led
 /// comma list can emit more than one span: in a `CompiledRedactor`,
 /// `allow_exact`/`allow_prefixes` judge each emitted candidate span
-/// (credential-only for known-scheme auth lanes, element content for
-/// whole-element lanes), literal/template/token replacements apply per emitted
+/// (credential-only for known-scheme auth lanes and unambiguous unknown-scheme
+/// non-strict candidates, whole-value for ambiguous or strict unknown-scheme
+/// candidates, element content for whole-element lanes), literal/template/token
+/// replacements apply per emitted
 /// span, and `max_spans` charges one edit per emitted span. Explicit out-of-scope
 /// deferrals:
 /// `oauth_tokens` arrays (`{"access_token": ["t1", "t2"]}`), Go

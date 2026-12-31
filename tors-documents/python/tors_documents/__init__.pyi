@@ -604,7 +604,8 @@ class PageTables:
     per-format capability statement (tables are PDF-only in v1), so
     ``format`` marks "unsupported here", not "no tables"; on the pdf
     lane ``tables: []`` with ``tables_refused`` false means "no tables /
-    content unreadable" (deliberately indistinguishable)."""
+    table extraction failed after a readable path walk" (deliberately
+    indistinguishable)."""
     @property
     def page_index(self) -> int:
         """The 0-based page this entry describes — mandatory on every
@@ -621,28 +622,31 @@ class PageTables:
         """The page's declared render box (the ``page_geometry`` entry):
         ``None`` where the page's box cannot be read or declares no
         positive extent — then ``tables`` is empty too (no frame to map
-        into). THE READING RULE for refusals: ``tables_refused`` with
-        ``geometry.rotation != 0`` is frame incoherence (``/Rotate`` vs
-        the drawn content); ``true`` at rotation 0 is the edge cap."""
+        into). THE READING RULE for refusals: rotation 0 excludes frame
+        incoherence (``/Rotate`` vs the drawn content); the edge cap and
+        an unreadable path walk can occur at any rotation."""
     @property
     def tables(self) -> list[Table]:
         """The page's detected tables (PDF pages only; office units carry
         empty lists — tables are PDF-only in v1, the entry's ``format``
-        field is the marker; a no-tables or content-failed PDF page is
-        the same empty shape with ``tables_refused`` false)."""
+        field is the marker; a no-tables page or a table-extraction failure
+        after a readable path walk is the same empty shape with
+        ``tables_refused`` false)."""
     @property
     def tables_refused(self) -> bool:
         """TRUE iff this surface deliberately declined to serve a page
         whose inputs indicate possible table content: the
         frame-incoherent ``/Rotate`` classes (the detector's text and
         ruling inputs disagree about the frame there — notably /Rotate
-        180 with ruled tables) or the table-primitive edge cap (a page
-        with more than the markdown lane's own 1500-primitive bail-out).
-        FALSE for no-tables pages, for content-stream failures
-        (unknowable — ``tables: []`` stays indistinguishable from a
-        no-tables page by design), and on office rows (their marker is
-        ``format``). Reading rule: ``true`` + ``geometry.rotation != 0``
-        → frame incoherence; ``true`` at rotation 0 → the edge cap."""
+        180 with ruled tables), the table-primitive edge cap (a page
+        with more than the markdown lane's own 1500-primitive bail-out),
+        or an unreadable path walk. FALSE for no-tables pages, for
+        table-extraction failures after a readable path walk (unknowable -
+        ``tables: []`` stays indistinguishable from a no-tables page by design),
+        and on office
+        rows (their marker is ``format``). Reading rule: rotation 0
+        excludes frame incoherence; the edge cap and an unreadable path
+        walk can occur at any rotation."""
 
 class Table:
     """One detected table (``PageTables.tables[]``): the engine's grid;
@@ -905,8 +909,10 @@ class ImageBytes:
         failed — the message is its Display), ``"unsupported"`` (a
         filter this build cannot decode — retrying cannot fix it; the
         message is the engine's feature-naming string verbatim on the
-        shipped build), or ``"size_cap"`` (this seam's ceiling refused
-        BEFORE decoding — see ``scope``). None unless ``kind ==
+        shipped build), or ``"size_cap"`` (this seam's ceiling - the
+        chain-aware estimate refuses before decoding, while an
+        actual-byte ceiling refuses after decode and before
+        serving/cloning; see ``scope``). None unless ``kind ==
         "error"``."""
     @property
     def message(self) -> str | None:
@@ -914,17 +920,18 @@ class ImageBytes:
     @property
     def scope(self) -> str | None:
         """Which ceiling fired: ``"image"`` (the image's own estimate
-        over the per-image cap) or ``"call"`` (the cumulative budget the
-        image would push past) — None unless ``error_kind ==
-        "size_cap"``."""
+        or actual size over the per-image cap) or ``"call"`` (the
+        cumulative budget the image would push past) - None unless
+        ``error_kind == "size_cap"``."""
     @property
     def limit_bytes(self) -> int | None:
         """The ceiling that fired, in bytes — None unless ``error_kind
         == "size_cap"``."""
     @property
     def needed_bytes(self) -> int | None:
-        """The bytes the work needed (the image's own estimate; the
-        call's cumulative total had the image been served) — None unless
+        """The bytes the work needed (the image's own estimate OR ACTUAL
+        size, whichever check fired; the call's cumulative total had the
+        image been served) - None unless
         ``error_kind == "size_cap"``."""
 
 class PageCharsData:
@@ -1725,9 +1732,11 @@ def page_tables(
     ownership — do not subtract cell boxes from other surfaces' text.
     The entry's ``tables_refused`` flag: TRUE iff the surface
     deliberately declined a page whose inputs indicate possible table
-    content — the frame-incoherent ``/Rotate`` classes
-    (``geometry.rotation != 0`` names them) or the table-primitive edge
-    cap (rotation 0); FALSE for no-tables pages, content failures
+    content - the frame-incoherent ``/Rotate`` classes, the
+    table-primitive edge cap, or an unreadable path walk. Rotation 0
+    excludes frame incoherence; the edge cap and an unreadable path walk
+    can occur at any rotation. FALSE for no-tables pages,
+    table-extraction failures after a readable path walk
     (unknowable, indistinguishable from no-tables), and office rows
     (tables are PDF-only in v1: an office row's ``tables: []`` is the
     per-format capability statement, the entry's ``format`` field the
@@ -1777,7 +1786,14 @@ def page_images(
     ``needed_bytes``) — refused, never truncated; ``max_image_bytes=``
     overrides the per-image ceiling (raising it past the engine's
     env-read ``PDF_OXIDE_MAX_DECOMPRESS_MB`` cannot make the ENGINE
-    decode more). Honesty: an image with missing/non-positive
+    decode more). The caps bind the served bytes, not the decode's
+    transient peak: the PDF engine serves a decode only by borrow (no
+    owned accessor), so serving a decoded image copies its buffer into
+    the payload and transiently peaks at twice the decoded size - with
+    the default per-image cap, up to ~768 MiB (256 MiB already
+    served plus the last image's 256 MiB decoded buffer and its 256 MiB
+    copy). Raising ``max_image_bytes`` can increase this peak.
+    Honesty: an image with missing/non-positive
     /Width-/Height yields NO handle (this surface cannot see it); a
     missing/unparseable /ColorSpace reports ``DeviceRGB`` with
     ``color_space_declared`` False; a non-budget Form-subtree error is dropped
@@ -2673,9 +2689,10 @@ class OdfImage:
 
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
-    layer's own list), the chart/dialog sheet names, defined names, the
-    unreadable sheets, and the unreadable package parts. ``==`` is
-    structural (all nine fields)."""
+    layer's own list), the chart/dialog sheet names, the declared workbook
+    tabs in ``xl/workbook.xml`` order (each a declared name plus kind), the
+    defined names, the unreadable sheets, and the unreadable package parts.
+    ``==`` is structural (all ten fields)."""
     @property
     def sheets(self) -> list[XlsxSheet]:
         """The worksheets, sheet order, hidden and macro sheets served —
@@ -2686,6 +2703,18 @@ class XlsxStructure:
     def chartsheets(self) -> list[str]:
         """The workbook's chart/dialog sheet names (kind-tagged entries
         with no cells in the raw layer's list), capped at ``max_cell_chars``."""
+    @property
+    def tabs(self) -> list[XlsxTab]:
+        """The workbook's declared tabs in ``xl/workbook.xml`` order, each
+        a declared name plus kind (``"worksheet" | "macro" | "chart" |
+        "dialog" | "unreadable" | "unknown"``), capped at ``max_cell_chars``.
+        ``tabs[i]`` is the declared workbook ordinal for the emitted prefix.
+        In the untruncated case ``sheets`` lists parsed worksheets/macros in
+        the same order as their resolved tabs, except that an ambiguous
+        duplicate-name group keeps its parsed sheets while all its tabs are
+        ``unknown``. The shared entry or text budget stops ``tabs`` at a
+        prefix, while ``sheets`` and other metadata may be complete or
+        partial depending on charge order."""
     @property
     def defined_names(self) -> list[XlsxDefinedName]:
         """The workbook-level defined names."""
@@ -2720,6 +2749,19 @@ class XlsxStructure:
         """True when a number format's code exceeded 255 scalar values
         and was omitted: the cells that named it stay non-temporal with
         ``number_format=None``."""
+
+class XlsxTab:
+    """One declared workbook tab; ``==`` is structural (both fields)."""
+    @property
+    def name(self) -> str:
+        """The tab's declared name, capped at ``max_cell_chars``."""
+    @property
+    def kind(self) -> str:
+        """``"worksheet" | "macro" | "chart" | "dialog" | "unreadable" |
+        "unknown"``: the declaration's resolved kind (the raw layer's sheet
+        kind, an unreadable report match, or ``unknown`` when neither
+        resolved unambiguously, including mixed duplicate outcomes or a
+        report omitted past the upstream cap)."""
 
 class XlsxSheet:
     """One xlsx worksheet; ``==`` is structural (all thirteen fields)."""
@@ -3256,8 +3298,9 @@ def document_structure(
     effective-property list state, block text, table grids with
     gridSpan/vMerge spans, links, real pictures, the section partition,
     note counts, unreadable_parts, ``has_macros``); xlsx: the worksheets
-    (hidden/macro served, chart/dialog tabs named), the used range COMPUTED
-    from the parsed cells, values as the file states them
+    (hidden/macro served, chart/dialog tabs named), the declared workbook tab
+    order in ``tabs``, the used range COMPUTED from the parsed cells, values as
+    the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at the
     per-field text cap, numeric date/datetime/time/duration number formats
     decoded to strict ISO-8601 with ``raw_serial`` and format provenance),
@@ -3317,9 +3360,10 @@ def document_structure(
     records.
     ``max_cell_chars=`` bounds each emitted file-controlled variable-length
     xlsx text field (worksheet names, declared dimensions, worksheet
-    damage notices, merged-cell ranges, chartsheet, unreadable-sheet, and
-    unreadable-part names, defined names, hyperlinks, comments, cell values,
-    and formulas), and on ods each typed string cell value (including ``date``
+    damage notices, merged-cell ranges, tab names, chartsheet names,
+    unreadable-sheet names, and unreadable-part names, defined names,
+    hyperlinks, comments, cell values, and formulas), and on ods each typed
+    string cell value (including ``date``
     and ``time`` values, which are declared typed strings) and formula,
     in Unicode scalar values (``None`` applies the 32,768
     default; on xlsx, decoded ISO-8601 temporal values are bounded by

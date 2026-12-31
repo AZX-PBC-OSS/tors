@@ -6,10 +6,10 @@ The discipline mirrors the sibling json_repair files: the whole-text engine
 stream can decide incrementally (the chunk-boundary sweep feeds every split
 position of every corpus text and demands ``end() == repair_json``), the
 pinned ``json-repair`` package is the oracle for the repaired-complete
-case, and the scaling idiom (``tests/test_scaling_pins.py``'s
-``_assert_linear_per_doubling`` + ``loop_harness``) pins the linearity
-contract: total streaming time grows ~4x when the input and the chunk
-count quadruple, where the per-chunk re-parse anti-pattern measures ~16x.
+case, and the shared ``loop_harness`` linear-growth helpers pin the
+linearity contract: total streaming CPU grows ~4x when the input and the
+chunk count quadruple, where the per-chunk re-parse anti-pattern measures
+~16x.
 
 The documented contract (docs/api.md ``## tors.JsonRepairer``):
 ``push`` returns the newly emitted repaired text (the delta), and
@@ -23,7 +23,6 @@ pins (valid output, documented difference).
 from __future__ import annotations
 
 import json
-import math
 import random
 
 import pytest
@@ -31,14 +30,17 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
+from loop_harness import (
+    LINEAR_GATE_PER_DOUBLING,
+    assert_grows_within,
+    assert_growth_within,
+    assert_linear_growth,
+    first_clean_ratio,
+    min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
+)
 
 json_repair_lib = pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin
-
-# The growth gate per doubling: tests/test_scaling_pins.py's own idiom
-# (a linear path measures ~2.0-2.3x per doubling; 3.0x sits ~1.3x above
-# the band; the re-parse anti-pattern's ~4x per doubling blows through).
-LINEAR_GATE_PER_DOUBLING = 3.0
 
 # --- the corpus ---------------------------------------------------------------
 #
@@ -1908,6 +1910,32 @@ class TestStatefulness:
         assert r.end() == "[1, 2]"
         assert tors.repair_json("[1, 2]") == "[1, 2]"
 
+    def test_reset_releases_deferred_mark_state_between_documents(self) -> None:
+        """reset() clears live deferred empty and escape marks so a reused
+        repairer renders the next document independently."""
+        # The trailing separator keeps the soup's dropped marks alive, and
+        # the repair-divergent escapes arm escape marks before reset().
+        soup = "[" + " , ".join("[]" for _ in range(20)) + ",]"
+        drains = "[" + ", ".join('("\\f")' for _ in range(20)) + "]"
+        retractions = (
+            "[" + ", ".join('{"a": "\\f", "\\f"}' for _ in range(20)) + "]"
+        )
+        escape_heavy = '["' + "\\f" * 20 + '"]'
+        documents = [
+            (soup, '{"k": [1, 2]}'),
+            (drains, "[1, 2, 3]"),
+            (retractions, '{"ok": true}'),
+            (escape_heavy, '{"after": "escape"}'),
+        ]
+        repairer = tors.JsonRepairer()
+        for dirty, clean in documents:
+            repairer.push(dirty)
+            repairer.reset()
+            assert repairer.snapshot() == ""
+            repairer.push(clean)
+            assert repairer.end() == clean
+            repairer.reset()
+
     def test_end_is_idempotent_and_push_refuses_after(self) -> None:
         """end() twice returns the same text; push after end raises
         ValueError naming the reset()."""
@@ -1940,8 +1968,13 @@ class TestStatefulness:
         from loop_harness import assert_heartbeat_clean
 
         # Built once, outside the measured op (the op is the repairer's
-        # own work).
-        payload = '{"a": "%s"}' % ("x" * 4_000_000)
+        # own work). The payload is sized so the op's own wall clears the
+        # 10ms heartbeat ping floor with margin: at ~50ms the floor is
+        # already ~25% of the wall and the shared 30% ratio budget sits on
+        # the ping cadence's arithmetic. At this size a lost detach holds
+        # the whole operation's wall, which reliably fails the ratio budget;
+        # it also fails the 100ms ceiling once wall exceeds 100ms.
+        payload = '{"a": "%s"}' % ("x" * 12_000_000)
 
         def op() -> None:
             r = tors.JsonRepairer()
@@ -1955,6 +1988,12 @@ class TestStatefulness:
 
 
 # --- the linearity pin ------------------------------------------------------------
+
+
+def _stream_whole(text: str) -> str:
+    repairer = tors.JsonRepairer()
+    repairer.push(text)
+    return repairer.end()
 
 
 class TestStreamingLinearity:
@@ -2004,13 +2043,12 @@ class TestStreamingLinearity:
         assert len(large_doc) // len(small_doc) >= 3
         small_ms = min_thread_cpu_ms(lambda: self._stream(small_doc))
         large_ms = min_thread_cpu_ms(lambda: self._stream(large_doc))
-        factor = len(large_doc) / len(small_doc)
-        allowed = LINEAR_GATE_PER_DOUBLING**math.log2(factor)
-        assert large_ms < allowed * small_ms, (
-            f"streaming grew {small_ms:.2f}ms -> {large_ms:.2f}ms of CPU for a "
-            f"{factor:.1f}x document ({large_ms / small_ms:.2f}x, allowed "
-            f"{allowed:.1f}x at {LINEAR_GATE_PER_DOUBLING}x per doubling): "
-            "the machine regressed superlinear in the total bytes"
+        assert_linear_growth(
+            small_ms,
+            large_ms,
+            len(large_doc) / len(small_doc),
+            LINEAR_GATE_PER_DOUBLING,
+            "the streaming total-time pin",
         )
 
     @pytest.mark.timing
@@ -2025,20 +2063,22 @@ class TestStreamingLinearity:
         doc = self._document(512 * 1024)
 
         def measure() -> tuple[float, float]:
-            return min_wall_pair_ms(
+            return min_thread_cpu_pair_ms(
                 lambda: self._stream(doc), lambda: tors.repair_json(doc)
             )
 
         def check(walls: tuple[float, float]) -> None:
             streaming_ms, one_shot_ms = walls
-            assert streaming_ms < 10 * one_shot_ms, (
-                f"streaming ({streaming_ms:.2f}ms) cost more than 10x the "
-                f"one-shot repair ({one_shot_ms:.2f}ms): per-chunk work is "
-                "no longer linear in the chunk"
+            assert_growth_within(
+                one_shot_ms,
+                streaming_ms,
+                allowed=10.0,
+                label="the streaming-vs-one-shot pin",
+                claim="per-chunk work is no longer linear in the chunk",
             )
 
         first_clean_ratio(
-            measure, check, samples=3, label="the streaming-vs-one-shot pin"
+            measure, check, samples=3, label="the streaming-vs-one-shot pin", unit="ms CPU"
         )
 
 
@@ -2096,16 +2136,125 @@ class TestCloseTimeLinearity:
         assert out.startswith('["\\\\/0'), out[:24]
         assert out.count('", "') == 99, "a mark stopped resolving"
 
-        walls = [min_thread_cpu_ms(repairer.snapshot) for repairer in prepared]
+        cpus = [min_thread_cpu_ms(repairer.snapshot) for repairer in prepared]
         # Judge the 4x span the gate names: adjacent 2x pairs would let the
         # measured ~4.2x-per-doubling quadratic relapse through a 6x ceiling.
-        for small_ms, large_ms in zip(walls[:2], walls[2:], strict=True):
-            assert large_ms < self.GATE_PER_QUAD * small_ms, (
-                f"the close render grew {small_ms:.2f}ms -> {large_ms:.2f}ms "
-                f"of CPU for a 4x mark count ({large_ms / small_ms:.2f}x, allowed "
-                f"{self.GATE_PER_QUAD:.1f}x per 4x of marks): the close-time "
-                "resolution regressed superlinear in the mark count"
+        for small_ms, large_ms in zip(cpus[:2], cpus[2:], strict=True):
+            assert_growth_within(
+                small_ms,
+                large_ms,
+                allowed=self.GATE_PER_QUAD,
+                label="the close render",
+                claim=(
+                    "the close-time resolution regressed superlinear in the mark count"
+                ),
             )
+
+
+class TestDeferredMarkAndRawSourceLinearity:
+    """The deferred-mark and raw-source hot paths keep linear growth.
+
+    Each cell asserts the exact repaired output before measuring the
+    calling thread's CPU time, so a faster-but-wrong scan cannot pass on
+    the growth ratio alone. The gate is a 4x input step against a 6x
+    ceiling: linear measures about 4x and any quadratic relapse about 16x."""
+
+    GATE_PER_QUAD = 6.0
+
+    @staticmethod
+    def _soup(n: int) -> str:
+        return "[" + " , ".join("[]" for _ in range(n)) + "]"
+
+    @staticmethod
+    def _expected_soup(n: int) -> str:
+        return "[" + ", ".join("[]" for _ in range(n)) + "]"
+
+    @staticmethod
+    def _grouped_drains(n: int) -> str:
+        return "[" + ", ".join('("\\f")' for _ in range(n)) + "]"
+
+    @staticmethod
+    def _expected_grouped_drains(n: int) -> str:
+        return "[" + ", ".join('"\\\\f"' for _ in range(n)) + "]"
+
+    @staticmethod
+    def _retractions(n: int) -> str:
+        return "[" + ", ".join('{"a": "\\f", "\\f"}' for _ in range(n)) + "]"
+
+    @staticmethod
+    def _expected_retractions(n: int) -> str:
+        return "[" + ", ".join('{"a": "\\\\f"}' for _ in range(n)) + "]"
+
+    @pytest.mark.timing
+    def test_sibling_empty_array_soup_scales_linearly(self) -> None:
+        small_n, large_n = 10_000, 40_000
+        small, large = self._soup(small_n), self._soup(large_n)
+        assert _stream_whole(small) == self._expected_soup(small_n)
+        assert _stream_whole(large) == self._expected_soup(large_n)
+        assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the sibling empty-array soup (40k vs 10k elements)",
+            claim="frame pops rescanned the accumulated deferred marks",
+        )
+
+    @pytest.mark.timing
+    def test_grouping_drains_scale_linearly(self) -> None:
+        small_n, large_n = 4_000, 16_000
+        small, large = self._grouped_drains(small_n), self._grouped_drains(large_n)
+        assert _stream_whole(small) == self._expected_grouped_drains(small_n)
+        assert _stream_whole(large) == self._expected_grouped_drains(large_n)
+        assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the sibling grouping drains (16k vs 4k groups)",
+            claim="one-character drains rescanned all deferred marks",
+        )
+
+    @pytest.mark.timing
+    def test_sibling_retractions_scale_linearly(self) -> None:
+        small_n, large_n = 4_000, 16_000
+        small, large = self._retractions(small_n), self._retractions(large_n)
+        assert _stream_whole(small) == self._expected_retractions(small_n)
+        assert _stream_whole(large) == self._expected_retractions(large_n)
+        assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the sibling dangling-member retractions (16k vs 4k objects)",
+            claim="dangling-member retraction rescanned all escape marks",
+        )
+
+    @pytest.mark.timing
+    def test_long_plain_string_scales_linearly(self) -> None:
+        small = '["' + "a" * 200_000 + '"]'
+        large = '["' + "a" * 800_000 + '"]'
+        assert _stream_whole(small) == small
+        assert _stream_whole(large) == large
+        assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the long plain string (800k vs 200k chars)",
+            claim="closed-string validation regressed superlinear on plain content",
+        )
+
+    @pytest.mark.timing
+    def test_long_unicode_escape_string_scales_linearly(self) -> None:
+        small_escapes, large_escapes = 50_000, 200_000
+        small = '["' + "\\u0041" * small_escapes + '"]'
+        large = '["' + "\\u0041" * large_escapes + '"]'
+        assert _stream_whole(small) == '["' + "A" * small_escapes + '"]'
+        assert _stream_whole(large) == '["' + "A" * large_escapes + '"]'
+        assert_grows_within(
+            lambda: _stream_whole(small),
+            lambda: _stream_whole(large),
+            allowed=self.GATE_PER_QUAD,
+            label="the unicode escape string (200k vs 50k escapes)",
+            claim="closed-string validation regressed on escape-heavy content",
+        )
 
 
 # --- hypothesis: valid documents through random chunkings --------------------------

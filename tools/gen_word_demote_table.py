@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate WORD_DEMOTE_RANGES in src/scrub_impl.rs (step 2 of 2).
+"""Regenerate WORD_DEMOTE_RANGES in src/char_class_impl.rs (step 2 of 2).
 
 Step 1: build and run tools/enum.rs against the pinned rustc:
     rustc -O tools/enum.rs -o /tmp/enum && /tmp/enum > /tmp/rust_alnum.txt
@@ -89,7 +89,7 @@ def main() -> int:
     ranges = fold_to_ranges(demote)
     print(f"demote codepoints: {len(demote)} in {len(ranges)} ranges")
     try:
-        committed = load_committed_table(Path("src/scrub_impl.rs"))
+        committed = load_committed_table(Path("src/char_class_impl.rs"))
     except (ValueError, FileNotFoundError) as exc:
         print(f"cannot load committed table: {exc}", file=sys.stderr)
         return 2

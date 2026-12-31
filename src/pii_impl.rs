@@ -391,9 +391,9 @@ pub const DEFAULT_SALT: &str = "tors/scrub_pii/v1";
 /// One api-key family: the evidence-backed closed set's identity, in the
 /// canonical order the `families=` names and the `tors.KEY_FAMILIES`
 /// tuple mirror. The discriminant IS the selection-mask bit (bit i is
-/// `ALL[i]`): the families fit a `u32`, and the binding walks names into
-/// that mask — an implementation detail, never a public bit arithmetic
-/// surface. The first fourteen discriminants are the 0.18 surface and
+/// `ALL[i]`): the families fit a `u32`, and the bindings resolve names to
+/// that mask through [`KeyFamily::mask_from_name`], never public bit
+/// arithmetic. The first fourteen discriminants are the 0.18 surface and
 /// stay exactly where they were; new families append after them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyFamily {
@@ -486,9 +486,50 @@ impl KeyFamily {
         }
     }
 
+    /// The report's span type name for this family: `api_keys:<family>`.
+    /// A `&'static str` so the Python report marshalling never allocates an
+    /// owned name per span.
+    pub const fn report_name(&self) -> &'static str {
+        match self {
+            KeyFamily::OpenAi => "api_keys:openai",
+            KeyFamily::Anthropic => "api_keys:anthropic",
+            KeyFamily::Google => "api_keys:google",
+            KeyFamily::Fireworks => "api_keys:fireworks",
+            KeyFamily::Modal => "api_keys:modal",
+            KeyFamily::GitHub => "api_keys:github",
+            KeyFamily::Minted => "api_keys:minted",
+            KeyFamily::Jwt => "api_keys:jwt",
+            KeyFamily::Aws => "api_keys:aws",
+            KeyFamily::Xai => "api_keys:xai",
+            KeyFamily::GcpOauth => "api_keys:gcp_oauth",
+            KeyFamily::Pem => "api_keys:pem",
+            KeyFamily::Azure => "api_keys:azure",
+            KeyFamily::GitLab => "api_keys:gitlab",
+            KeyFamily::Airtable => "api_keys:airtable",
+            KeyFamily::SendGrid => "api_keys:sendgrid",
+            KeyFamily::WebhookSecret => "api_keys:webhook_secret",
+            KeyFamily::HuggingFace => "api_keys:huggingface",
+            KeyFamily::Groq => "api_keys:groq",
+            KeyFamily::Npm => "api_keys:npm",
+            KeyFamily::Pypi => "api_keys:pypi",
+            KeyFamily::Slack => "api_keys:slack",
+            KeyFamily::Stripe => "api_keys:stripe",
+        }
+    }
+
     /// The selection-mask bit for this family.
     pub(crate) const fn bit(&self) -> u32 {
         1u32 << (*self as u32)
+    }
+
+    /// The family one of [`KEY_FAMILY_NAMES`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|family| family.name() == name)
+    }
+
+    /// The selection-mask bit for the family one of [`KEY_FAMILY_NAMES`] names.
+    pub fn mask_from_name(name: &str) -> Option<u32> {
+        Self::from_name(name).map(|family| family.bit())
     }
 }
 
@@ -658,16 +699,210 @@ fn is_phone_separator(c: char) -> bool {
     matches!(c, '-' | '.' | ' ' | '(' | ')')
 }
 
-/// The digest half of a token: the first `TOKEN_HEX` hex chars of
-/// `sha256(salt || match)`. `salt=""` is the source chain's unsalted
-/// digest exactly, which is why the salt is a plain concatenation (any
-/// separator would break that identity).
-pub(crate) fn token_digest(salt: &str, matched: &str) -> String {
+/// Write the digest half of a token directly into `out`: the first
+/// `TOKEN_HEX` hex chars of `sha256(salt || match)`, encoded through a
+/// stack buffer so the render path allocates no intermediate digest
+/// string. `salt=""` is the source chain's unsalted digest exactly, which
+/// is why the salt is a plain concatenation (any separator would break
+/// that identity).
+pub(crate) fn write_token_digest(out: &mut String, salt: &str, matched: &str) {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(matched.as_bytes());
     let digest = hasher.finalize();
-    const_hex::encode(&digest.as_slice()[..TOKEN_HEX / 2])
+    let mut hex = [0u8; TOKEN_HEX];
+    const_hex::encode_to_slice(&digest.as_slice()[..TOKEN_HEX / 2], &mut hex)
+        .expect("TOKEN_HEX is twice the sliced digest length");
+    out.push_str(std::str::from_utf8(&hex).expect("const_hex output is ASCII"));
+}
+
+/// The digest half of a token as an owned string: the first `TOKEN_HEX`
+/// hex chars of `sha256(salt || match)`.
+pub(crate) fn token_digest(salt: &str, matched: &str) -> String {
+    let mut out = String::with_capacity(TOKEN_HEX);
+    write_token_digest(&mut out, salt, matched);
+    out
+}
+
+/// One substitution a pass recorded, in the pass's OWN input coordinates:
+/// the same provenance the public [`PassEdit`] carries, with the rendered
+/// token's byte length instead of a second copy of the token text. The
+/// report's back map and the span-only projection need only that length to
+/// map coordinates through a substitution.
+#[derive(Clone, Copy, Debug)]
+struct RecordedEdit {
+    start: usize,
+    end: usize,
+    token_len: usize,
+    verbatim_src: usize,
+    verbatim_len: usize,
+}
+
+/// The internal recorder one pass writes into. [`PassRec`] stays exported for
+/// Rust API compatibility; the pipeline records [`RecordedEdit`] here so a
+/// match never clones its token.
+#[derive(Default)]
+struct PassRecord {
+    edits: Vec<RecordedEdit>,
+    kinds: Vec<SpanKind>,
+    skipped: [usize; KEY_FAMILY_COUNT],
+}
+
+/// How the shared pass emitter renders each token it emits.
+#[derive(Clone, Copy)]
+enum TokenRender<'a> {
+    /// Render the real token: verbatim head, `~`, and the 12-hex digest.
+    Digest { salt: &'a str },
+    /// Render the same token shape with a fixed 12-hex placeholder so later
+    /// passes see identical breaker geometry without hashing.
+    Placeholder,
+    /// Span-only rendering with a later `us_ssn`/`ipv4` pass: keep the fixed
+    /// placeholder unless the next input byte is an ASCII digit, where the
+    /// structured pass's preceding-byte check consults the digest's final hex
+    /// character and so needs the real digest for parity.
+    PlaceholderUnlessDigit { salt: &'a str },
+    /// Span-only rendering for keys tokens when Email is active and a later
+    /// structured `us_ssn`/`ipv4` pass needs exact email digests: render the
+    /// real digest when the next input byte is an ASCII digit or when the
+    /// token's digest can be consumed into an email local part.
+    PlaceholderUnlessDigitOrEmailLocalPart { salt: &'a str },
+    /// Record the edit without rendering output (the final active pass of a
+    /// span-only scan).
+    RecordOnly,
+}
+
+/// Whether an email local part can reach a token digest ending at `end`: the
+/// suffix from `end` is a run of email-local bytes (possibly empty) followed
+/// by `@`, so the email pass's backward local-part walk consumes the digest
+/// into its hashed match text.
+fn email_local_part_follows_token(
+    bytes: &[u8],
+    end: usize,
+    cached: &mut Option<(usize, bool)>,
+) -> bool {
+    // Token ends arrive in increasing order. Once one probe reaches a
+    // non-local byte, every later probe ending at or before that byte has the
+    // same answer; probes past it resume from their own end. The scanned
+    // ranges therefore cannot overlap, keeping a key run linear.
+    if let Some((stop, follows)) = cached
+        && end <= *stop
+    {
+        return *follows;
+    }
+    let found = bytes[end..].iter().position(|&b| !is_local_byte(b));
+    let stop = found.map_or(bytes.len(), |offset| end + offset);
+    let follows = found.is_some() && bytes[stop] == b'@';
+    *cached = Some((stop, follows));
+    follows
+}
+
+/// The token geometry one scanner hands the shared emitter.
+struct TokenEmission<'a> {
+    start: usize,
+    end: usize,
+    head: &'a str,
+    matched: &'a str,
+    verbatim_src: usize,
+    verbatim_len: usize,
+    kind: SpanKind,
+}
+
+/// The shared emitter/recorder state machine every PII pass drives: keep the
+/// untouched prefix cursor, create the output buffer only when a token is
+/// emitted, append the verbatim head and digest directly (never through an
+/// intermediate `String`), and record the token length without cloning it.
+struct PassEmitter<'r, 'a> {
+    emitted: usize,
+    out: Option<String>,
+    rec: Option<&'r mut PassRecord>,
+    render: TokenRender<'a>,
+    /// Last non-local suffix probe as `(stop, stopped_at_email_sign)`.
+    email_local_suffix: Option<(usize, bool)>,
+}
+
+impl<'r, 'a> PassEmitter<'r, 'a> {
+    fn new(rec: Option<&'r mut PassRecord>, render: TokenRender<'a>) -> Self {
+        Self {
+            emitted: 0,
+            out: None,
+            rec,
+            render,
+            email_local_suffix: None,
+        }
+    }
+
+    fn emitted(&self) -> usize {
+        self.emitted
+    }
+
+    fn skip_key(&mut self, family: KeyFamily) {
+        if let Some(rec) = self.rec.as_deref_mut() {
+            rec.skipped[family as usize] += 1;
+        }
+    }
+
+    fn emit(&mut self, text: &str, token: TokenEmission<'_>) {
+        let token_len = token.head.len() + 1 + TOKEN_HEX;
+        if let Some(rec) = self.rec.as_deref_mut() {
+            rec.edits.push(RecordedEdit {
+                start: token.start,
+                end: token.end,
+                token_len,
+                verbatim_src: token.verbatim_src,
+                verbatim_len: token.verbatim_len,
+            });
+            rec.kinds.push(token.kind);
+        }
+        if !matches!(self.render, TokenRender::RecordOnly) {
+            let buf = self
+                .out
+                .get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[self.emitted..token.start]);
+            buf.push_str(token.head);
+            buf.push('~');
+            match self.render {
+                TokenRender::Digest { salt } => write_token_digest(buf, salt, token.matched),
+                TokenRender::Placeholder => buf.extend(std::iter::repeat_n('0', TOKEN_HEX)),
+                TokenRender::PlaceholderUnlessDigit { salt } => {
+                    if text
+                        .as_bytes()
+                        .get(token.end)
+                        .is_some_and(u8::is_ascii_digit)
+                    {
+                        write_token_digest(buf, salt, token.matched);
+                    } else {
+                        buf.extend(std::iter::repeat_n('0', TOKEN_HEX));
+                    }
+                }
+                TokenRender::PlaceholderUnlessDigitOrEmailLocalPart { salt } => {
+                    let bytes = text.as_bytes();
+                    if bytes.get(token.end).is_some_and(u8::is_ascii_digit)
+                        || email_local_part_follows_token(
+                            bytes,
+                            token.end,
+                            &mut self.email_local_suffix,
+                        )
+                    {
+                        write_token_digest(buf, salt, token.matched);
+                    } else {
+                        buf.extend(std::iter::repeat_n('0', TOKEN_HEX));
+                    }
+                }
+                TokenRender::RecordOnly => {}
+            }
+        }
+        self.emitted = token.end;
+    }
+
+    fn finish<'t>(self, text: &'t str) -> Cow<'t, str> {
+        match self.out {
+            None => Cow::Borrowed(text),
+            Some(mut buf) => {
+                buf.push_str(&text[self.emitted..]);
+                Cow::Owned(buf)
+            }
+        }
+    }
 }
 
 /// The email pass: every leftmost match of the email pattern becomes
@@ -677,17 +912,15 @@ pub(crate) fn token_digest(salt: &str, matched: &str) -> String {
 /// run length after each candidate dot — the exact backtracking order
 /// of the regex (longest middle first), without its quadratic rescan.
 /// `Cow::Borrowed` when nothing matches.
-fn email_pass_impl<'a>(
+fn email_pass<'a>(
     text: &'a str,
-    salt: &str,
-    rec: Option<&mut PassRec>,
+    render: TokenRender<'_>,
+    rec: Option<&mut PassRecord>,
     mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
 ) -> Cow<'a, str> {
     let bytes = text.as_bytes();
     let mut pos = 0; // where the search for the next `@` resumes
-    let mut emitted = 0; // the prefix of `text` already pushed to `out`
-    let mut out: Option<String> = None;
-    let mut rec = rec;
+    let mut emitter = PassEmitter::new(rec, render);
     while let Some(rel) = memchr(b'@', &bytes[pos..]) {
         let at = pos + rel;
         // The local part: the maximal run of class bytes immediately
@@ -696,7 +929,7 @@ fn email_pass_impl<'a>(
         // would try every start position and fail on the same run; the
         // clip reproduces the leftmost surviving start.
         let mut local_start = at;
-        while local_start > emitted && is_local_byte(bytes[local_start - 1]) {
+        while local_start > emitter.emitted() && is_local_byte(bytes[local_start - 1]) {
             local_start -= 1;
         }
         if local_start == at {
@@ -745,33 +978,21 @@ fn email_pass_impl<'a>(
         // Emit: the untouched span up to the match, then the token. The
         // domain field is the match's own domain portion, verbatim.
         let matched = &text[local_start..end];
-        let domain = &text[at + 1..end];
-        let token = format!("@{domain}~{}", token_digest(salt, matched));
-        if let Some(r) = rec.as_deref_mut() {
-            // The verbatim head is `@domain` itself, mapping to the
-            // match's own tail `[at..end)`.
-            r.edits.push(PassEdit {
+        emitter.emit(
+            text,
+            TokenEmission {
                 start: local_start,
                 end,
-                token: token.clone(),
+                head: &text[at..end],
+                matched,
                 verbatim_src: at,
                 verbatim_len: end - at,
-            });
-            r.kinds.push(SpanKind::Email);
-        }
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[emitted..local_start]);
-        buf.push_str(&token);
-        emitted = end;
+                kind: SpanKind::Email,
+            },
+        );
         pos = end;
     }
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut buf) => {
-            buf.push_str(&text[emitted..]);
-            Cow::Owned(buf)
-        }
-    }
+    emitter.finish(text)
 }
 
 /// One maximal phone-class run, with the facts both phone grammars
@@ -1278,7 +1499,7 @@ const UUID_LEN: usize = 36;
 /// hex digit in either case, with no version or variant nibble check —
 /// the phone pass must treat a UUID-shaped identifier as opaque, not
 /// validate it. The byte-level parser is local because the `uuid` crate
-/// and `uuid_impl::parse_canonical` are gated on `feature = "full"`,
+/// and `uuid_impl::parse_canonical` are gated on `feature = "random"`,
 /// while this module compiles in the lean `redaction,utf16` WASM-safe
 /// graph (where `uuid_impl` does not exist at all).
 ///
@@ -1346,7 +1567,7 @@ fn is_canonical_uuid_byte(index: usize, b: u8) -> bool {
 /// treating its suffix as one would make the pass re-fire on its own
 /// output.
 ///
-/// `phone_pass_impl` calls this once per un-plussed run start, and only
+/// `phone_pass` calls this once per un-plussed run start, and only
 /// once [`may_hold_canonical_uuid`] has found the necessary hyphen rhythm.
 /// Its two necessary conditions keep the common miss to a byte load apiece:
 /// every byte inside a UUID is ASCII hex or `-`.
@@ -1361,7 +1582,7 @@ fn canonical_uuid_containing(text: &str, off: usize, min_start: usize) -> Option
     }
     // A UUID opening exactly at `off`. Tried first because `off` sitting
     // on the UUID's own first digit is the one covering case that does
-    // not need the backward walk — and because `phone_pass_impl` must
+    // not need the backward walk, and because `phone_pass` must
     // step over such a UUID BEFORE `scan_phone_run` cuts the run at its
     // first digit, which would otherwise return an empty run and spin.
     if cur.is_ascii_hexdigit()
@@ -1419,16 +1640,10 @@ fn canonical_uuid_containing(text: &str, off: usize, min_start: usize) -> Option
 /// neighbors stay out. Non-matching runs
 /// are spent whole — no partial match inside a longer run.
 /// `Cow::Borrowed` when nothing matches.
-fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> Cow<'a, str> {
-    phone_pass_filtered(text, salt, rec, None)
-}
-
-/// The phone pass with per-candidate exemptions. An exempt match is omitted
-/// without consuming its span, so a nested non-exempt match stays visible.
-fn phone_pass_filtered<'a>(
+fn phone_pass<'a>(
     text: &'a str,
-    salt: &str,
-    rec: Option<&mut PassRec>,
+    render: TokenRender<'_>,
+    rec: Option<&mut PassRecord>,
     mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
 ) -> Cow<'a, str> {
     let bytes = text.as_bytes();
@@ -1436,9 +1651,7 @@ fn phone_pass_filtered<'a>(
     // every probe below is dead where this is `false`.
     let may_hold_uuid = may_hold_canonical_uuid(bytes);
     let mut pos = 0;
-    let mut emitted = 0;
-    let mut out: Option<String> = None;
-    let mut rec = rec;
+    let mut emitter = PassEmitter::new(rec, render);
     while pos < bytes.len() {
         // A token span (`~` + 12 digest hex) is a breaker: runs never
         // start inside a digest, so step over the whole span. The bytes
@@ -1470,7 +1683,7 @@ fn phone_pass_filtered<'a>(
         // keeps phone-only strictly idempotent.
         if may_hold_uuid
             && !plussed
-            && let Some(end) = canonical_uuid_containing(text, run_start, emitted)
+            && let Some(end) = canonical_uuid_containing(text, run_start, emitter.emitted())
         {
             pos = end;
             continue;
@@ -1480,7 +1693,7 @@ fn phone_pass_filtered<'a>(
         // the direct arm above — otherwise the walk would return an empty run
         // and the pass would never advance. `pos` never sits before `emitted`,
         // which is what makes that arm run.
-        debug_assert!(run_start >= emitted);
+        debug_assert!(run_start >= emitter.emitted());
         let run = scan_phone_run(text, run_start, plussed, may_hold_uuid);
         let span = if plussed {
             if run.starts_with_digit && run.last_digit_char_idx >= 7 {
@@ -1532,21 +1745,18 @@ fn phone_pass_filtered<'a>(
                     if allow.as_deref_mut().is_some_and(|allow| allow(gs, ge)) {
                         continue;
                     }
-                    let token = format!("~{}", token_digest(salt, &text[gs..ge]));
-                    if let Some(r) = rec.as_deref_mut() {
-                        r.edits.push(PassEdit {
+                    emitter.emit(
+                        text,
+                        TokenEmission {
                             start: gs,
                             end: ge,
-                            token: token.clone(),
+                            head: "",
+                            matched: &text[gs..ge],
                             verbatim_src: gs,
                             verbatim_len: 0,
-                        });
-                        r.kinds.push(SpanKind::Phone);
-                    }
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                    buf.push_str(&text[emitted..gs]);
-                    buf.push_str(&token);
-                    emitted = ge;
+                            kind: SpanKind::Phone,
+                        },
+                    );
                 }
             }
             pos = run.run_end;
@@ -1578,7 +1788,7 @@ fn phone_pass_filtered<'a>(
         // prevent. The oracle's own rule (tests/reference.py
         // `_scrub_phone_token`): the prefix only when the match starts
         // with `+`.
-        let token = if plussed {
+        let head = if plussed {
             let mut prefix_end = start;
             for _ in 0..3 {
                 prefix_end += text[prefix_end..]
@@ -1587,45 +1797,29 @@ fn phone_pass_filtered<'a>(
                     .expect("plussed phone match holds at least nine chars")
                     .len_utf8();
             }
-            let head = prefix_end - start;
-            (
-                format!(
-                    "{}~{}",
-                    &text[start..prefix_end],
-                    token_digest(salt, matched)
-                ),
-                head,
-            )
+            &text[start..prefix_end]
         } else {
-            (format!("~{}", token_digest(salt, matched)), 0)
+            ""
         };
-        let (token, verbatim_len) = token;
-        if let Some(r) = rec.as_deref_mut() {
-            // The verbatim head is the dialling prefix the token kept:
-            // the `+`-led match's first three code points; a domestic
-            // token keeps nothing (`verbatim_len` 0, PEM's shape).
-            r.edits.push(PassEdit {
+        // The verbatim head is the dialling prefix the token kept: the
+        // `+`-led match's first three code points; a domestic token keeps
+        // nothing (`verbatim_len` 0, PEM's shape).
+        let verbatim_len = head.len();
+        emitter.emit(
+            text,
+            TokenEmission {
                 start,
                 end,
-                token: token.clone(),
+                head,
+                matched,
                 verbatim_src: start,
                 verbatim_len,
-            });
-            r.kinds.push(SpanKind::Phone);
-        }
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[emitted..start]);
-        buf.push_str(&token);
-        emitted = end;
+                kind: SpanKind::Phone,
+            },
+        );
         pos = end;
     }
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut buf) => {
-            buf.push_str(&text[emitted..]);
-            Cow::Owned(buf)
-        }
-    }
+    emitter.finish(text)
 }
 
 // --- The keys rule: the credential scanner (the extension past the
@@ -3391,7 +3585,7 @@ pub(crate) enum KeyLeftBoundary {
 
 impl KeyLeftBoundary {
     /// Whether a [`KEY_GRAMMARS`] row may match at this boundary — the one
-    /// table-grammar gate both scanner loops (`keys_pass_impl` and
+    /// table-grammar gate both scanner loops (`keys_pass` and
     /// `secret_impl::scan_secrets`) share: `Clean` admits every row,
     /// `Hyphen` only the rows whose head is an unambiguous vendor prefix,
     /// and `Blocked` none.
@@ -3412,7 +3606,7 @@ impl KeyLeftBoundary {
     }
 }
 
-/// Classify the left boundary at `pos` for both `pii_impl::keys_pass_impl`
+/// Classify the left boundary at `pos` for both `pii_impl::keys_pass`
 /// and `secret_impl::scan_secrets`.
 ///
 /// Keeping `b'-'` inside [`TAIL_CLASS`] preserves maximal tails and JWT
@@ -3450,18 +3644,35 @@ pub enum SpanKind {
     Structured(StructuredRule),
 }
 
-/// One substitution a recorded pass made, in the pass's OWN input
+impl SpanKind {
+    /// The report's `type` field: the static rule or family span name.
+    /// A `&'static str` so the Python binding carries names without an owned
+    /// `String` allocation per span.
+    pub const fn report_name(&self) -> &'static str {
+        match self {
+            SpanKind::Email => "contact_email",
+            SpanKind::Phone => "contact_phone",
+            SpanKind::Key(family) => family.report_name(),
+            SpanKind::Structured(rule) => rule.name(),
+        }
+    }
+}
+
+/// One substitution a pass can record, in the pass's OWN input
 /// coordinates: the replaced span, the token emitted, and the token's
 /// verbatim head — the token's `[0..verbatim_len)` maps affinely to
 /// `[verbatim_src..verbatim_src + verbatim_len)` (the bytes the token
 /// kept: a key's family prefix, a `+`-led phone token's dialling
 /// prefix, an email token's `@domain`), while the `~` + digest half has
-/// no preimage and collapses to the replaced span's end (see
-/// `map_back`). Tokens that keep nothing (PEM, and a domestic phone
-/// token whose head digits are the area code) carry `verbatim_len` 0;
-/// A later match can land inside a verbatim head (an email domain can
-/// spell a phone number or structured identifier), which is why that
-/// half needs affine mapping rather than collapsing to the source end.
+/// no preimage and collapses to the replaced span's end. Tokens that keep
+/// nothing (PEM, and a domestic phone token whose head digits are the area
+/// code) carry `verbatim_len` 0; a later match can land inside a verbatim
+/// head (an email domain can spell a phone number or structured
+/// identifier), which is why that half needs affine mapping rather than
+/// collapsing to the source end. The internal pipeline records the same
+/// provenance as `RecordedEdit` with the token length instead of a second
+/// token copy; this exported shape stays unchanged for Rust API
+/// compatibility.
 pub struct PassEdit {
     pub start: usize,
     pub end: usize,
@@ -3470,10 +3681,11 @@ pub struct PassEdit {
     pub verbatim_len: usize,
 }
 
-/// What a recorded pass hands the report: its substitutions (in
-/// pass-input coordinates) with their kinds, plus — keys pass only —
-/// the per-family SKIPPED counts (detected-but-unselected matches, in
-/// `ALL` order; zeros elsewhere).
+/// A recorded pass's substitutions (in pass-input coordinates) with their
+/// kinds, plus (keys pass only) the per-family SKIPPED counts
+/// (detected-but-unselected matches, in `ALL` order; zeros elsewhere).
+/// Exported for Rust API compatibility; the internal pipeline uses
+/// `PassRecord`.
 #[derive(Default)]
 pub struct PassRec {
     pub edits: Vec<PassEdit>,
@@ -3492,30 +3704,16 @@ pub struct PassRec {
 /// boundary permits (a `Hyphen` boundary drops every head that does not
 /// admit one). `Cow::Borrowed` when nothing matched (selected or not: a
 /// skipped span still passes its bytes through untouched).
-fn keys_pass_impl<'a>(
+fn keys_pass<'a>(
     text: &'a str,
-    salt: &str,
     mask: u32,
-    rec: Option<&mut PassRec>,
-) -> Cow<'a, str> {
-    keys_pass_filtered(text, salt, mask, rec, None)
-}
-
-/// The keys pass with a compiled redactor's exemption predicate. Exempt
-/// candidates are omitted without consuming their spans, so a nested
-/// non-exempt key remains visible to the report pipeline.
-fn keys_pass_filtered<'a>(
-    text: &'a str,
-    salt: &str,
-    mask: u32,
-    rec: Option<&mut PassRec>,
+    render: TokenRender<'_>,
+    rec: Option<&mut PassRecord>,
     mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
 ) -> Cow<'a, str> {
     let bytes = text.as_bytes();
     let mut pos = 0;
-    let mut emitted = 0;
-    let mut out: Option<String> = None;
-    let mut rec = rec;
+    let mut emitter = PassEmitter::new(rec, render);
     let mut pem_ends: Option<PemEndIndex> = None;
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -3577,9 +3775,7 @@ fn keys_pass_filtered<'a>(
             continue;
         };
         if mask & family.bit() == 0 {
-            if let Some(r) = rec.as_deref_mut() {
-                r.skipped[family as usize] += 1;
-            }
+            emitter.skip_key(family);
             pos = end; // spent whole, preserved verbatim
             continue;
         }
@@ -3596,30 +3792,21 @@ fn keys_pass_filtered<'a>(
         } else {
             &text[pos..pos + verbatim_len]
         };
-        let token = format!("{head}~{}", token_digest(salt, matched));
-        if let Some(r) = rec.as_deref_mut() {
-            r.edits.push(PassEdit {
+        emitter.emit(
+            text,
+            TokenEmission {
                 start: pos,
                 end,
-                token: token.clone(),
+                head,
+                matched,
                 verbatim_src: pos,
                 verbatim_len,
-            });
-            r.kinds.push(SpanKind::Key(family));
-        }
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[emitted..pos]);
-        buf.push_str(&token);
-        emitted = end;
+                kind: SpanKind::Key(family),
+            },
+        );
         pos = end;
     }
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut buf) => {
-            buf.push_str(&text[emitted..]);
-            Cow::Owned(buf)
-        }
-    }
+    emitter.finish(text)
 }
 
 // --- The structured rules: checksum- or structurally-validated
@@ -4295,22 +4482,11 @@ fn structured_match_at(
 /// tail as. Every scanner draws from a bounded window (the longest legal
 /// spelling is a 34-character grouped IBAN, 67 bytes), so the pass is
 /// O(n) even on separator floods. `Cow::Borrowed` when nothing fires.
-fn structured_pass_impl<'a>(
+fn structured_pass<'a>(
     text: &'a str,
-    salt: &str,
     rules: StructuredRules,
-    rec: Option<&mut PassRec>,
-) -> Cow<'a, str> {
-    structured_pass_filtered(text, salt, rules, rec, None)
-}
-
-/// The structured pass with per-candidate exemptions. An exempt match is
-/// omitted without consuming its span, so a nested non-exempt match stays visible.
-fn structured_pass_filtered<'a>(
-    text: &'a str,
-    salt: &str,
-    rules: StructuredRules,
-    rec: Option<&mut PassRec>,
+    render: TokenRender<'_>,
+    rec: Option<&mut PassRecord>,
     mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
 ) -> Cow<'a, str> {
     if rules.is_empty() {
@@ -4321,9 +4497,7 @@ fn structured_pass_filtered<'a>(
         || rules.contains(StructuredRule::Iban))
         && may_hold_canonical_uuid(bytes);
     let mut pos = 0;
-    let mut emitted = 0;
-    let mut out: Option<String> = None;
-    let mut rec = rec;
+    let mut emitter = PassEmitter::new(rec, render);
     while pos < bytes.len() {
         // A token's `~<12hex>` tail is DERIVED material, not input: step
         // over the whole span so no candidate can open inside it — a
@@ -4359,34 +4533,21 @@ fn structured_pass_filtered<'a>(
             pos += 1;
             continue;
         };
-        let token = format!(
-            "{}~{}",
-            rule.token_prefix(),
-            token_digest(salt, &text[pos..end])
-        );
-        if let Some(r) = rec.as_deref_mut() {
-            r.edits.push(PassEdit {
+        emitter.emit(
+            text,
+            TokenEmission {
                 start: pos,
                 end,
-                token: token.clone(),
+                head: rule.token_prefix(),
+                matched: &text[pos..end],
                 verbatim_src: pos,
                 verbatim_len: 0,
-            });
-            r.kinds.push(SpanKind::Structured(rule));
-        }
-        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        buf.push_str(&text[emitted..pos]);
-        buf.push_str(&token);
-        emitted = end;
+                kind: SpanKind::Structured(rule),
+            },
+        );
         pos = end;
     }
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut buf) => {
-            buf.push_str(&text[emitted..]);
-            Cow::Owned(buf)
-        }
-    }
+    emitter.finish(text)
 }
 
 /// Which rules a call applies. `scrub_pii` with no rule is the
@@ -4408,6 +4569,28 @@ pub struct PiiRules {
 }
 
 impl PiiRules {
+    /// The empty selection (`rules=[]`): no rule active, every key family
+    /// selected so a later `families=` assignment keeps its default domain.
+    pub const NONE: PiiRules = PiiRules {
+        email: false,
+        phone: false,
+        keys: false,
+        key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::NONE,
+    };
+
+    /// The union of two selections: every rule active in either is active in
+    /// the result, with duplicate names and caller order irrelevant.
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            email: self.email || other.email,
+            phone: self.phone || other.phone,
+            keys: self.keys || other.keys,
+            key_families: self.key_families | other.key_families,
+            structured: StructuredRules(self.structured.0 | other.structured.0),
+        }
+    }
+
     /// The default `rules=None`: the canonical pipeline — keys first,
     /// then email, then phone — over every key family this version
     /// knows, and NO structured rule: those are opt-in through
@@ -4504,34 +4687,67 @@ pub fn rules_from_name(name: &str) -> Option<PiiRules> {
     }
 }
 
-/// One pipeline stage's `Cow` fold: an inactive stage passes its input
-/// through untouched; an active stage over a `Borrowed` input runs on
-/// the borrow, and over an `Owned` intermediate folds back into it —
-/// fired, its own output; unfired, the intermediate itself. Neither
-/// branch copies, the zero-copy discipline the two-stage spelling paid
-/// for, kept whole as the pipeline grew to four stages. Generic over
-/// the pass so the keys stage can close over its family mask.
-fn fold_stage<'a, P>(mid: Cow<'a, str>, active: bool, mut pass: P, salt: &str) -> Cow<'a, str>
+/// One stage of the canonical PII pass pipeline: the single source of truth
+/// for execution order, keys → email → structured → phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiiPass {
+    Keys,
+    Email,
+    Structured,
+    Phone,
+}
+
+const PII_PIPELINE: [PiiPass; 4] = [
+    PiiPass::Keys,
+    PiiPass::Email,
+    PiiPass::Structured,
+    PiiPass::Phone,
+];
+
+const PII_PASS_COUNT: usize = PII_PIPELINE.len();
+
+impl PiiPass {
+    fn active(self, rules: PiiRules) -> bool {
+        match self {
+            Self::Keys => rules.keys,
+            Self::Email => rules.email,
+            Self::Structured => !rules.structured.is_empty(),
+            Self::Phone => rules.phone,
+        }
+    }
+}
+
+/// Run one canonical pipeline stage with the shared emitter/recorder core.
+fn run_pass<'a>(
+    pass: PiiPass,
+    text: &'a str,
+    rules: PiiRules,
+    render: TokenRender<'_>,
+    rec: Option<&mut PassRecord>,
+    allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
+) -> Cow<'a, str> {
+    match pass {
+        PiiPass::Keys => keys_pass(text, rules.key_families, render, rec, allow),
+        PiiPass::Email => email_pass(text, render, rec, allow),
+        PiiPass::Structured => structured_pass(text, rules.structured, render, rec, allow),
+        PiiPass::Phone => phone_pass(text, render, rec, allow),
+    }
+}
+
+/// One pipeline stage's `Cow` fold: an active stage over a `Borrowed` input
+/// runs on the borrow, and over an `Owned` intermediate folds back into it:
+/// fired, its own output; unfired, the intermediate itself. Neither branch
+/// copies.
+fn fold_stage<'a, P>(mid: Cow<'a, str>, mut pass: P) -> Cow<'a, str>
 where
-    P: for<'x, 'y> FnMut(&'x str, &'y str) -> Cow<'x, str>,
+    P: for<'x> FnMut(&'x str) -> Cow<'x, str>,
 {
     match mid {
-        Cow::Borrowed(t) => {
-            if active {
-                pass(t, salt)
-            } else {
-                Cow::Borrowed(t)
-            }
-        }
-        Cow::Owned(s) => {
-            if !active {
-                return Cow::Owned(s);
-            }
-            match pass(&s, salt) {
-                Cow::Borrowed(_) => Cow::Owned(s),
-                Cow::Owned(fin) => Cow::Owned(fin),
-            }
-        }
+        Cow::Borrowed(t) => pass(t),
+        Cow::Owned(s) => match pass(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(fin) => Cow::Owned(fin),
+        },
     }
 }
 
@@ -4554,32 +4770,16 @@ where
 /// identity path — exactly when no active rule matches (a skipped,
 /// unselected family still passes its bytes through untouched).
 pub fn scrub_pii<'a>(text: &'a str, rules: PiiRules, salt: &str) -> Cow<'a, str> {
-    let mask = rules.key_families;
-    let structured = rules.structured;
-    let after_keys = fold_stage(
-        Cow::Borrowed(text),
-        rules.keys,
-        |t, s| keys_pass_impl(t, s, mask, None),
-        salt,
-    );
-    let after_email = fold_stage(
-        after_keys,
-        rules.email,
-        |t, s| email_pass_impl(t, s, None, None),
-        salt,
-    );
-    let after_structured = fold_stage(
-        after_email,
-        !structured.is_empty(),
-        |t, s| structured_pass_impl(t, s, structured, None),
-        salt,
-    );
-    fold_stage(
-        after_structured,
-        rules.phone,
-        |t, s| phone_pass_impl(t, s, None),
-        salt,
-    )
+    let mut mid = Cow::Borrowed(text);
+    for pass in PII_PIPELINE {
+        if !pass.active(rules) {
+            continue;
+        }
+        mid = fold_stage(mid, |t| {
+            run_pass(pass, t, rules, TokenRender::Digest { salt }, None, None)
+        });
+    }
+    mid
 }
 
 /// Scrub `text` under an input cap and a fail-closed overflow policy, the
@@ -4620,23 +4820,23 @@ pub fn scrub_pii_with_limit<'a>(
 /// The offset-map cursor: a monotone sweep over one pass's edits for a stream
 /// of spans with NON-DECREASING start positions. Each pass emits its spans
 /// left-to-right, and every map is monotone, so every mapping stream in the
-/// report qualifies — one sweep per pass, O(edits + spans) total instead of
-/// O(edits × spans). [`Self::map_span`] advances the cursor only to `start`
-/// and maps `end` through a `Copy`, so same-start multi-end probes (such as
-/// credit-card length checks) remain exact even when an earlier pass edited
-/// bytes between `start` and `end`.
+/// report or the span-only scan qualifies: one sweep per pass, O(edits +
+/// spans) total instead of O(edits × spans). [`Self::map_span`] advances the
+/// cursor only to `start` and maps `end` through a `Copy`, so same-start
+/// multi-end probes (such as credit-card length checks) remain exact even
+/// when an earlier pass edited bytes between `start` and `end`.
 #[derive(Clone, Copy)]
-struct BackMap<'e> {
-    edits: &'e [PassEdit],
+struct EditMap<'e> {
+    edits: &'e [RecordedEdit],
     idx: usize,
     delta: isize,
     #[cfg(debug_assertions)]
     last_start: usize,
 }
 
-impl<'e> BackMap<'e> {
-    fn new(edits: &'e [PassEdit]) -> Self {
-        BackMap {
+impl<'e> EditMap<'e> {
+    fn new(edits: &'e [RecordedEdit]) -> Self {
+        EditMap {
             edits,
             idx: 0,
             delta: 0,
@@ -4652,7 +4852,7 @@ impl<'e> BackMap<'e> {
             if pos < new_start {
                 break; // before this edit: copied material, identity by delta
             }
-            let new_end = new_start + e.token.len();
+            let new_end = new_start + e.token_len;
             if pos < new_end {
                 let off = pos - new_start;
                 return if off <= e.verbatim_len {
@@ -4661,7 +4861,7 @@ impl<'e> BackMap<'e> {
                     e.end
                 };
             }
-            self.delta += e.token.len() as isize - (e.end - e.start) as isize;
+            self.delta += e.token_len as isize - (e.end - e.start) as isize;
             self.idx += 1;
         }
         (pos as isize - self.delta) as usize
@@ -4686,28 +4886,42 @@ impl<'e> BackMap<'e> {
     }
 }
 
-/// Up to three preceding passes' [`BackMap`] cursors, ordered newest to oldest.
-#[derive(Clone, Copy)]
+/// The report-assembly cursor over one pass's edits; the span-only scan uses
+/// the shared [`EditMap`] directly and never constructs report back maps.
+struct BackMap<'e> {
+    cursor: EditMap<'e>,
+}
+
+impl<'e> BackMap<'e> {
+    fn new(edits: &'e [RecordedEdit]) -> Self {
+        Self {
+            cursor: EditMap::new(edits),
+        }
+    }
+
+    fn map_span(&mut self, start: usize, end: usize) -> (usize, usize) {
+        self.cursor.map_span(start, end)
+    }
+}
+
+/// The report's chain of preceding-pass [`BackMap`] cursors, ordered newest
+/// to oldest. Its length follows the passes the pipeline actually ran.
 struct BackMapChain<'e> {
-    maps: [BackMap<'e>; 3],
-    len: usize,
+    maps: Vec<BackMap<'e>>,
 }
 
 impl<'e> BackMapChain<'e> {
-    fn new(passes_newest_first: &[&'e [PassEdit]]) -> Self {
-        debug_assert!(passes_newest_first.len() <= 3);
-        let mut maps = [BackMap::new(&[]); 3];
-        for (slot, edits) in maps.iter_mut().zip(passes_newest_first.iter()) {
-            *slot = BackMap::new(edits);
-        }
+    fn new(passes_newest_first: &[&'e [RecordedEdit]]) -> Self {
         Self {
-            maps,
-            len: passes_newest_first.len(),
+            maps: passes_newest_first
+                .iter()
+                .map(|edits| BackMap::new(edits))
+                .collect(),
         }
     }
 
     fn map_span(&mut self, mut start: usize, mut end: usize) -> (usize, usize) {
-        for map in &mut self.maps[..self.len] {
+        for map in &mut self.maps {
             (start, end) = map.map_span(start, end);
         }
         (start, end)
@@ -4718,8 +4932,34 @@ impl<'e> BackMapChain<'e> {
 /// call. Test-only (the unit pins below exercise the arithmetic
 /// directly); the report sweeps each pass once via `BackMap`.
 #[cfg(test)]
-fn map_back(edits: &[PassEdit], pos: usize) -> usize {
-    BackMap::new(edits).map(pos)
+fn map_back(edits: &[RecordedEdit], pos: usize) -> usize {
+    BackMap::new(edits).map_span(pos, pos).0
+}
+
+/// Build one offset cursor per preceding pass that recorded edits, in
+/// pipeline order (oldest to newest), so `iter_mut().rev()` maps newest-first.
+fn prior_edit_maps<'e>(records: &'e [PassRecord]) -> ([EditMap<'e>; PII_PASS_COUNT], usize) {
+    let mut maps = [EditMap::new(&[]); PII_PASS_COUNT];
+    let mut count = 0;
+    for record in records {
+        if record.edits.is_empty() {
+            continue;
+        }
+        maps[count] = EditMap::new(&record.edits);
+        count += 1;
+    }
+    (maps, count)
+}
+
+/// Map a span backward through a chronological slice of preceding-pass
+/// cursors, newest pass first.
+fn map_span_through(maps: &mut [EditMap<'_>], start: usize, end: usize) -> (usize, usize) {
+    let mut mapped_start = start;
+    let mut mapped_end = end;
+    for map in maps.iter_mut().rev() {
+        (mapped_start, mapped_end) = map.map_span(mapped_start, mapped_end);
+    }
+    (mapped_start, mapped_end)
 }
 
 /// One redaction span, INPUT byte coordinates (the binding renders
@@ -4748,41 +4988,32 @@ pub struct ScrubReport {
     pub spans: Vec<ReportSpan>,
 }
 
-/// Merge the four already start-ordered pass streams in linear time.
-/// Iterating the heads in pass order preserves the old stable sort's
-/// keys < email < structured < phone order when starts tie.
-fn merge_report_passes(spans: Vec<ReportSpan>, lengths: [usize; 4]) -> Vec<ReportSpan> {
-    debug_assert_eq!(lengths.iter().sum::<usize>(), spans.len());
-    let mut ends = [0usize; 4];
-    let mut next = 0usize;
-    for (end, length) in ends.iter_mut().zip(lengths) {
-        next += length;
-        *end = next;
-    }
-    let mut cursors = [0, ends[0], ends[1], ends[2]];
-    let mut slots: Vec<Option<ReportSpan>> = spans.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(slots.len());
-    for _ in 0..slots.len() {
+/// Merge already start-ordered pass streams in linear time. Iterating the
+/// heads in pass order preserves the stable pipeline order when starts tie.
+fn merge_start_ordered<T>(passes: Vec<Vec<T>>, start_of: impl Fn(&T) -> usize) -> Vec<T> {
+    let total: usize = passes.iter().map(Vec::len).sum();
+    let mut iterators: Vec<std::iter::Peekable<std::vec::IntoIter<T>>> = passes
+        .into_iter()
+        .map(|pass| pass.into_iter().peekable())
+        .collect();
+    let mut out = Vec::with_capacity(total);
+    for _ in 0..total {
         let mut winner: Option<(usize, usize)> = None;
-        for pass in 0..4 {
-            if cursors[pass] == ends[pass] {
+        for (index, iter) in iterators.iter_mut().enumerate() {
+            let Some(item) = iter.peek() else {
                 continue;
-            }
-            let start = slots[cursors[pass]]
-                .as_ref()
-                .expect("each report slot is merged once")
-                .start;
+            };
+            let start = start_of(item);
             if winner.is_none_or(|(best_start, _)| start < best_start) {
-                winner = Some((start, pass));
+                winner = Some((start, index));
             }
         }
-        let (_, pass) = winner.expect("a non-empty merge has a remaining pass");
+        let (_, index) = winner.expect("a non-empty merge has a remaining pass");
         out.push(
-            slots[cursors[pass]]
-                .take()
-                .expect("each report slot is merged once"),
+            iterators[index]
+                .next()
+                .expect("the winning pass has a remaining item"),
         );
-        cursors[pass] += 1;
     }
     out
 }
@@ -4793,74 +5024,7 @@ fn merge_report_passes(spans: Vec<ReportSpan>, lengths: [usize; 4]) -> Vec<Repor
 #[derive(Default)]
 struct FilteredPass {
     spans: Vec<ReportSpan>,
-    applied: Vec<PassEdit>,
-    skipped: [usize; KEY_FAMILY_COUNT],
-}
-
-/// Map one recorded pass's applied edits back to original input coordinates.
-fn filter_recorded_pass(rec: PassRec, mut map: BackMapChain<'_>) -> FilteredPass {
-    let mut spans = Vec::with_capacity(rec.edits.len());
-    for (edit, kind) in rec.edits.iter().zip(rec.kinds) {
-        let (start, end) = map.map_span(edit.start, edit.end);
-        spans.push(ReportSpan { kind, start, end });
-    }
-    FilteredPass {
-        spans,
-        applied: rec.edits,
-        skipped: rec.skipped,
-    }
-}
-
-/// Run one PII pass, mapping each candidate to the original input before
-/// deciding whether it is exempt. The pass and report sweeps start from
-/// independent copies of `prior_map`: an internal exemption check must not
-/// advance the report's sweep. The standalone report disables
-/// `exempt_during_pass`, preserving the original unfiltered scanners and
-/// their single report mapping.
-fn filtered_report_pass<'a, P, A>(
-    mid: Cow<'a, str>,
-    active: bool,
-    exempt_during_pass: bool,
-    mut pass: P,
-    salt: &str,
-    prior_map: BackMapChain<'_>,
-    pass_allow: &mut A,
-) -> (Cow<'a, str>, FilteredPass)
-where
-    P: for<'x, 'y> FnMut(
-        &'x str,
-        &'y str,
-        Option<&mut PassRec>,
-        Option<&mut dyn FnMut(usize, usize) -> bool>,
-    ) -> Cow<'x, str>,
-    A: FnMut(usize, usize) -> bool,
-{
-    if !active {
-        return (mid, FilteredPass::default());
-    }
-    let mut rec = PassRec::default();
-    let owned_out = {
-        let text = mid.as_ref();
-        let produced = if exempt_during_pass {
-            let mut pass_map = prior_map;
-            let mut mapped_allow = |start, end| {
-                let (start, end) = pass_map.map_span(start, end);
-                pass_allow(start, end)
-            };
-            pass(text, salt, Some(&mut rec), Some(&mut mapped_allow))
-        } else {
-            pass(text, salt, Some(&mut rec), None)
-        };
-        match produced {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(out) => Some(out),
-        }
-    };
-    let out = match owned_out {
-        Some(out) => Cow::Owned(out),
-        None => mid,
-    };
-    (out, filter_recorded_pass(rec, prior_map))
+    applied: Vec<RecordedEdit>,
 }
 
 /// The shared report pipeline. `allow` reads each candidate in ORIGINAL
@@ -4875,79 +5039,195 @@ fn scrub_pii_report_filtered(
     exempt_during_pass: bool,
     mut allow: impl FnMut(usize, usize) -> bool,
 ) -> ScrubReport {
-    let mask = rules.key_families;
-    let structured = rules.structured;
-    let (after_keys, krec) = filtered_report_pass(
-        Cow::Borrowed(text),
-        rules.keys,
-        exempt_during_pass,
-        |t, s, rec, allow| keys_pass_filtered(t, s, mask, rec, allow),
-        salt,
-        BackMapChain::new(&[]),
-        &mut allow,
-    );
-    let (after_email, erec) = filtered_report_pass(
-        after_keys,
-        rules.email,
-        exempt_during_pass,
-        |t, s, rec, allow| email_pass_impl(t, s, rec, allow),
-        salt,
-        BackMapChain::new(&[&krec.applied]),
-        &mut allow,
-    );
-    let (after_structured, srec) = filtered_report_pass(
-        after_email,
-        !structured.is_empty(),
-        exempt_during_pass,
-        |t, s, rec, allow| structured_pass_filtered(t, s, structured, rec, allow),
-        salt,
-        BackMapChain::new(&[&erec.applied, &krec.applied]),
-        &mut allow,
-    );
-    let (final_text, prec) = filtered_report_pass(
-        after_structured,
-        rules.phone,
-        exempt_during_pass,
-        |t, s, rec, allow| phone_pass_filtered(t, s, rec, allow),
-        salt,
-        BackMapChain::new(&[&srec.applied, &erec.applied, &krec.applied]),
-        &mut allow,
-    );
-    let final_text = final_text.into_owned();
+    let mut mid = Cow::Borrowed(text);
+    let mut filtered: Vec<FilteredPass> = Vec::new();
+    let mut skipped_counts = [0usize; KEY_FAMILY_COUNT];
+    for pass in PII_PIPELINE {
+        if !pass.active(rules) {
+            continue;
+        }
+        let (produced_owned, spans, applied, skipped) = {
+            let prior_edits: Vec<&[RecordedEdit]> = filtered
+                .iter()
+                .rev()
+                .map(|recorded| recorded.applied.as_slice())
+                .collect();
+            let mut rec = PassRecord::default();
+            let produced_owned = {
+                let source = mid.as_ref();
+                let produced = if exempt_during_pass {
+                    let mut pass_map = BackMapChain::new(&prior_edits);
+                    let mut mapped_allow = |start: usize, end: usize| {
+                        let (start, end) = pass_map.map_span(start, end);
+                        allow(start, end)
+                    };
+                    run_pass(
+                        pass,
+                        source,
+                        rules,
+                        TokenRender::Digest { salt },
+                        Some(&mut rec),
+                        Some(&mut mapped_allow),
+                    )
+                } else {
+                    run_pass(
+                        pass,
+                        source,
+                        rules,
+                        TokenRender::Digest { salt },
+                        Some(&mut rec),
+                        None,
+                    )
+                };
+                match produced {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(out) => Some(out),
+                }
+            };
+            let mut span_map = BackMapChain::new(&prior_edits);
+            let mut spans = Vec::with_capacity(rec.edits.len());
+            for (edit, kind) in rec.edits.iter().zip(rec.kinds) {
+                let (start, end) = span_map.map_span(edit.start, edit.end);
+                spans.push(ReportSpan { kind, start, end });
+            }
+            (produced_owned, spans, rec.edits, rec.skipped)
+        };
+        if let Some(out) = produced_owned {
+            mid = Cow::Owned(out);
+        }
+        if matches!(pass, PiiPass::Keys) {
+            skipped_counts = skipped;
+        }
+        filtered.push(FilteredPass { spans, applied });
+    }
+    let final_text = mid.into_owned();
 
+    let mut email_count = 0usize;
+    let mut phone_count = 0usize;
     let mut key_counts = [0usize; KEY_FAMILY_COUNT];
-    for span in &krec.spans {
-        if let SpanKind::Key(f) = span.kind {
-            key_counts[f as usize] += 1;
-        }
-    }
     let mut structured_counts = [0usize; STRUCTURED_RULE_COUNT];
-    for span in &srec.spans {
-        if let SpanKind::Structured(r) = span.kind {
-            structured_counts[r as usize] += 1;
+    for pass in &filtered {
+        for span in &pass.spans {
+            match span.kind {
+                SpanKind::Email => email_count += 1,
+                SpanKind::Phone => phone_count += 1,
+                SpanKind::Key(family) => key_counts[family as usize] += 1,
+                SpanKind::Structured(rule) => structured_counts[rule as usize] += 1,
+            }
         }
     }
-    let lengths = [
-        krec.spans.len(),
-        erec.spans.len(),
-        srec.spans.len(),
-        prec.spans.len(),
-    ];
-    let mut spans = Vec::with_capacity(lengths.iter().sum());
-    spans.extend(krec.spans);
-    spans.extend(erec.spans);
-    spans.extend(srec.spans);
-    spans.extend(prec.spans);
-    let spans = merge_report_passes(spans, lengths);
+    let pass_spans: Vec<Vec<ReportSpan>> = filtered.into_iter().map(|pass| pass.spans).collect();
+    let spans = merge_start_ordered(pass_spans, |span| span.start);
     ScrubReport {
         text: final_text,
-        email_count: lengths[1],
-        phone_count: lengths[3],
+        email_count,
+        phone_count,
         key_counts,
         structured_counts,
-        skipped_counts: krec.skipped,
+        skipped_counts,
         spans,
     }
+}
+
+/// The span-only PII scan: run the canonical pass pipeline and return every
+/// redaction span in ORIGINAL byte coordinates, without rendering report
+/// text, assembling counts or [`ReportSpan`]s, constructing report back maps,
+/// or computing ordinary SHA-256 digests. A non-final active pass that matches
+/// renders only the masked breaker geometry (verbatim head + `~` + 12 hex
+/// placeholders) so later passes see identical token boundaries, except where
+/// a later pass consults the real digest: a token directly followed by an
+/// ASCII digit when a later active structured pass includes `us_ssn` or
+/// `ipv4`, and keys-pass tokens whose digest can become an email local part
+/// when Email is active beside such a structured pass. Those checks consult
+/// the preceding byte or hash the email-local-part match text, so those
+/// tokens render the real salted digest to stay identical to the report path.
+/// The final active pass records spans without rendering output at all. The
+/// optional predicate receives each candidate in original coordinates and has
+/// the same exempt-in-pass semantics as the report path.
+pub(crate) fn scrub_pii_spans(
+    text: &str,
+    rules: PiiRules,
+    salt: &str,
+    mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
+) -> Vec<(usize, usize)> {
+    let mut records: [PassRecord; PII_PASS_COUNT] = std::array::from_fn(|_| PassRecord::default());
+    let mut pass_spans: [Vec<(usize, usize)>; PII_PASS_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut mid = Cow::Borrowed(text);
+    for (index, pass) in PII_PIPELINE.into_iter().enumerate() {
+        if !pass.active(rules) {
+            continue;
+        }
+        let later_active = PII_PIPELINE[index + 1..]
+            .iter()
+            .any(|later| later.active(rules));
+        let later_boundary_structured = PII_PIPELINE[index + 1..].iter().any(|later| {
+            *later == PiiPass::Structured
+                && (rules.structured.contains(StructuredRule::UsSsn)
+                    || rules.structured.contains(StructuredRule::Ipv4))
+        });
+        let render = if !later_active {
+            TokenRender::RecordOnly
+        } else if later_boundary_structured {
+            if pass == PiiPass::Keys && rules.email {
+                TokenRender::PlaceholderUnlessDigitOrEmailLocalPart { salt }
+            } else {
+                TokenRender::PlaceholderUnlessDigit { salt }
+            }
+        } else {
+            TokenRender::Placeholder
+        };
+        let produced_owned = {
+            let (prior, current) = records.split_at_mut(index);
+            let rec = &mut current[0];
+            let (mut allow_maps, allow_count) = prior_edit_maps(prior);
+            let source = mid.as_ref();
+            let produced = if let Some(allow_fn) = allow.as_deref_mut() {
+                let mut mapped_allow = |start: usize, end: usize| {
+                    let (start, end) = map_span_through(&mut allow_maps[..allow_count], start, end);
+                    allow_fn(start, end)
+                };
+                run_pass(
+                    pass,
+                    source,
+                    rules,
+                    render,
+                    Some(rec),
+                    Some(&mut mapped_allow),
+                )
+            } else {
+                run_pass(pass, source, rules, render, Some(rec), None)
+            };
+            match produced {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(out) => Some(out),
+            }
+        };
+        if let Some(out) = produced_owned {
+            mid = Cow::Owned(out);
+        }
+        if records[index].edits.is_empty() {
+            continue;
+        }
+        let (mut maps, map_count) = prior_edit_maps(&records[..index]);
+        let mut mapped = Vec::with_capacity(records[index].edits.len());
+        for edit in &records[index].edits {
+            let (start, end) = map_span_through(&mut maps[..map_count], edit.start, edit.end);
+            mapped.push((start, end));
+        }
+        pass_spans[index] = mapped;
+    }
+    let mut nonempty = pass_spans.into_iter().filter(|spans| !spans.is_empty());
+    let Some(first) = nonempty.next() else {
+        return Vec::new();
+    };
+    let rest: Vec<Vec<(usize, usize)>> = nonempty.collect();
+    if rest.is_empty() {
+        return first;
+    }
+    let mut groups = Vec::with_capacity(rest.len() + 1);
+    groups.push(first);
+    groups.extend(rest);
+    merge_start_ordered(groups, |span| span.0)
 }
 
 /// Scrub `text` exactly as `scrub_pii` would for the same arguments,
@@ -4961,21 +5241,6 @@ fn scrub_pii_report_filtered(
 /// matching) family counts in `skipped_counts` and leaves no span.
 pub fn scrub_pii_report(text: &str, rules: PiiRules, salt: &str) -> ScrubReport {
     scrub_pii_report_filtered(text, rules, salt, false, |_, _| false)
-}
-
-/// [`scrub_pii_report`] with a compiled redactor's exemption predicate.
-///
-/// The predicate receives each candidate's span in ORIGINAL input coordinates
-/// and decides whether its substitution applies. Exempt candidates are omitted
-/// from the returned spans and counts, and cannot consume text a nested or
-/// later, non-exempt rule needs.
-pub(crate) fn scrub_pii_report_with_allowlist(
-    text: &str,
-    rules: PiiRules,
-    salt: &str,
-    allow: impl FnMut(usize, usize) -> bool,
-) -> ScrubReport {
-    scrub_pii_report_filtered(text, rules, salt, true, allow)
 }
 
 /// Scrub `text` exactly as [`scrub_pii`] would for the same arguments,
@@ -5152,10 +5417,11 @@ mod tests {
             key_families: KEY_FAMILY_MASK_ALL,
             structured: StructuredRules::NONE,
         };
-        let report = scrub_pii_report_with_allowlist(
+        let report = scrub_pii_report_filtered(
             "415-555-2671 212-555-0199",
             phone,
             "",
+            true,
             |start, end| (start, end) == (0, 12),
         );
         assert_eq!(
@@ -5184,7 +5450,7 @@ mod tests {
             key_families: KEY_FAMILY_MASK_ALL,
             structured: StructuredRules::NONE,
         };
-        let report = scrub_pii_report_with_allowlist(text, rules, "", |start, end| {
+        let report = scrub_pii_report_filtered(text, rules, "", true, |start, end| {
             (start, end) == (exempt_start, exempt_end)
         });
 
@@ -7121,7 +7387,14 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             assert_eq!(f.name(), KEY_FAMILY_NAMES[i]);
             assert_eq!(f.bit(), 1u32 << i);
             assert_eq!(*f as usize, i);
+            assert_eq!(KeyFamily::from_name(KEY_FAMILY_NAMES[i]), Some(*f));
+            assert_eq!(
+                KeyFamily::mask_from_name(KEY_FAMILY_NAMES[i]),
+                Some(1u32 << i)
+            );
         }
+        assert_eq!(KeyFamily::from_name("not_a_family"), None);
+        assert_eq!(KeyFamily::mask_from_name("not_a_family"), None);
         assert_eq!(KEY_FAMILY_MASK_ALL, (1u32 << 23) - 1);
     }
 
@@ -7322,32 +7595,42 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
-    fn pem_end_cursor_advances_once_per_candidate() {
-        // The state machine the amortization leans on, pinned
-        // structurally: a monotone sweep of same-label BEGINs leaves the
-        // cursor on the last answer, having advanced one candidate at a
-        // time and never moved backward. This does NOT prove the
-        // asymptote — no wall-clock cell can see a log factor here (the
-        // binary-search version ran a 20k-block same-label flood in
-        // 1.05-1.20x the control's per-byte time, so a timing cell would
-        // pass on it), and a `#[cfg(test)]` probe counter in the hot
-        // path was rejected as instrumentation. What it does pin: one
-        // cursor advance per candidate, and the bucket order the
-        // advance leans on (the END sweep's own debug_assert).
-        const UNUSABLE: usize = 4;
-        const BLOCKS: usize = 3;
+    fn same_label_pem_flood_matches_each_block_after_unmatched_ends() {
+        // A monotone sweep of same-label BEGINs over earlier unmatched ENDs
+        // still finds each block's own end, both through the shared cursor
+        // walk and through the public scrub entry point.
+        const UNUSABLE: usize = 20_000;
+        const BLOCKS: usize = 20_000;
         let block = pem_block("K");
         let flood = "-----END K PRIVATE KEY-----\n".repeat(UNUSABLE);
-        let text = format!("{flood}{block}{block}{block}");
+        let text = format!("{flood}{}", block.repeat(BLOCKS));
         let bytes = text.as_bytes();
         let mut index = None;
         let mut pos = flood.len();
-        let mut matched = 0;
+        let mut ends = Vec::new();
         while let Some(end) = pem_match_at(bytes, pos, &mut index, false) {
+            ends.push(end);
             pos = end;
-            matched += 1;
+            let bucket = index
+                .as_ref()
+                .expect("a matched block builds the index")
+                .buckets
+                .get(b"K".as_slice())
+                .expect("every parsed END is bucketed by its words");
+            let expected_cursor = if ends.len() == 1 {
+                UNUSABLE
+            } else {
+                UNUSABLE + ends.len() - 1
+            };
+            assert_eq!(
+                bucket.cursor, expected_cursor,
+                "cursor must advance one candidate per block after skipping the flood"
+            );
         }
-        assert_eq!(matched, BLOCKS);
+        let expected_ends: Vec<usize> = (1..=BLOCKS)
+            .map(|count| flood.len() + count * block.len())
+            .collect();
+        assert_eq!(ends, expected_ends);
         let bucket = index
             .as_ref()
             .expect("a matched block builds the index")
@@ -7355,10 +7638,12 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             .get(b"K".as_slice())
             .expect("every parsed END is bucketed by its words");
         assert_eq!(bucket.pairs.len(), UNUSABLE + BLOCKS);
-        // Six advances for seven candidates: the cursor stops ON the
-        // answer it returned, so the last candidate is the one it sits
-        // at rather than one it passed.
         assert_eq!(bucket.cursor, UNUSABLE + BLOCKS - 1);
+        let expected = format!(
+            "{flood}{}",
+            format!("PEM~{}", digest("", &block)).repeat(BLOCKS)
+        );
+        assert_eq!(scrub(&text, keys_only(), ""), expected);
     }
 
     #[test]
@@ -7468,10 +7753,10 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // `~` slot ate the head through its last byte); strictly past
         // the head the `~`+hex collapses to the replaced end; the
         // material after shifts by the delta.
-        let edits = vec![PassEdit {
+        let edits = vec![RecordedEdit {
             start: 0,
             end: 51,
-            token: format!("sk-~{}", "a".repeat(12)),
+            token_len: 16,
             verbatim_src: 0,
             verbatim_len: 3,
         }];
@@ -7489,10 +7774,10 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // An earlier pass replaced original [5..10) (5 bytes) with a 13-byte
         // token (delta = +8), so in the pass output bytes [0..5) map 1:1,
         // [5..18) are the token, and [18..) shift by -8 back to [10..).
-        let edits = vec![PassEdit {
+        let edits = vec![RecordedEdit {
             start: 5,
             end: 10,
-            token: "tok~012345678".to_owned(),
+            token_len: 13,
             verbatim_src: 5,
             verbatim_len: 0,
         }];
@@ -7508,10 +7793,10 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // pass 2 shrank [20..26) (6 bytes) to 3 bytes (delta = -3), so pass-2
         // output positions 20..23 are the token and 23.. map to pass-1 26..
         // (and original 18..).
-        let pass2_edits = vec![PassEdit {
+        let pass2_edits = vec![RecordedEdit {
             start: 20,
             end: 26,
-            token: "x~0".to_owned(),
+            token_len: 3,
             verbatim_src: 20,
             verbatim_len: 0,
         }];
@@ -7525,7 +7810,12 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     fn email_pass_in_pass_exemption_preserves_borrowed_output_and_nested_emails() {
         let text = "alice@example.com";
         let mut allow = |start, end| &text[start..end] == "alice@example.com";
-        let out = email_pass_impl(text, "", None, Some(&mut allow));
+        let out = email_pass(
+            text,
+            TokenRender::Digest { salt: "" },
+            None,
+            Some(&mut allow),
+        );
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(out, text);
 
@@ -7533,9 +7823,14 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // tail, so an email formed from the domain and a following `@` stays
         // visible and monotonic.
         let chained = "alice@example.com@other.org";
-        let mut rec = PassRec::default();
+        let mut rec = PassRecord::default();
         let mut allow_first = |start, end| &chained[start..end] == "alice@example.com";
-        let out = email_pass_impl(chained, "", Some(&mut rec), Some(&mut allow_first));
+        let out = email_pass(
+            chained,
+            TokenRender::Digest { salt: "" },
+            Some(&mut rec),
+            Some(&mut allow_first),
+        );
         assert!(out.starts_with("alice@@other.org~"), "{out}");
         assert_eq!(rec.edits.len(), 1);
         assert_eq!((rec.edits[0].start, rec.edits[0].end), (6, chained.len()));
@@ -7543,45 +7838,51 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
 
     #[test]
     fn the_report_merge_preserves_pass_order_at_equal_starts() {
-        let spans = vec![
-            ReportSpan {
-                kind: SpanKind::Key(KeyFamily::OpenAi),
-                start: 4,
-                end: 6,
-            },
-            ReportSpan {
-                kind: SpanKind::Key(KeyFamily::OpenAi),
-                start: 8,
-                end: 9,
-            },
-            ReportSpan {
-                kind: SpanKind::Email,
-                start: 4,
-                end: 7,
-            },
-            ReportSpan {
-                kind: SpanKind::Email,
-                start: 9,
-                end: 10,
-            },
-            ReportSpan {
+        let passes = vec![
+            vec![
+                ReportSpan {
+                    kind: SpanKind::Key(KeyFamily::OpenAi),
+                    start: 4,
+                    end: 6,
+                },
+                ReportSpan {
+                    kind: SpanKind::Key(KeyFamily::OpenAi),
+                    start: 8,
+                    end: 9,
+                },
+            ],
+            vec![
+                ReportSpan {
+                    kind: SpanKind::Email,
+                    start: 4,
+                    end: 7,
+                },
+                ReportSpan {
+                    kind: SpanKind::Email,
+                    start: 9,
+                    end: 10,
+                },
+            ],
+            vec![ReportSpan {
                 kind: SpanKind::Structured(StructuredRule::CreditCard),
                 start: 4,
                 end: 5,
-            },
-            ReportSpan {
-                kind: SpanKind::Phone,
-                start: 4,
-                end: 8,
-            },
-            ReportSpan {
-                kind: SpanKind::Phone,
-                start: 10,
-                end: 11,
-            },
+            }],
+            vec![
+                ReportSpan {
+                    kind: SpanKind::Phone,
+                    start: 4,
+                    end: 8,
+                },
+                ReportSpan {
+                    kind: SpanKind::Phone,
+                    start: 10,
+                    end: 11,
+                },
+            ],
         ];
 
-        let merged = merge_report_passes(spans, [2, 2, 1, 2]);
+        let merged = merge_start_ordered(passes, |span| span.start);
         assert_eq!(
             merged.iter().map(|span| span.start).collect::<Vec<_>>(),
             [4, 4, 4, 4, 8, 9, 10]
@@ -7632,6 +7933,117 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             (phone_start, phone_start + 12)
         );
         assert_eq!(&text[phone_start..phone_start + 12], "415-555-2671");
+    }
+
+    #[test]
+    fn span_only_scan_matches_report_spans_across_selections_and_allowlists() {
+        let fixtures = [
+            "mail a@b.co call 415-555-2671 key AKIAABCDEFGHIJKLMNOP card 4111111111111111",
+            "key AKIAABCDEFGHIJKLMNOP keep@example.com tail@example.co 415-555-2671",
+            "415-555-2671 415-555-2672 a@b.co key AKIAABCDEFGHIJKLMNOP",
+        ];
+        let selections = [
+            ("default", PiiRules::BOTH),
+            ("structured", PiiRules::STRUCTURED),
+            ("all", PiiRules::ALL),
+            (
+                "email",
+                rules_from_name("contact_email").expect("a known PII rule"),
+            ),
+            (
+                "phone",
+                rules_from_name("contact_phone").expect("a known PII rule"),
+            ),
+            (
+                "keys",
+                rules_from_name("api_keys").expect("a known PII rule"),
+            ),
+        ];
+        for (name, rules) in selections {
+            for text in fixtures {
+                let expected: Vec<(usize, usize)> = scrub_pii_report(text, rules, "salt")
+                    .spans
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+                assert_eq!(
+                    scrub_pii_spans(text, rules, "salt", None),
+                    expected,
+                    "{name} without allowlist on {text:?}"
+                );
+
+                let expected_allow: Vec<(usize, usize)> =
+                    scrub_pii_report_filtered(text, rules, "salt", true, |start, end| {
+                        &text[start..end] == "keep@example.com"
+                    })
+                    .spans
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+                let mut allow = |start: usize, end: usize| &text[start..end] == "keep@example.com";
+                assert_eq!(
+                    scrub_pii_spans(text, rules, "salt", Some(&mut allow)),
+                    expected_allow,
+                    "{name} with allowlist on {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn span_only_scan_matches_report_on_a_seeded_mixed_corpus() {
+        let fragments = [
+            "AKIAABCDEFGHIJKLMNOP",
+            "sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+            "a@b.co",
+            "user5@example.com",
+            "keep@example.com",
+            "@example.com",
+            "123-45-6789",
+            "192.168.0.1",
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "GB82WEST12345698765432",
+            "415-555-2671",
+            "+1 415-555-2671",
+            "deadbeef-cafe-babe-4111-111111111111",
+            "0123456789abcdef",
+            "0",
+            "1",
+            "-",
+            ".",
+            " ",
+            "  ",
+            "~",
+            "@",
+            "_",
+            "plain",
+            "\u{200b}",
+        ];
+        let mut state = 0x4d59_5df4_d0f3_3173u64;
+        for case in 0..2_000usize {
+            let mut text = String::new();
+            for _ in 0..=case % 7 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(fragments[(state % fragments.len() as u64) as usize]);
+            }
+            for rules in [PiiRules::ALL, PiiRules::BOTH, PiiRules::STRUCTURED] {
+                for salt in ["", "custom-salt"] {
+                    let expected: Vec<(usize, usize)> = scrub_pii_report(&text, rules, salt)
+                        .spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect();
+                    assert_eq!(
+                        scrub_pii_spans(&text, rules, salt, None),
+                        expected,
+                        "case {case}, salt {salt:?}, text {text:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -8041,7 +8453,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             // Luhn-valid card that would redact without canonical-UUID step-over.
             "deadbeef-cafe-babe-4111-111111111111",
             // 12-digit non-card whose `002a` prefix never bridges in
-            // `credit_card_match_at`: `structured_pass_impl`'s pass-level
+            // `credit_card_match_at`: `structured_pass`'s pass-level
             // canonical-UUID skip keeps the UUID's trailing 16-zero run
             // (`0000-000000000000`) from firing.
             "4111-1111-1111 002a0000-0000-0000-0000-000000000000",
@@ -8412,6 +8824,15 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 "{name} is in no preset"
             );
         }
+        let merged = |names: &[&str]| {
+            names.iter().fold(PiiRules::NONE, |rules, name| {
+                rules.merge(rules_from_name(name).expect("a known PII rule"))
+            })
+        };
+        assert_eq!(merged(&PII_RULES_DEFAULT_NAMES), PiiRules::BOTH);
+        assert_eq!(merged(&PII_RULES_STRUCTURED_NAMES), PiiRules::STRUCTURED);
+        assert_eq!(merged(&PII_RULES_ALL_NAMES), PiiRules::ALL);
+        assert_eq!(rules_from_name("not_a_rule"), None);
     }
 
     #[test]
@@ -8814,6 +9235,19 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 matches!(scrub_pii(&non_match, keys_only, ""), Cow::Borrowed(_)),
                 "unexpected JWT match on {non_match:?}"
             );
+        }
+    }
+
+    #[test]
+    fn report_span_names_match_the_static_report_contract() {
+        assert_eq!(SpanKind::Email.report_name(), "contact_email");
+        assert_eq!(SpanKind::Phone.report_name(), "contact_phone");
+        for (family, name) in KeyFamily::ALL.iter().zip(KEY_FAMILY_NAMES) {
+            assert_eq!(family.report_name(), format!("api_keys:{}", family.name()));
+            assert_eq!(family.report_name(), format!("api_keys:{name}"));
+        }
+        for rule in StructuredRule::ALL {
+            assert_eq!(SpanKind::Structured(rule).report_name(), rule.name());
         }
     }
 }

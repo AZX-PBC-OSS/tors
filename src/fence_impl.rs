@@ -27,7 +27,7 @@ use std::borrow::Cow;
 
 use memchr::memchr;
 
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::{char_count, is_py_whitespace};
 
 /// One fenced code block: `language` is the info string's first
 /// whitespace-delimited word (`None` if the info string is empty or
@@ -84,7 +84,7 @@ fn lines(text: &str) -> Vec<Line<'_>> {
             None => (bytes.len(), bytes.len(), false),
         };
         let content = &text[byte_start..byte_content_end];
-        let char_content_end = char_start + content.chars().count();
+        let char_content_end = char_start + char_count(content);
         let char_line_end = if has_newline {
             char_content_end + 1
         } else {
@@ -207,13 +207,23 @@ fn strip_indent(line: &str, indent: usize) -> &str {
     &line[byte_offset..]
 }
 
+/// The result of splitting a document for fence scanning: every block in
+/// document order plus the input's codepoint length, which the line split
+/// already computed and callers need for unterminated spans and whole-input
+/// checks.
+struct ScannedDocument {
+    blocks: Vec<CodeBlock>,
+    total_chars: usize,
+}
+
 /// The fenced-code-block scan behind [`extract_code_blocks`]: collects
 /// every block (unfiltered); the `lang` filter is applied by the caller so
 /// this core has one job.
-fn scan(text: &str) -> Vec<CodeBlock> {
+fn scan(text: &str) -> ScannedDocument {
     #[cfg(test)]
     scan_seam::bump_scan_calls();
     let physical = lines(text);
+    let total_chars = physical.last().map_or(0, |line| line.char_line_end);
     let mut blocks = Vec::new();
     let mut i = 0usize;
     while i < physical.len() {
@@ -241,7 +251,7 @@ fn scan(text: &str) -> Vec<CodeBlock> {
         }
         let end = match closing {
             Some(close_idx) => physical[close_idx].char_line_end,
-            None => text.chars().count(),
+            None => total_chars,
         };
         // The raw content span: from the first byte after the opening fence
         // line's terminator (or the degenerate no-content-lines position,
@@ -253,7 +263,7 @@ fn scan(text: &str) -> Vec<CodeBlock> {
             .map_or(physical[i].char_line_end, |line| line.char_start);
         let code_end = match closing {
             Some(close_idx) => physical[close_idx].char_start,
-            None => text.chars().count(),
+            None => total_chars,
         };
         blocks.push(CodeBlock {
             language: open.language.map(str::to_owned),
@@ -268,7 +278,10 @@ fn scan(text: &str) -> Vec<CodeBlock> {
             None => physical.len(),
         };
     }
-    blocks
+    ScannedDocument {
+        blocks,
+        total_chars,
+    }
 }
 
 /// `tors.extract_code_blocks`'s core: every fenced code block in `text`, in
@@ -278,7 +291,7 @@ fn scan(text: &str) -> Vec<CodeBlock> {
 /// typo). See the module docs for the scope this hand-rolled sub-grammar
 /// does not cover (indented code blocks, tab-expanded indents).
 pub fn extract_code_blocks(text: &str, lang: Option<&str>) -> Vec<CodeBlock> {
-    let blocks = scan(text);
+    let blocks = scan(text).blocks;
     match lang {
         None => blocks,
         Some(want) => blocks
@@ -310,10 +323,11 @@ pub fn strip_code_fences(text: &str) -> Cow<'_, str> {
     if !trimmed_starts_with_fence_opener(trimmed) {
         return Cow::Borrowed(text);
     }
-    let mut blocks = scan(trimmed);
-    if let [block] = blocks.as_mut_slice()
+    let mut scanned = scan(trimmed);
+    let total_chars = scanned.total_chars;
+    if let [block] = scanned.blocks.as_mut_slice()
         && block.start == 0
-        && block.end == trimmed.chars().count()
+        && block.end == total_chars
     {
         return Cow::Owned(std::mem::take(&mut block.code));
     }
@@ -384,10 +398,9 @@ pub fn unwrap_code_fence(text: &str) -> Option<&str> {
 /// non-empty lines is computed and stripped from every line that starts
 /// with it. Returns `Cow::Borrowed(text)` only when the transform is a true
 /// no-op (no whitespace-only line to normalize and nothing to strip), the
-/// crate's `Cow` identity convention, checked by a final `out == text`
-/// comparison rather than short-circuited, so it is exact by construction
-/// rather than by a separate no-op detector that could drift from the
-/// transform itself.
+/// crate's `Cow` identity convention, decided from the same margin pass
+/// that drives the transform so the identity path never allocates a line
+/// buffer or copies the full text.
 ///
 /// **Version note**: `textwrap.dedent` was rewritten in CPython 3.14
 /// (gh-131792), and the rewrite changed observable behavior, not just
@@ -396,11 +409,11 @@ pub fn unwrap_code_fence(text: &str) -> Option<&str> {
 /// whitespace character (`\v`, `\f`, a non-breaking space, ...) was never
 /// recognized as blank and its (zero-length, since `[ \t]` doesn't match
 /// it) leading run collapsed the common margin to nothing. 3.14 tests
-/// blankness with `str.strip()`, which is Unicode-whitespace-aware, and
-/// computes the margin from a plain string common-prefix rather than a
-/// `[ \t]*`-anchored regex, so the leading run it credits toward the
-/// margin is any Unicode whitespace, not just space/tab. Following this
-/// crate's `b64_decode`-style convention for cross-version stdlib parity
+/// blankness with Python's Unicode-aware whitespace predicate and computes
+/// the margin from a plain string common-prefix rather than a
+/// `[ \t]*`-anchored regex, but still credits only space/tab toward that
+/// margin. Other whitespace at a line's start remains ordinary content.
+/// Following this crate's `b64_decode`-style convention for cross-version stdlib parity
 /// (see `src/b64_impl.rs`'s module doc), tors ships the fixed, 3.14
 /// behavior unconditionally on every Python version it supports (3.12+);
 /// callers on an older interpreter will see `tors.dedent` diverge from
@@ -408,68 +421,63 @@ pub fn unwrap_code_fence(text: &str) -> Option<&str> {
 /// whitespace-only lines. Ordinary indentation (space/tab, by far the
 /// common case) is unaffected either way.
 pub fn dedent(text: &str) -> Cow<'_, str> {
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    // Step 1: whitespace-only lines (>=1 char, all Unicode-whitespace)
-    // normalize to "": matches `str.strip()`'s truthiness test, not the
-    // old `[ \t]+` regex (see the version note above).
-    let normalized: Vec<&str> = raw_lines
-        .iter()
-        .map(|&line| {
-            if !line.is_empty() && line.chars().all(is_py_whitespace) {
-                ""
-            } else {
-                line
-            }
-        })
-        .collect();
-    // Step 2: the leading [ \t] run of every line that has a non-whitespace
-    // char (i.e. every non-empty line post-normalization) contributes to
-    // the margin: exactly space and tab, the CPython 3.14 stdlib's own
-    // margin set (measured: every other whitespace char, VT through
-    // ideographic space, leaves a leading run untouched on the running
-    // stdlib; only the step-1 line normalization uses the full isspace
-    // set).
+    // One pass computes whether any whitespace-only line needs normalizing
+    // and the common [ \t] margin of every non-empty normalized line.
+    // The transform is the identity exactly when normalization changed no
+    // line and the margin is empty.
     let mut margin: Option<&str> = None;
-    for &line in &normalized {
+    let mut normalized_changed = false;
+    for line in text.split('\n') {
+        if !line.is_empty() && line.chars().all(is_py_whitespace) {
+            normalized_changed = true;
+            continue;
+        }
         if line.is_empty() {
             continue;
         }
-        let lead_len: usize = line
-            .chars()
-            .take_while(|&c| matches!(c, ' ' | '\t'))
+        // The margin set is space and tab only, so byte length equals
+        // character count for the leading run.
+        let lead = line
+            .as_bytes()
+            .iter()
+            .take_while(|&&b| b == b' ' || b == b'\t')
             .count();
-        let lead_byte: usize = line.chars().take(lead_len).map(char::len_utf8).sum();
-        let indent = &line[..lead_byte];
+        let indent = &line[..lead];
         margin = Some(match margin {
             None => indent,
             Some(m) if indent.starts_with(m) => m,
             Some(m) if m.starts_with(indent) => indent,
             Some(m) => {
                 let common = m
-                    .chars()
-                    .zip(indent.chars())
+                    .bytes()
+                    .zip(indent.bytes())
                     .take_while(|(x, y)| x == y)
                     .count();
-                let common_bytes: usize = m.chars().take(common).map(char::len_utf8).sum();
-                &m[..common_bytes]
+                &m[..common]
             }
         });
     }
     let margin = margin.unwrap_or("");
-    let out = if margin.is_empty() {
-        normalized.join("\n")
-    } else {
-        normalized
-            .iter()
-            .map(|&line| line.strip_prefix(margin).unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    if out == text {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(out)
+    if !normalized_changed && margin.is_empty() {
+        return Cow::Borrowed(text);
     }
+
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        // When the first pass saw no whitespace-only line, no second-pass
+        // line can normalize to empty, so the check is skipped.
+        let normalized =
+            if normalized_changed && !line.is_empty() && line.chars().all(is_py_whitespace) {
+                ""
+            } else {
+                line
+            };
+        out.push_str(normalized.strip_prefix(margin).unwrap_or(normalized));
+    }
+    Cow::Owned(out)
 }
 
 /// The test-only counting seam behind the opener-gate pins: how many times
@@ -547,6 +555,20 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].code, "fn main() {}\n");
         assert_eq!(got[0].end, text.chars().count());
+    }
+
+    #[test]
+    fn unterminated_fence_spans_are_exact_on_multibyte_text() {
+        let text = "```é😀\n中😀\n";
+        let got = extract_code_blocks(text, None);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].language.as_deref(), Some("é😀"));
+        assert_eq!(got[0].code, "中😀\n");
+        assert_eq!(
+            (got[0].start, got[0].end, got[0].code_start, got[0].code_end),
+            (0, 9, 6, 9)
+        );
+        assert_eq!(strip_code_fences(text), "中😀");
     }
 
     #[test]
@@ -645,6 +667,16 @@ mod tests {
     #[test]
     fn dedent_no_common_margin_is_identity_shaped() {
         assert!(matches!(dedent("a\n  b\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn dedent_borrows_exact_identities_and_owns_real_changes() {
+        for text in ["", "\n\n", "alpha\nbeta\n", "a\n  b\n"] {
+            assert!(matches!(dedent(text), Cow::Borrowed(_)), "{text:?}");
+        }
+        for text in ["  a\n  b\n", "a\n  \nb\n", "a\n\x0b\nb\n"] {
+            assert!(matches!(dedent(text), Cow::Owned(_)), "{text:?}");
+        }
     }
 
     #[test]
@@ -820,8 +852,8 @@ mod tests {
             "```",
         ] {
             let trimmed = text.trim();
-            let blocks = scan(trimmed);
-            for block in &blocks {
+            let scanned = scan(trimmed);
+            for block in &scanned.blocks {
                 assert!(block.code_start <= block.code_end);
                 assert!(block.start <= block.code_start);
                 assert!(block.code_end <= block.end);
@@ -836,9 +868,9 @@ mod tests {
     /// reference for the zero-alloc byte-offset rewrite.
     fn unwrap_oracle(text: &str) -> Option<String> {
         let trimmed = text.trim();
-        let mut blocks = scan(trimmed);
+        let scanned = scan(trimmed);
         let total_chars = trimmed.chars().count();
-        if let [block] = blocks.as_mut_slice()
+        if let [block] = scanned.blocks.as_slice()
             && block.start == 0
             && block.end == total_chars
         {
@@ -965,7 +997,11 @@ mod tests {
             );
             if got.is_some() {
                 unwrapped += 1;
-            } else if scan(doc.trim()).first().is_some_and(|b| b.start == 0) {
+            } else if scan(doc.trim())
+                .blocks
+                .first()
+                .is_some_and(|b| b.start == 0)
+            {
                 // The first line parsed as an opener, so the unwrap walked
                 // the body and rejected it on a mid-input closer.
                 opened_then_rejected += 1;

@@ -18,9 +18,10 @@ use pdf_oxide::object::{Object, ObjectRef};
 
 use crate::pdf_impl::{PdfError, RenderFrame};
 use crate::pdf_object_graph::{
-    GraphCache, MAX_GRAPH_NODES, PageIndex, ResolvedObject, TraversalBudget,
+    GraphCache, MAX_GRAPH_NODES, PageIndex, ResolvedObject, TraversalBudget, TraversalContext,
     decode_pdf_text_string, resolve_indirect, resolve_indirect_owned,
-    resolve_ref_with_visited_and_chain, resolve_unique_ref_owned_and_chain,
+    resolve_indirect_with_terminal_ref, resolve_shared_reference,
+    resolve_unique_ref_owned_and_chain,
 };
 
 /// The kind of an AcroForm terminal field.
@@ -130,7 +131,9 @@ struct PendingField {
     /// Shared across pending children; deep-cloning a composite `/V` per
     /// child would let a wide inherited value bypass the budgets.
     inherited_v: Option<Arc<Object>>,
-    parent_name: Option<String>,
+    /// Shared across child pushes; cloning the composite ancestor name per
+    /// child would multiply transient text work across a wide field tree.
+    parent_name: Option<Arc<str>>,
     depth: usize,
 }
 
@@ -255,7 +258,7 @@ pub(crate) fn extract_form_fields(
     }
     let mut stack: Vec<PendingField> = roots.into_iter().rev().collect();
     let mut fields: Vec<RawField> = Vec::new();
-    let mut appearance_smallest_on_state: HashMap<AppearanceStatesKey, Option<String>> =
+    let mut appearance_smallest_on_state: HashMap<AppearanceStatesKey, Option<Arc<str>>> =
         HashMap::new();
 
     while let Some(pending) = stack.pop() {
@@ -277,6 +280,7 @@ pub(crate) fn extract_form_fields(
             },
             None => None,
         };
+        let has_local_title = local_title.is_some();
         let full_name = compose_name(parent_name, local_title, &mut budget)?;
 
         let local_ft = match resolved_key(doc, &dict, "FT", &mut budget, &mut cache)? {
@@ -330,18 +334,10 @@ pub(crate) fn extract_form_fields(
         let local_v = dict.remove("V");
         let has_local_v = local_v.is_some();
         let effective_v = match local_v {
-            Some(Object::Reference(reference)) => {
-                let mut seen = HashSet::new();
-                let resolved = resolve_ref_with_visited_and_chain(
-                    doc,
-                    reference,
-                    &mut budget,
-                    &mut cache,
-                    &mut seen,
-                )?
-                .map(|(object, _)| object);
-                Some(resolved.unwrap_or_else(|| Arc::new(Object::Null)))
-            }
+            Some(Object::Reference(reference)) => Some(
+                resolve_shared_reference(doc, reference, &mut budget, &mut cache)?
+                    .unwrap_or_else(|| Arc::new(Object::Null)),
+            ),
             Some(Object::Null) => Some(Arc::new(Object::Null)),
             Some(other) => Some(Arc::new(other)),
             None => inherited_v,
@@ -360,6 +356,7 @@ pub(crate) fn extract_form_fields(
                         &mut budget,
                         &mut cache,
                         &mut visited_kids,
+                        TraversalContext::OBJECT_GRAPH,
                     )? {
                         Some((Object::Array(kids), chain)) => {
                             if kids.is_empty() {
@@ -413,20 +410,13 @@ pub(crate) fn extract_form_fields(
                             dict: node.dict,
                         });
                     } else {
-                        let child_parent_name = match &full_name {
-                            Some(name) => {
-                                budget.charge_text_bytes(name.len())?;
-                                Some(name.clone())
-                            }
-                            None => None,
-                        };
                         field_kids.push(PendingField {
                             dict: node.dict,
                             identities: node.identities,
                             inherited_ft: effective_ft.as_ref().map(Arc::clone),
                             inherited_ff: Some(effective_ff),
                             inherited_v: effective_v.as_ref().map(Arc::clone),
-                            parent_name: child_parent_name,
+                            parent_name: full_name.as_ref().map(Arc::clone),
                             depth: depth.saturating_add(1),
                         });
                     }
@@ -493,7 +483,7 @@ pub(crate) fn extract_form_fields(
                 &mut cache,
             )?;
             fields.push(RawField {
-                name: full_name,
+                name: emit_field_name(full_name, has_local_title, &mut budget)?,
                 field_type,
                 value,
                 tooltip,
@@ -512,23 +502,43 @@ pub(crate) fn extract_form_fields(
 }
 
 fn compose_name(
-    parent: Option<String>,
+    parent: Option<Arc<str>>,
     local: Option<String>,
     budget: &mut TraversalBudget,
-) -> Result<Option<String>, PdfError> {
+) -> Result<Option<Arc<str>>, PdfError> {
     match (parent, local) {
         (Some(parent), Some(local)) => {
+            // The decoded local title was already charged; charge only the
+            // copied ancestor prefix and separator that this join adds.
             budget.charge_text_bytes(parent.len() + 1)?;
             let mut full = String::with_capacity(parent.len() + 1 + local.len());
             full.push_str(&parent);
             full.push('.');
             full.push_str(&local);
-            Ok(Some(full))
+            Ok(Some(Arc::from(full)))
         }
-        (None, Some(local)) => Ok(Some(local)),
+        (None, Some(local)) => Ok(Some(Arc::from(local))),
         (Some(parent), None) => Ok(Some(parent)),
         (None, None) => Ok(None),
     }
+}
+
+/// Materialize an emitted field name as an owned string. A freshly composed
+/// name was already charged as it was decoded and joined; an inherited name is
+/// charged on each emission so wide fan-out cannot bypass `MAX_TEXT_BYTES`,
+/// while non-emitting containers pay nothing for sharing it.
+fn emit_field_name(
+    name: Option<Arc<str>>,
+    has_local_title: bool,
+    budget: &mut TraversalBudget,
+) -> Result<Option<String>, PdfError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    if !has_local_title {
+        budget.charge_text_bytes(name.len())?;
+    }
+    Ok(Some(name.to_string()))
 }
 
 fn resolved_key<'a>(
@@ -558,8 +568,14 @@ fn resolve_field_node(
 ) -> Result<Option<ResolvedFieldNode>, PdfError> {
     match object {
         Object::Reference(reference) => {
-            let Some((resolved, identities)) =
-                resolve_unique_ref_owned_and_chain(doc, reference, budget, cache, visited)?
+            let Some((resolved, identities)) = resolve_unique_ref_owned_and_chain(
+                doc,
+                reference,
+                budget,
+                cache,
+                visited,
+                TraversalContext::OBJECT_GRAPH,
+            )?
             else {
                 return Ok(None);
             };
@@ -723,33 +739,13 @@ enum AppearanceStatesKey {
     InlineInApRef(ObjectRef),
 }
 
-fn resolve_indirect_with_terminal_ref<'a>(
-    doc: &PdfDocument,
-    object: &'a Object,
-    budget: &mut TraversalBudget,
-    cache: &mut GraphCache,
-) -> Result<Option<(ResolvedObject<'a>, Option<ObjectRef>)>, PdfError> {
-    match object {
-        Object::Reference(reference) => {
-            let mut seen = HashSet::new();
-            Ok(
-                resolve_ref_with_visited_and_chain(doc, *reference, budget, cache, &mut seen)?.map(
-                    |(resolved, chain)| (ResolvedObject::Shared(resolved), chain.last().copied()),
-                ),
-            )
-        }
-        Object::Null => Ok(None),
-        other => Ok(Some((ResolvedObject::Borrowed(other), None))),
-    }
-}
-
 fn process_widget(
     doc: &PdfDocument,
     dict: &HashMap<String, Object>,
     identities: Vec<ObjectRef>,
     budget: &mut TraversalBudget,
     cache: &mut GraphCache,
-    appearance_smallest_on_state: &mut HashMap<AppearanceStatesKey, Option<String>>,
+    appearance_smallest_on_state: &mut HashMap<AppearanceStatesKey, Option<Arc<str>>>,
 ) -> Result<RawWidget, PdfError> {
     let appearance_state = match resolved_key(doc, dict, "AS", budget, cache)? {
         Some(resolved) => match &*resolved {
@@ -837,7 +833,7 @@ fn derive_on_state(
     active_as: Option<&str>,
     budget: &mut TraversalBudget,
     cache: &mut GraphCache,
-    appearance_smallest_on_state: &mut HashMap<AppearanceStatesKey, Option<String>>,
+    appearance_smallest_on_state: &mut HashMap<AppearanceStatesKey, Option<Arc<str>>>,
 ) -> Result<Option<String>, PdfError> {
     let Some(ap_entry) = dict.get("AP") else {
         return Ok(None);
@@ -901,7 +897,7 @@ fn derive_on_state(
     if let Some(key) = memo_key
         && appearance_smallest_on_state.len() < MAX_GRAPH_NODES
     {
-        appearance_smallest_on_state.insert(key, result.clone());
+        appearance_smallest_on_state.insert(key, result.as_deref().map(Arc::from));
     }
     Ok(result)
 }
@@ -1383,6 +1379,154 @@ mod tests {
         let err = extract(pdf).unwrap_err();
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
         assert!(err.to_string().contains("text budget"), "{err}");
+    }
+
+    #[test]
+    fn shared_ancestor_name_fan_out_does_not_charge_transient_clones() {
+        let cap = crate::pdf_object_graph::MAX_TEXT_BYTES;
+        // New accounting charges the ancestor title once plus each child's
+        // joined prefix and local title (~10 MiB); re-charging the ancestor
+        // string on every child push would exceed the 16 MiB budget.
+        let parent_len = cap / 8;
+        let parent_name = "p".repeat(parent_len);
+        let mut fields = vec![
+            format!("<< /T ({parent_name}) /FT /Tx /Kids [6 0 R 7 0 R 8 0 R 9 0 R] >>")
+                .into_bytes(),
+        ];
+        for local in ["a", "b", "c", "d"] {
+            fields.push(format!("<< /T ({local}) >>").into_bytes());
+        }
+        let pdf = one_page_form_with_roots(fields, &[0], Vec::new(), default_page());
+        let extracted = extract(pdf).unwrap();
+
+        assert_eq!(extracted.len(), 4);
+        for (field, local) in extracted.iter().zip(["a", "b", "c", "d"]) {
+            let name = field
+                .name
+                .as_deref()
+                .expect("child inherits the field name");
+            assert_eq!(name.len(), parent_len + 2);
+            assert!(name.starts_with(&parent_name));
+            assert!(name.ends_with(&format!(".{local}")));
+            assert_eq!(field.field_type, FormFieldType::Text);
+            assert_eq!(field.value, FormFieldValue::None);
+        }
+    }
+
+    #[test]
+    fn emitted_field_names_enforce_exact_text_budget_cap_and_cap_plus_one() {
+        let cap = crate::pdf_object_graph::MAX_TEXT_BYTES;
+
+        let at_cap = format!("<< /T ({}) /FT /Tx >>", "n".repeat(cap));
+        let fields = extract(one_page_form(
+            vec![at_cap.into_bytes()],
+            Vec::new(),
+            default_page(),
+        ))
+        .unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(
+            fields[0].name.as_deref().map(str::len),
+            Some(cap),
+            "a field name at the decoded text cap is emitted"
+        );
+
+        let over_cap = format!("<< /T ({}) /FT /Tx >>", "n".repeat(cap + 1));
+        let err = extract(one_page_form(
+            vec![over_cap.into_bytes()],
+            Vec::new(),
+            default_page(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(err.to_string().contains("text budget"), "{err}");
+
+        // An inherited name is charged for each emitted field that owns a copy
+        // of it: two halves fill the budget, one byte more fails closed.
+        let half = cap / 2;
+        let inherited_cap = format!("<< /T ({}) /FT /Tx /Kids [6 0 R] >>", "p".repeat(half));
+        let inherited = extract(one_page_form_with_roots(
+            vec![inherited_cap.into_bytes(), b"<< /FT /Tx >>".to_vec()],
+            &[0],
+            Vec::new(),
+            default_page(),
+        ))
+        .unwrap();
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].name.as_deref().map(str::len), Some(half));
+
+        let over_inherited = format!("<< /T ({}) /FT /Tx /Kids [6 0 R] >>", "p".repeat(half + 1));
+        let err = extract(one_page_form_with_roots(
+            vec![over_inherited.into_bytes(), b"<< /FT /Tx >>".to_vec()],
+            &[0],
+            Vec::new(),
+            default_page(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(err.to_string().contains("text budget"), "{err}");
+    }
+
+    #[test]
+    fn active_appearance_state_charges_both_widget_strings_against_text_budget() {
+        let cap = crate::pdf_object_graph::MAX_TEXT_BYTES;
+        let widget = |value_len: usize| {
+            format!(
+                "<< /FT /Tx /V <EFBBBF{}> /Rect [0 0 10 10] /P 3 0 R /AS /Yes \
+                 /AP << /N << /Yes 1 >> >> >>",
+                "61".repeat(value_len)
+            )
+            .into_bytes()
+        };
+        // `/AS` emits both `appearance_state` and `on_state` ("Yes" twice),
+        // so the value has exactly six bytes of room.
+        let fields = extract(one_page_form(
+            vec![widget(cap - 6)],
+            Vec::new(),
+            default_page(),
+        ))
+        .unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].widgets.len(), 1);
+        assert_eq!(
+            fields[0].widgets[0].appearance_state.as_deref(),
+            Some("Yes")
+        );
+        assert_eq!(fields[0].widgets[0].on_state.as_deref(), Some("Yes"));
+        assert_eq!(fields[0].value, FormFieldValue::Text("a".repeat(cap - 6)));
+
+        let err = extract(one_page_form(
+            vec![widget(cap - 5)],
+            Vec::new(),
+            default_page(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(err.to_string().contains("text budget"), "{err}");
+    }
+
+    #[test]
+    fn shared_indirect_appearance_states_emit_fallback_state_per_widget() {
+        let pdf = one_page_form_with_roots(
+            vec![
+                b"<< /T (f) /FT /Btn /Kids [6 0 R 7 0 R] >>".to_vec(),
+                b"<< /AS /Off /AP 8 0 R >>".to_vec(),
+                b"<< /AS /Off /AP 8 0 R >>".to_vec(),
+            ],
+            &[0],
+            vec![
+                b"<< /N 9 0 R >>".to_vec(),
+                b"<< /Off 1 0 R /Beta 2 0 R /Alpha 3 0 R >>".to_vec(),
+            ],
+            default_page(),
+        );
+        let fields = extract(pdf).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].widgets.len(), 2);
+        for widget in &fields[0].widgets {
+            assert_eq!(widget.appearance_state.as_deref(), Some("Off"));
+            assert_eq!(widget.on_state.as_deref(), Some("Alpha"));
+        }
     }
 
     #[test]

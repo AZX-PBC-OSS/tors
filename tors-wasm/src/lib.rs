@@ -107,10 +107,14 @@ pub fn log_rules_all_json() -> Result<String, String> {
     js(core::log_rules_all_json())
 }
 
-/// Forward to [`core::scrub_log_text`].
+/// Forward to `core::parity_tables_json`.
+///
+/// Internal parity hook, not part of the package's typed surface: the JavaScript
+/// suite reaches it through the compiled module directly and compares every
+/// published preset, salt tag, and closed vocabulary against it.
 #[wasm_bindgen]
-pub fn scrub_log_text(text: &str, rules_json: Option<String>) -> Result<String, String> {
-    js(core::scrub_log_text(text, rules_json.as_deref()))
+pub fn parity_tables_json() -> Result<String, String> {
+    js(core::parity_tables_json())
 }
 
 /// Forward to [`core::scrub_log_text_with_limit`], extracting `max_input_chars`
@@ -130,20 +134,6 @@ pub fn scrub_log_text_with_limit(
         max_input_chars,
         on_limit_exceeded.as_deref(),
         overflow_replacement.as_deref(),
-    ))
-}
-
-/// Forward to [`core::scrub_secrets`].
-#[wasm_bindgen]
-pub fn scrub_secrets(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_secrets(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
     ))
 }
 
@@ -169,20 +159,6 @@ pub fn scrub_secrets_with_limit(
     ))
 }
 
-/// Forward to [`core::scrub_secrets_report_json`].
-#[wasm_bindgen]
-pub fn scrub_secrets_report_json(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_secrets_report_json(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
-    ))
-}
-
 /// Forward to [`core::scrub_secrets_report_with_limit`].
 #[wasm_bindgen]
 pub fn scrub_secrets_report_with_limit(
@@ -197,22 +173,6 @@ pub fn scrub_secrets_report_with_limit(
         rules_json.as_deref(),
         salt.as_deref(),
         max_input_chars,
-    ))
-}
-
-/// Forward to [`core::scrub_pii`].
-#[wasm_bindgen]
-pub fn scrub_pii(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-    families_json: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_pii(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
-        families_json.as_deref(),
     ))
 }
 
@@ -237,22 +197,6 @@ pub fn scrub_pii_with_limit(
         max_input_chars,
         on_limit_exceeded.as_deref(),
         overflow_replacement.as_deref(),
-    ))
-}
-
-/// Forward to [`core::scrub_pii_report_json`].
-#[wasm_bindgen]
-pub fn scrub_pii_report_json(
-    text: &str,
-    rules_json: Option<String>,
-    salt: Option<String>,
-    families_json: Option<String>,
-) -> Result<String, String> {
-    js(core::scrub_pii_report_json(
-        text,
-        rules_json.as_deref(),
-        salt.as_deref(),
-        families_json.as_deref(),
     ))
 }
 
@@ -321,7 +265,41 @@ pub fn strip_unstorable(text: &str, mask: Option<Vec<u32>>) -> String {
     core::strip_unstorable(text, &printability_mask(mask))
 }
 
-/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
+/// An owned folded result crossing the boundary as text plus typed origin maps.
+///
+/// The maps leave the handle as `Uint32Array`s through the `take_*` methods, so
+/// each allocation transfers once instead of being cloned by a getter. The
+/// TypeScript wrapper releases the handle with `free()` from a `finally`, on
+/// both the success and error paths.
+#[wasm_bindgen]
+pub struct WasmFoldedText {
+    inner: core::FoldedText,
+}
+
+#[wasm_bindgen]
+impl WasmFoldedText {
+    /// Take the folded text, leaving the handle empty.
+    pub fn take_text(&mut self) -> String {
+        std::mem::take(&mut self.inner.text)
+    }
+
+    /// The folded text's length in UTF-16 code units.
+    pub fn utf16_length(&self) -> u32 {
+        self.inner.utf16_length
+    }
+
+    /// Take the per-folded-unit origin map, or `undefined` for an identity fold.
+    pub fn take_origins(&mut self) -> Option<Vec<u32>> {
+        self.inner.origins.take()
+    }
+
+    /// Take the optional per-folded-unit origin-end map.
+    pub fn take_origin_ends(&mut self) -> Option<Vec<u32>> {
+        self.inner.origin_ends.take()
+    }
+}
+
+/// Forward to [`core::fold_with_offsets`], validating `max_chars` as a raw
 /// JS number, `fold_fullstop` as a raw JS boolean, and the three optional
 /// stages as raw JS booleans (`wasm-bindgen` would coerce a non-boolean).
 // wasm-bindgen exposes only positional parameters, so the package's named
@@ -331,7 +309,7 @@ pub fn strip_unstorable(text: &str, mask: Option<Vec<u32>>) -> String {
     reason = "wasm-bindgen exposes only positional parameters"
 )]
 #[wasm_bindgen]
-pub fn fold_with_offsets_json(
+pub fn fold_with_offsets(
     text: &str,
     mode: Option<String>,
     max_chars: Option<JsValue>,
@@ -340,13 +318,13 @@ pub fn fold_with_offsets_json(
     collapse_whitespace: JsValue,
     fold_typographic: JsValue,
     mask: Option<Vec<u32>>,
-) -> Result<String, String> {
+) -> Result<WasmFoldedText, String> {
     let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
     let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
     let casefold = js(parse_flag(&casefold, "casefold"))?;
     let collapse_whitespace = js(parse_flag(&collapse_whitespace, "collapseWhitespace"))?;
     let fold_typographic = js(parse_flag(&fold_typographic, "foldTypographic"))?;
-    js(core::fold_with_offsets_json(
+    js(core::fold_with_offsets(
         text,
         mode.as_deref(),
         fold_fullstop,
@@ -355,17 +333,12 @@ pub fn fold_with_offsets_json(
         collapse_whitespace,
         fold_typographic,
         &printability_mask(mask),
-    ))
-}
-
-/// Forward to [`core::unfold_spans_json`].
-#[wasm_bindgen]
-pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, String> {
-    js(core::unfold_spans_json(folded_json, spans_json))
+    )
+    .map(|inner| WasmFoldedText { inner }))
 }
 
 /// Validate a folded scan's options without scanning text, in
-/// [`core::fold_with_offsets_json`]'s exact order: `max_chars`, then
+/// [`core::fold_with_offsets`]'s exact order: `max_chars`, then
 /// `fold_fullstop`, then the mode name and the fullstop/mode combination.
 ///
 /// The TypeScript boundary calls this when it refuses an oversized input

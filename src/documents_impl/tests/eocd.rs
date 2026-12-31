@@ -2,6 +2,7 @@
 //! reference on every synthetic and real shape it is driven with, and every
 //! budget it can exhaust fails closed.
 
+use super::retained_allocation::measure_retained;
 use super::*;
 
 // --- the end-of-directory resolver: the indexed answer must equal the
@@ -779,7 +780,7 @@ fn sparse_central_signature_index_is_exact_across_stride_boundaries() {
 }
 
 #[test]
-fn dense_central_signature_flood_stays_bounded_by_stride() {
+fn dense_central_signature_flood_stays_exact_with_bounded_index_memory() {
     let dense_len = CENTRAL_SIG_STRIDE * 32;
     let gap_len = CENTRAL_SIG_STRIDE * 4;
     let mut bytes = Vec::with_capacity(dense_len + gap_len + 22 * 16);
@@ -789,29 +790,42 @@ fn dense_central_signature_flood_stays_bounded_by_stride() {
     let gap_start = bytes.len();
     bytes.resize(gap_start + gap_len, 0);
     // Enough decoys scanning the empty gap to exhaust direct_central_scan_bytes
-    // and force sparse_central_sigs construction across the dense flood.
+    // and force the bounded fallback index across the dense flood.
     for _ in 0..16 {
         bytes.extend(zip32_end_record(0, 0, 1, 1, 0, gap_start as u32));
     }
 
     let candidates = eocd_candidates(&bytes);
-    let mut index = EocdScanIndex::new(&bytes, 0);
-    for &pos in &candidates {
-        assert!(
-            resolve_eocd(&mut index, pos)
-                .expect("sparse index must fit within cap")
-                .is_none()
-        );
-    }
+    let (index, retained) = measure_retained(|| {
+        let mut index = EocdScanIndex::new(&bytes, 0);
+        for &pos in &candidates {
+            assert!(
+                resolve_eocd(&mut index, pos)
+                    .expect("sparse index must fit within cap")
+                    .is_none()
+            );
+        }
+        index
+    });
     let (stride, sigs) = index
         .sparse_central_sigs
         .as_ref()
         .expect("multi-decoy gap misses must engage sparse_central_sigs");
     assert_eq!(*stride, CENTRAL_SIG_STRIDE);
     assert!(
+        !sigs.is_empty(),
+        "the dense flood must index central signatures"
+    );
+    assert!(
         sigs.len() <= bytes.len() / CENTRAL_SIG_STRIDE + 1,
         "sparse_central_sigs kept {} entries for {} bytes",
         sigs.len(),
+        bytes.len()
+    );
+    assert!(
+        retained.live_bytes <= bytes.len() / 8,
+        "dense flood retained {} live bytes for {} bytes",
+        retained.live_bytes,
         bytes.len()
     );
     assert_eq!(
@@ -856,6 +870,7 @@ fn dense_zip64_flood_targeting_one_locator_deduplicates_and_preserves_hard_rejec
         assert_eq!(candidates.len(), 1);
         let mut index = EocdScanIndex {
             direct_zip64_scan_bytes: bytes.len(),
+            max_zip64_entries: 1,
             ..EocdScanIndex::new(&bytes, 0)
         };
         let resolved = resolve_eocd(&mut index, candidates[0])
@@ -939,10 +954,14 @@ fn normal_and_single_decoy_scans_allocate_neither_eocd_index() {
         ("prepended_zip32", prepended.as_slice()),
         ("zip64", zip64.as_slice()),
     ] {
-        let mut index = EocdScanIndex::new(bytes, 0);
-        for pos in eocd_candidates(bytes) {
-            let _ = resolve_eocd(&mut index, pos).expect("normal scan must not error");
-        }
+        let candidates = eocd_candidates(bytes);
+        let (index, retained) = measure_retained(|| {
+            let mut index = EocdScanIndex::new(bytes, 0);
+            for &pos in &candidates {
+                let _ = resolve_eocd(&mut index, pos).expect("normal scan must not error");
+            }
+            index
+        });
         assert!(
             index.sparse_central_sigs.is_none(),
             "{label}: normal scan must not build sparse_central_sigs"
@@ -950,6 +969,10 @@ fn normal_and_single_decoy_scans_allocate_neither_eocd_index() {
         assert!(
             index.zip64_first_match.is_none(),
             "{label}: normal scan must not build zip64_first_match"
+        );
+        assert_eq!(
+            retained.live_bytes, 0,
+            "{label}: normal scan retained fallback-index memory"
         );
     }
 }
@@ -976,23 +999,35 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
         );
 
         let mut direct_index = EocdScanIndex::new(window, base as u64);
-        let mut forced_index = EocdScanIndex {
-            direct_central_scan_bytes: window.len(),
-            direct_zip64_scan_bytes: window.len(),
-            ..EocdScanIndex::new(window, base as u64)
-        };
-        for &pos in &candidates {
-            let direct = resolve_eocd(&mut direct_index, pos)
-                .expect("direct windowed scan must not error")
-                .map(|found| (found.records, found.base, found.delta));
-            let forced = resolve_eocd(&mut forced_index, pos)
-                .expect("forced-index windowed scan must not error")
-                .map(|found| (found.records, found.base, found.delta));
-            assert_eq!(
-                forced, direct,
-                "{label}: forced-index windowed resolution drifted from direct walk at pos={pos}"
-            );
-        }
+        let direct_results: Vec<_> = candidates
+            .iter()
+            .map(|&pos| {
+                resolve_eocd(&mut direct_index, pos)
+                    .expect("direct windowed scan must not error")
+                    .map(|found| (found.records, found.base, found.delta))
+            })
+            .collect();
+        let (forced_index, retained) = measure_retained(|| {
+            let mut forced_index = EocdScanIndex {
+                direct_central_scan_bytes: window.len(),
+                direct_zip64_scan_bytes: window.len(),
+                ..EocdScanIndex::new(window, base as u64)
+            };
+            for (&pos, &expected) in candidates.iter().zip(&direct_results) {
+                let forced = resolve_eocd(&mut forced_index, pos)
+                    .expect("forced-index windowed scan must not error")
+                    .map(|found| (found.records, found.base, found.delta));
+                assert_eq!(
+                    forced, expected,
+                    "{label}: forced-index windowed resolution drifted from direct walk at pos={pos}"
+                );
+            }
+            forced_index
+        });
+        assert!(
+            retained.live_bytes > 0,
+            "{label}: forced-index path must build its bounded fallback index"
+        );
         assert_eq!(
             forced_index.sparse_central_sigs.is_some(),
             expect_sparse,
@@ -1403,5 +1438,232 @@ fn all_three_cd_walkers_fail_closed_on_cd_record_budget_exhaustion() {
         other => {
             panic!("expected fail-closed ZipSeekError::OverCap on budget exhaustion, got {other:?}")
         }
+    }
+}
+
+/// Build a valid archive followed by a flood of EOCD candidates that all fail
+/// at distinct `(base, delta)` memo keys: every candidate declares one record
+/// at the same malformed central signature, reached through a distinct stated
+/// directory offset so the prepend delta varies across keys.
+fn varying_delta_failure_flood(distinct_candidates: usize) -> Vec<u8> {
+    let mut bytes = zip_of(&[("ok.txt", b"ok")]);
+    let filler_start = bytes.len();
+    // Keep every declared offset strictly after the valid archive so the only
+    // central signature the search can find is the malformed record.
+    let filler_len = distinct_candidates + 72;
+    bytes.resize(filler_start + filler_len, b'x');
+    let cd_base = bytes.len();
+    bytes.extend_from_slice(&ZIP_CENTRAL_SIG);
+    bytes.extend(std::iter::repeat_n(0xFFu8, 42));
+    for delta in 1..=distinct_candidates {
+        let stated = (cd_base - delta) as u32;
+        write_eocd(&mut bytes, 1, 1, 0, stated, &[]);
+    }
+    bytes
+}
+
+#[test]
+fn recording_cap_walker_reports_a_skipped_trailing_over_cap_candidate() {
+    let count = SNIFF_MAX_ZIP_ENTRIES + 1;
+    // A zip64 record must sit past `count * 46` bytes of declared directory
+    // to match the locator; place the earlier valid archive in the tail
+    // window just before it so the backward scan can still resolve it.
+    let archive = zip_of(&[("ok.txt", b"ok")]);
+    let record_at = usize::try_from(count * 46).expect("fixture offset fits usize");
+    let mut bytes = vec![0u8; record_at - archive.len()];
+    bytes.extend_from_slice(&archive);
+    let mut record = Zip64Record::honest(count);
+    record.cd_offset = 0;
+    bytes.extend(record.encode());
+    bytes.extend(zip64_locator(0, record_at as u64, 1));
+    bytes.extend(sentinel_zip32_end_record());
+
+    let mut first = std::io::Cursor::new(bytes.as_slice());
+    let names: Vec<Vec<u8>> =
+        with_seekable_zip_parts(&mut first, bytes.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect("first-resolving walker skips the over-cap trailing candidate")
+        .expect("the earlier valid directory resolves");
+    assert_eq!(names, vec![b"ok.txt".to_vec()]);
+
+    let mut recording = std::io::Cursor::new(bytes.as_slice());
+    let (names, skipped): (Vec<Vec<u8>>, Option<&'static str>) =
+        with_seekable_zip_parts_recording_cap(
+            &mut recording,
+            bytes.len() as u64,
+            |_, parts, skipped| {
+                (
+                    parts.iter().map(|part| part.name.to_vec()).collect(),
+                    skipped,
+                )
+            },
+        )
+        .expect("recording walker resolves the earlier valid directory")
+        .expect("the earlier valid directory resolves");
+    assert_eq!(names, vec![b"ok.txt".to_vec()]);
+    let skipped = skipped.expect("over-cap trailing candidate must be reported");
+    assert!(
+        skipped.contains("100,000-entry"),
+        "unexpected skipped-cap reason: {skipped}"
+    );
+
+    let mut fail_closed = std::io::Cursor::new(bytes.as_slice());
+    match with_seekable_zip_parts_fail_closed(&mut fail_closed, bytes.len() as u64, |_, _| ()) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("100,000-entry"),
+                "unexpected fail-closed refusal: {why}"
+            );
+        }
+        other => panic!("selected reads must refuse the over-cap candidate, got {other:?}"),
+    }
+}
+
+#[test]
+fn varying_delta_failure_flood_is_bounded_by_the_directory_memo_cap() {
+    let cap = MAX_DIRECTORY_MEMO_ENTRIES;
+    let expected = vec![b"ok.txt".to_vec()];
+
+    // One candidate short of the cap plus the earlier valid directory (the
+    // last memoized state in the union lane) still resolves on every walker.
+    // The fixture's walked-record budget is larger than the memo cap, so the
+    // over-cap fixture below proves the memo bound refuses first.
+    let at_cap = varying_delta_failure_flood(cap - 1);
+    assert!(
+        max_audited_cd_records(at_cap.len()) > cap as u64 + 1,
+        "fixture record budget {} must exceed the memo cap {cap}",
+        max_audited_cd_records(at_cap.len())
+    );
+
+    let union_at_cap: Vec<Vec<u8>> = zip_parts(&at_cap, usize::MAX)
+        .expect("at-cap flood still resolves the earlier valid directory")
+        .expect("bytes carry EOCD signatures")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(union_at_cap, expected);
+
+    let first_at_cap: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&at_cap))
+        .expect("at-cap flood still resolves the earlier valid directory")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(first_at_cap, expected);
+
+    let first_closed_at_cap: Vec<Vec<u8>> =
+        first_eocd_zip_parts_fail_closed(ZipWindow::whole(&at_cap))
+            .expect("at-cap flood still resolves the earlier valid directory")
+            .into_iter()
+            .map(|part| part.name.to_vec())
+            .collect();
+    assert_eq!(first_closed_at_cap, expected);
+
+    let mut cursor = std::io::Cursor::new(at_cap.as_slice());
+    let seekable_at_cap: Vec<Vec<u8>> =
+        with_seekable_zip_parts(&mut cursor, at_cap.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect("at-cap seekable flood resolves the earlier valid directory")
+        .expect("bytes carry EOCD signatures");
+    assert_eq!(seekable_at_cap, expected);
+
+    let mut cursor = std::io::Cursor::new(at_cap.as_slice());
+    let seekable_closed_at_cap: Vec<Vec<u8>> =
+        with_seekable_zip_parts_fail_closed(&mut cursor, at_cap.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect("at-cap fail-closed seekable flood resolves the earlier valid directory")
+        .expect("bytes carry EOCD signatures");
+    assert_eq!(seekable_closed_at_cap, expected);
+
+    let mut cursor = std::io::Cursor::new(at_cap.as_slice());
+    let inspected_at_cap = inspect_seekable_zip_fail_closed(
+        &mut cursor,
+        at_cap.len() as u64,
+        |_, parts| -> Result<bool, ()> {
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|part| part.name.to_vec())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            Ok(false)
+        },
+        |_| false,
+    );
+    assert!(
+        matches!(inspected_at_cap, Ok(Some(Ok(false)))),
+        "at-cap inspection must resolve the earlier valid directory, got {inspected_at_cap:?}"
+    );
+
+    // One distinct candidate past the cap crosses the bounded memo on every
+    // walker, even though the earlier valid directory still exists and the
+    // record-walk budget has room. Both in-memory and seekable lanes refuse.
+    let over_cap = varying_delta_failure_flood(cap + 1);
+    assert!(
+        max_audited_cd_records(over_cap.len()) > cap as u64 + 1,
+        "fixture record budget {} must exceed the memo cap {cap}",
+        max_audited_cd_records(over_cap.len())
+    );
+
+    match zip_parts(&over_cap, usize::MAX) {
+        Err(ZipAuditError::DirectoryUnparsed { why }) => {
+            assert!(
+                why.contains("directory-state memo cap"),
+                "unexpected zip_parts error: {why}"
+            );
+        }
+        Err(other) => panic!("expected DirectoryUnparsed memo refusal, got {other:?}"),
+        Ok(_) => panic!("a varying-delta flood past the memo cap must fail closed"),
+    }
+    assert!(
+        first_eocd_zip_parts(ZipWindow::whole(&over_cap)).is_none(),
+        "first_eocd_zip_parts must fail closed past the memo cap"
+    );
+    assert!(
+        first_eocd_zip_parts_fail_closed(ZipWindow::whole(&over_cap)).is_none(),
+        "first_eocd_zip_parts_fail_closed must fail closed past the memo cap"
+    );
+
+    let mut cursor = std::io::Cursor::new(over_cap.as_slice());
+    match with_seekable_zip_parts(&mut cursor, over_cap.len() as u64, |_, _| ()) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("directory-state memo cap"),
+                "unexpected seekable error: {why}"
+            );
+        }
+        other => panic!("expected ZipSeekError::OverCap past the memo cap, got {other:?}"),
+    }
+    let mut cursor = std::io::Cursor::new(over_cap.as_slice());
+    match with_seekable_zip_parts_fail_closed(&mut cursor, over_cap.len() as u64, |_, _| ()) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("directory-state memo cap"),
+                "unexpected fail-closed seekable error: {why}"
+            );
+        }
+        other => {
+            panic!("expected fail-closed ZipSeekError::OverCap past the memo cap, got {other:?}")
+        }
+    }
+    let mut cursor = std::io::Cursor::new(over_cap.as_slice());
+    match inspect_seekable_zip_fail_closed(
+        &mut cursor,
+        over_cap.len() as u64,
+        |_, _| -> Result<bool, ()> { Ok(false) },
+        |_| false,
+    ) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("directory-state memo cap"),
+                "unexpected inspected seekable error: {why}"
+            );
+        }
+        other => panic!(
+            "expected inspected fail-closed ZipSeekError::OverCap past the memo cap, got {other:?}"
+        ),
     }
 }

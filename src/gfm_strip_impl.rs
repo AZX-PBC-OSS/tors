@@ -65,6 +65,8 @@
 //! exact whitespace: the engines' markdown has already reflowed it; the
 //! strip only removes syntax.
 
+use std::borrow::Cow;
+
 /// Strip GFM syntax from `markdown`, producing plain text.
 ///
 /// `unescape_entities` follows the engine that produced the markdown:
@@ -159,22 +161,26 @@ pub fn strip(markdown: &str, unescape_entities: bool) -> String {
         // paragraph text (measured: a docx hyperlink inside a
         // heading or bullet arrived in to_text as raw `[label](url)`
         // because the structure arms returned the text as-is).
-        let line_text = match classify(trimmed_end) {
+        let line_text: Option<Cow<'_, str>> = match classify(trimmed_end) {
             LineKind::MarkerOnly => None,
             LineKind::Heading { text } => Some(strip_inline(text, unescape_entities)),
             LineKind::Bullet { indent, text } => {
                 if is_table_row(text) {
                     // a table as the first block of a list item (anydoc
                     // puts the row right after the marker: `- | a | b |`)
-                    table_row_text(text, unescape_entities).map(|row| format!("{indent}{row}"))
+                    table_row_text(text, unescape_entities)
+                        .map(|row| Cow::Owned(format!("{indent}{row}")))
                 } else {
                     let text = drop_hardbreak_marker(text, unescape_entities);
-                    Some(format!("{indent}{}", strip_inline(text, unescape_entities)))
+                    Some(Cow::Owned(format!(
+                        "{indent}{}",
+                        strip_inline(text, unescape_entities)
+                    )))
                 }
             }
             LineKind::Quoted { text } => {
                 if is_table_row(text) {
-                    table_row_text(text, unescape_entities)
+                    table_row_text(text, unescape_entities).map(Cow::Owned)
                 } else {
                     let text = drop_hardbreak_marker(text, unescape_entities);
                     Some(strip_inline(text, unescape_entities))
@@ -418,13 +424,14 @@ fn table_row_text(row: &str, unescape_entities: bool) -> Option<String> {
     if cells.iter().all(|c| c.is_empty()) {
         return None;
     }
-    Some(
-        cells
-            .iter()
-            .map(|cell| strip_inline_cell(cell, unescape_entities))
-            .collect::<Vec<_>>()
-            .join(" | "),
-    )
+    let mut out = String::with_capacity(row.len());
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str(&strip_inline_cell(cell, unescape_entities));
+    }
+    Some(out)
 }
 
 fn split_indent(line: &str) -> (&str, &str) {
@@ -684,7 +691,7 @@ fn drop_hardbreak_marker(text: &str, unescape_entities: bool) -> &str {
 /// inside the restored code spans are left alone exactly as the engine
 /// wrote them (the engines escape entity-shaped `&` in text only; a
 /// span's interior is verbatim, see `strip_inline_mode`).
-fn strip_inline(line: &str, unescape_entities: bool) -> String {
+fn strip_inline(line: &str, unescape_entities: bool) -> Cow<'_, str> {
     strip_inline_mode(line, unescape_entities, false)
 }
 
@@ -692,20 +699,18 @@ fn strip_inline(line: &str, unescape_entities: bool) -> String {
 /// `<br>` → space (a multi-paragraph or hard-broken cell renders as
 /// `first<br>second` in its markdown; a literal `<br>` in source text
 /// arrives backslash-escaped, `\<br>`, and is left alone).
-fn strip_inline_cell(line: &str, unescape_entities: bool) -> String {
+fn strip_inline_cell(line: &str, unescape_entities: bool) -> Cow<'_, str> {
     strip_inline_mode(line, unescape_entities, true)
 }
 
-fn strip_inline_mode(line: &str, unescape_entities: bool, in_cell: bool) -> String {
+fn strip_inline_mode<'a>(line: &'a str, unescape_entities: bool, in_cell: bool) -> Cow<'a, str> {
     let mut code_spans: Vec<String> = Vec::new();
-    let lifted = lift_code_spans(line, &mut code_spans);
-    let unbroken = if in_cell {
-        replace_cell_breaks(&lifted)
-    } else {
-        lifted
-    };
-    let unmarked = strip_emphasis_and_links(&unbroken);
-    let unescaped = unescape_marker_escapes(&unmarked);
+    let mut current = lift_code_spans(line, &mut code_spans);
+    if in_cell {
+        current = refine_inline_stage(current, replace_cell_breaks);
+    }
+    current = refine_inline_stage(current, strip_emphasis_and_links);
+    current = refine_inline_stage(current, unescape_marker_escapes);
     // The entity un-escape runs BEFORE the spans go back, not after:
     // the engines escape entity-shaped `&` in TEXT only — anydoc's
     // renderer branches to its code-span writer before its escape pass,
@@ -716,12 +721,37 @@ fn strip_inline_mode(line: &str, unescape_entities: bool, in_cell: bool) -> Stri
     // would corrupt exactly the spans the lift exists to protect; the
     // entity treatment now matches the marker escapes' (spans lifted
     // out, interiors untouched by both).
-    let unescaped = if unescape_entities {
-        crate::html_impl::unescape(&unescaped).into_owned()
-    } else {
-        unescaped
-    };
-    restore_code_spans(&unescaped, &code_spans)
+    if unescape_entities {
+        current = refine_inline_stage(current, crate::html_impl::unescape);
+    }
+    refine_inline_stage(current, |text| restore_code_spans(text, &code_spans))
+}
+
+/// Run one inline stage over the current buffer, preserving a borrowed or
+/// owned buffer when the stage reports no change by borrowing its input.
+/// Markup-free stages therefore add neither an intermediate copy nor a
+/// fresh allocation, and an owned buffer produced by an earlier stage is
+/// reused unchanged instead of being cloned into the next stage.
+fn refine_inline_stage<'a>(
+    current: Cow<'a, str>,
+    stage: impl for<'b> FnOnce(&'b str) -> Cow<'b, str>,
+) -> Cow<'a, str> {
+    match current {
+        Cow::Borrowed(text) => match stage(text) {
+            Cow::Owned(changed) => Cow::Owned(changed),
+            Cow::Borrowed(_) => Cow::Borrowed(text),
+        },
+        Cow::Owned(text) => {
+            let changed = match stage(&text) {
+                Cow::Owned(changed) => Some(changed),
+                Cow::Borrowed(_) => None,
+            };
+            match changed {
+                Some(changed) => Cow::Owned(changed),
+                None => Cow::Owned(text),
+            }
+        }
+    }
 }
 
 /// Replace anydoc's unescaped `<br>` cell breaks with a space. Runs after
@@ -729,9 +759,9 @@ fn strip_inline_mode(line: &str, unescape_entities: bool, in_cell: bool) -> Stri
 /// break) and before marker un-escaping (a literal `\<br>` is not a
 /// break). `<br>` is ASCII, so byte-level matching cannot split a UTF-8
 /// sequence.
-fn replace_cell_breaks(line: &str) -> String {
+fn replace_cell_breaks(line: &str) -> Cow<'_, str> {
     if !line.contains("<br>") {
-        return line.to_string();
+        return Cow::Borrowed(line);
     }
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -751,7 +781,7 @@ fn replace_cell_breaks(line: &str) -> String {
         at = found + 4;
     }
     out.push_str(&line[at..]);
-    out
+    Cow::Owned(out)
 }
 
 /// Remove the backslash before ASCII punctuation: the engines escape
@@ -760,7 +790,10 @@ fn replace_cell_breaks(line: &str) -> String {
 /// spans are lifted (a code span's escapes are literal) and before they are
 /// restored; the alignment normalizer on the Python side applies the same
 /// rule, so both modes agree on what the text is.
-fn unescape_marker_escapes(line: &str) -> String {
+fn unescape_marker_escapes(line: &str) -> Cow<'_, str> {
+    if !line.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(line);
+    }
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
@@ -776,7 +809,7 @@ fn unescape_marker_escapes(line: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Replace code spans with `\u{0}<idx>\u{0}` sentinels. NUL never appears
@@ -791,7 +824,13 @@ fn unescape_marker_escapes(line: &str) -> String {
 /// over an epub `<code>a`b</code>`: `` ``a`b`` `). Shorter and
 /// longer runs inside the content never close it; an unpaired opener run
 /// is literal text (the anydoc escaped-backtick shape leaves exactly one).
-fn lift_code_spans(line: &str, spans: &mut Vec<String>) -> String {
+fn lift_code_spans<'a>(line: &'a str, spans: &mut Vec<String>) -> Cow<'a, str> {
+    // A line without a single backtick (the common prose case) is borrowed
+    // back unchanged before any char collection, index build, or output
+    // buffer allocation.
+    if !line.as_bytes().contains(&b'`') {
+        return Cow::Borrowed(line);
+    }
     let mut out = String::with_capacity(line.len());
     let bytes: Vec<char> = line.chars().collect();
     // The closer index: every maximal backtick run's (length → sorted start
@@ -805,13 +844,8 @@ fn lift_code_spans(line: &str, spans: &mut Vec<String>) -> String {
     // is the SAME position the rescan found (the first exact run of the
     // opener's length at or after the search start — the index holds
     // exactly the positions the rescan's predicate accepted, in ascending
-    // order), so the output is byte-identical. A line without a single
-    // backtick (the common prose case) skips even the index pass, the
-    // matcher's delimiter-free shortcut.
-    let mut run_starts_by_len: Vec<(usize, Vec<usize>)> = Vec::new();
-    if bytes.contains(&'`') {
-        run_starts_by_len = index_backtick_runs(&bytes);
-    }
+    // order), so the output is byte-identical.
+    let run_starts_by_len = index_backtick_runs(&bytes);
     let mut i = 0;
     // Backslash-escape state: a `\`` is a literal backtick (the engines
     // escape exactly this shape: anydoc emits `\`` for a backtick in
@@ -871,7 +905,7 @@ fn lift_code_spans(line: &str, spans: &mut Vec<String>) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The closer index, built in one pass: every MAXIMAL backtick run in the
@@ -964,8 +998,22 @@ const MAX_INLINE_DEPTH: usize = 256;
 /// pathological `[[[…]]()…]()` shape is pinned by the depth-cap test:
 /// see [`MAX_INLINE_DEPTH`]. A `[` without a matching `](url)` passes
 /// through.
-fn strip_emphasis_and_links(line: &str) -> String {
+fn strip_emphasis_and_links(line: &str) -> Cow<'_, str> {
     strip_emphasis_and_links_at_depth(line, 0)
+}
+
+/// Whether `line` holds any byte the inline links/images/autolinks/emphasis
+/// pass can act on: a backslash escape, a link or image opener bracket, an
+/// emphasis marker, or an autolink's opening angle bracket. A bare `_` is
+/// literal text by contract (no engine emits it as a marker), and a `(`
+/// only matters when a matching `[` exists, so neither can change the
+/// output on its own. A line without any of these bytes is returned
+/// borrowed before the full pass collects chars or builds the escape table;
+/// scanning bytes also serves non-ASCII prose, since UTF-8 continuation and
+/// leading bytes never equal these ASCII delimiter values.
+fn has_inline_markup(line: &str) -> bool {
+    line.bytes()
+        .any(|byte| matches!(byte, b'\\' | b'[' | b'*' | b'~' | b'<'))
 }
 
 /// [`strip_emphasis_and_links`]'s worker, carrying the recursion depth
@@ -974,9 +1022,9 @@ fn strip_emphasis_and_links(line: &str) -> String {
 /// label is emitted as literal text: lossy (its own `[…](…)` machinery
 /// stays) but non-crashing, the same degradation the measured engines
 /// show on deep HTML.
-fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> String {
-    if depth >= MAX_INLINE_DEPTH {
-        return line.to_string();
+fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> Cow<'_, str> {
+    if depth >= MAX_INLINE_DEPTH || !has_inline_markup(line) {
+        return Cow::Borrowed(line);
     }
     let chars: Vec<char> = line.chars().collect();
     // Which characters are backslash-escaped: an escaped marker is literal
@@ -1094,7 +1142,7 @@ fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> String {
         out.push(c);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 fn run_length(chars: &[char], from: usize, ch: char) -> usize {
@@ -1419,9 +1467,9 @@ fn match_delimiters_into<'a>(
 /// `idx - 1` underflowed on 0: a debug abort, a release wrap to
 /// usize::MAX), never a silent drop (an unmatched index used to vanish
 /// with its NULs).
-fn restore_code_spans(line: &str, spans: &[String]) -> String {
+fn restore_code_spans<'a>(line: &'a str, spans: &[String]) -> Cow<'a, str> {
     if spans.is_empty() {
-        return line.to_string();
+        return Cow::Borrowed(line);
     }
     let mut out = String::with_capacity(line.len());
     let mut index = String::new();
@@ -1460,7 +1508,7 @@ fn restore_code_spans(line: &str, spans: &[String]) -> String {
         out.push('\u{0}');
         out.push_str(&index);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The strip contract, unit-pinned: every construct the four engines emit
@@ -2215,6 +2263,62 @@ mod tests {
     }
 
     #[test]
+    fn markup_free_prose_passes_through_ascii_and_multibyte_fast_paths() {
+        let ascii = "Plain prose with punctuation (parentheses), under_scores, exclamation! and 100% value.";
+        let multibyte = "Café prose: naïve résumé, 日本語のテキスト, emoji 😀 and Øresund.";
+        for line in [ascii, multibyte] {
+            assert_eq!(strip(line), format!("{line}\n"));
+            assert_eq!(super::strip(line, true), format!("{line}\n"));
+            assert_eq!(strip(&format!("{line}\n")), format!("{line}\n"));
+        }
+    }
+
+    #[test]
+    fn mixed_markup_and_plain_lines_strip_line_by_line() {
+        let markdown = concat!(
+            "plain ascii line\n",
+            "**bold** and `code` and [link](https://example.com/x)\n",
+            "plain unicode line: café 日本語\n",
+            "| cell *one* | cell two<br>second |\n",
+        );
+        assert_eq!(
+            strip(markdown),
+            concat!(
+                "plain ascii line\n",
+                "bold and code and link (https://example.com/x)\n",
+                "plain unicode line: café 日本語\n",
+                "cell one | cell two second\n",
+            )
+        );
+    }
+
+    #[test]
+    fn table_cells_with_and_without_breaks_strip_identically() {
+        let markdown = "| plain ascii | two words | first<br>second | keep \\<br> literal | café<br>日本語 |\n";
+        assert_eq!(
+            strip(markdown),
+            "plain ascii | two words | first second | keep <br> literal | café 日本語\n"
+        );
+        assert_eq!(
+            super::strip("| a &amp; b | c &amp; d<br>e |\n", true),
+            "a & b | c & d e\n"
+        );
+    }
+
+    #[test]
+    fn multibyte_code_spans_and_markup_keep_exact_bytes() {
+        let markdown = "café `naïve 日本語` and **émphasis** and \\`literal\\` backticks 😀\n";
+        assert_eq!(
+            strip(markdown),
+            "café naïve 日本語 and émphasis and `literal` backticks 😀\n"
+        );
+        assert_eq!(
+            super::strip("café `naïve` &amp; 日本語\n", true),
+            "café naïve & 日本語\n"
+        );
+    }
+
+    #[test]
     fn structure_lines_get_the_same_inline_pass_as_paragraphs() {
         // Measured: a docx heading or list item carrying a
         // hyperlink (and a heading carrying an entity) came out of to_text
@@ -2293,15 +2397,23 @@ mod tests {
         // deep (~120 KB) made `to_text(backend="oxide")` SIGSEGV (exit
         // -11): the recursion runs on the caller's stack, and no binding
         // in any language can catch a stack overflow. This drives the
-        // public `strip` entry with a 200,000-deep construct: deep enough
-        // to exhaust every stack this crate runs on. The contract past
+        // public `strip` entry on a 2 MiB stack with an 8,000-deep
+        // construct: without the cap that recursion exhausts this stack many
+        // times over, while the capped 256-level walk fits with margin and
+        // stays fast enough that the debug-profile test does not brush
+        // nextest's 120s timeout under runner contention. The contract past
         // the cap (MAX_INLINE_DEPTH, 256): the remaining label is emitted
         // as literal text: lossy (its own `[…](…)` machinery stays) but
         // alive, the same degradation the measured engines show on deep
         // HTML.
-        let depth = 200_000;
+        let depth = 8_000;
         let markdown = format!("{}x{}\n", "[".repeat(depth), "]()".repeat(depth));
-        let text = strip(&markdown);
+        let text = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || strip(&markdown))
+            .expect("spawn deep-strip test thread")
+            .join()
+            .expect("deep-strip test thread must not overflow");
         // The degradation is exact: each level below the cap unwraps one
         // `[…](…)` layer, and the first call at the cap returns its whole
         // line verbatim: 256 wrapper levels gone, the rest literal text.

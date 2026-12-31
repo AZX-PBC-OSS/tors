@@ -1,9 +1,11 @@
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyMapping, PyString};
 
 use crate::minhash_impl;
-use crate::py::_borrow::{MAX_BATCH_ITEMS, borrow_str_sequence, extract_index, is_sequence};
+use crate::py::_borrow::{
+    MAX_BATCH_ITEMS, borrow_str_sequence, bounded_u64_rows, extract_index, is_sequence,
+};
 
 /// `tors.minhash_signature(text, *, num_perm=128, shingle_size=3, seed=0,
 /// method="xxh", bits=None) -> list[int]`: the MinHash signature of
@@ -251,60 +253,15 @@ fn validate_bits(bits: Option<i64>) -> PyResult<Option<u32>> {
     }
 }
 
-/// One signature argument's rows for the estimator functions: the strict
-/// element convention the `lsh_candidates` walk spells (exact ints within
-/// 2^64 - 1; negative: `ValueError`, past the range: `OverflowError`,
-/// non-int including bool: `TypeError`; no per-element `__index__`
-/// dispatch), with the PARAMETER NAME in every message (`sig_a`/`sig_b`,
-/// not a list position -- the caller spelled the names at the call site).
+/// One signature argument's rows for the estimator functions: the shared
+/// bounded strict-u64 row walk ([`bounded_u64_rows`], the strict element
+/// convention `lsh_candidates` spells), under the PARAMETER NAME as the
+/// subject of every message (`sig_a`/`sig_b`, not a list position -- the
+/// caller spelled the names at the call site), capped at
+/// [`MAX_BATCH_ITEMS`] rows so an endless `Sequence` aborts catchably
+/// instead of holding the GIL until the process dies.
 fn extract_rows(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(format!(
-            "{name} must be a sequence of ints, not str"
-        )));
-    }
-    let seq = obj.cast::<pyo3::types::PySequence>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{name} must be a sequence of ints, not {}",
-            obj.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        ))
-    })?;
-    let mut rows: Vec<u64> = Vec::new();
-    for item in seq.try_iter()? {
-        let item = item?;
-        if item.is_instance_of::<PyBool>() {
-            return Err(PyTypeError::new_err(format!(
-                "{name} elements must be ints, not bool"
-            )));
-        }
-        match item.extract::<u64>() {
-            Ok(value) => rows.push(value),
-            Err(_) => return Err(row_element_error(&item, name)),
-        }
-    }
-    Ok(rows)
-}
-
-/// The precise error for a row element the fast u64 extraction refused
-/// (the `signature_element_error` shape, parameter-named).
-fn row_element_error(item: &Bound<'_, PyAny>, name: &str) -> PyErr {
-    let type_name = item
-        .get_type()
-        .qualname()
-        .map(|q| q.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "object".into());
-    match item.extract::<i128>() {
-        Ok(value) if value < 0 => PyValueError::new_err(format!(
-            "{name} elements must be non-negative ints: MinHash values are unsigned"
-        )),
-        Ok(value) => PyOverflowError::new_err(format!(
-            "{name} element {value} is too large for a u64 MinHash value (max 2**64 - 1)"
-        )),
-        Err(_) => PyTypeError::new_err(format!("{name} elements must be ints, not {type_name}")),
-    }
+    bounded_u64_rows(obj, name, MAX_BATCH_ITEMS)
 }
 
 /// `tors.minhash_jaccard(sig_a, sig_b, *, bits=None) -> float`: the
@@ -324,9 +281,12 @@ fn row_element_error(item: &Bound<'_, PyAny>, name: &str) -> PyErr {
 ///
 /// Both signatures must be equal-length and non-empty, else `ValueError`
 /// naming the lengths; elements ride the strict int convention
-/// (`lsh_candidates`'). Mixing signatures from different engines,
-/// parameters, or seeds is a caller error (see `minhash_signature`):
-/// nothing here can detect it, so the contract is documentation.
+/// (`lsh_candidates`'). Both row walks are bounded and never trust a
+/// reported `__len__`: a `Sequence` yielding past the shared batch bound
+/// aborts the call with a catchable `ValueError`. Mixing signatures from
+/// different engines, parameters, or seeds is a caller error (see
+/// `minhash_signature`): nothing here can detect it, so the contract is
+/// documentation.
 ///
 /// O(len(sig_a)) integer comparisons: no detach, no `aio` twin (the
 /// `lsh_probability` stay-sync class -- the thread hop costs more than
@@ -569,7 +529,10 @@ pub fn weighted_minhash_signature(
 /// whose `(token_hash, active-index)` pairs agree (Ioffe's consistency
 /// property). Both signatures must be equal-length, even-length, and
 /// non-empty (`ValueError` naming the shape -- an odd row count is not an
-/// ICWS signature); the result is in [0, 1] and estimates
+/// ICWS signature); the row walks are bounded and never trust a reported
+/// `__len__`, so a `Sequence` yielding past the shared batch bound aborts
+/// the call with a catchable `ValueError`; the result is in [0, 1] and
+/// estimates
 /// `sum_k min(w_a, w_b) / sum_k max(w_a, w_b)` over the two token
 /// multisets. O(len(sig_a) / 2) integer comparisons: no detach, no `aio`
 /// twin (the `lsh_probability` stay-sync class).

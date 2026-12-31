@@ -9,13 +9,15 @@
 //! contiguous matched lines from each edge.
 //!
 //! The core is pure safe Rust, std-only, deterministic, and linear in the
-//! total page text plus candidate occurrences. All offsets are retained in
-//! both UTF-8 bytes and Unicode scalar values: the byte spans let callers
-//! slice the original page safely, while the scalar spans are the public
-//! codepoint coordinates the Python view exposes.
+//! total page text plus candidate occurrences. Across the discovery and emit
+//! passes it retains only compact borrowed candidate descriptors in one flat
+//! buffer and recomputes each candidate analysis transiently from reusable
+//! scratch buffers. All offsets are retained in both UTF-8 bytes and Unicode
+//! scalar values: the byte spans let callers slice the original page safely,
+//! while the scalar spans are the public codepoint coordinates the Python view
+//! exposes.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::ops::Range;
 
@@ -510,6 +512,12 @@ impl fmt::Debug for ExpectedLines {
 }
 
 impl ExpectedLines {
+    fn reserve(&mut self, lines: usize, text_bytes: usize) {
+        self.text.reserve(text_bytes);
+        self.spans.reserve(lines);
+        self.terminators.reserve(lines);
+    }
+
     fn push(&mut self, content: &str, terminator: FurnitureLineTerminator) {
         let start = self.text.len();
         self.text.push_str(content);
@@ -559,57 +567,88 @@ struct PhysicalLine<'a> {
     terminator: FurnitureLineTerminator,
 }
 
-/// Split strictly on `\r\n`, `\n`, or `\r`, tracking both byte and Unicode
-/// scalar offsets of the line content excluding the terminator.
-fn split_physical_lines(page: &str) -> Vec<PhysicalLine<'_>> {
-    let bytes = page.as_bytes();
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut scalar_position = 0usize;
-    let mut line_index = 0usize;
+/// Stream physical lines split strictly on `\r\n`, `\n`, or `\r`, tracking
+/// both byte and Unicode scalar offsets of the line content excluding the
+/// terminator.
+struct PhysicalLines<'a> {
+    page: &'a str,
+    start: usize,
+    cursor: usize,
+    scalar_position: usize,
+    line_index: usize,
+    finished: bool,
+}
 
-    while i < bytes.len() {
-        let terminator = match bytes[i] {
-            b'\r' if bytes.get(i + 1) == Some(&b'\n') => Some(FurnitureLineTerminator::CrLf),
-            b'\r' => Some(FurnitureLineTerminator::Cr),
-            b'\n' => Some(FurnitureLineTerminator::Lf),
-            _ => None,
-        };
-        let Some(terminator) = terminator else {
-            i += 1;
-            continue;
-        };
-        let terminator_len = terminator.len();
-        let content = &page[start..i];
-        let scalar_len = content.chars().count();
-        lines.push(PhysicalLine {
-            index: line_index,
-            byte_start: start,
-            byte_end: i,
-            scalar_start: scalar_position,
-            scalar_end: scalar_position + scalar_len,
-            content,
-            terminator,
-        });
-        scalar_position += scalar_len + terminator_len;
-        i += terminator_len;
-        start = i;
-        line_index += 1;
+impl<'a> PhysicalLines<'a> {
+    fn new(page: &'a str) -> Self {
+        Self {
+            page,
+            start: 0,
+            cursor: 0,
+            scalar_position: 0,
+            line_index: 0,
+            finished: false,
+        }
     }
+}
 
-    let content = &page[start..];
-    let scalar_len = content.chars().count();
-    lines.push(PhysicalLine {
-        index: line_index,
-        byte_start: start,
-        byte_end: bytes.len(),
-        scalar_start: scalar_position,
-        scalar_end: scalar_position + scalar_len,
-        content,
-        terminator: FurnitureLineTerminator::None,
-    });
-    lines
+impl<'a> Iterator for PhysicalLines<'a> {
+    type Item = PhysicalLine<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let bytes = self.page.as_bytes();
+        while self.cursor < bytes.len() {
+            let terminator = match bytes[self.cursor] {
+                b'\r' if bytes.get(self.cursor + 1) == Some(&b'\n') => {
+                    Some(FurnitureLineTerminator::CrLf)
+                }
+                b'\r' => Some(FurnitureLineTerminator::Cr),
+                b'\n' => Some(FurnitureLineTerminator::Lf),
+                _ => None,
+            };
+            let Some(terminator) = terminator else {
+                self.cursor += 1;
+                continue;
+            };
+            let terminator_len = terminator.len();
+            let content = &self.page[self.start..self.cursor];
+            let scalar_len = content.chars().count();
+            let line = PhysicalLine {
+                index: self.line_index,
+                byte_start: self.start,
+                byte_end: self.cursor,
+                scalar_start: self.scalar_position,
+                scalar_end: self.scalar_position + scalar_len,
+                content,
+                terminator,
+            };
+            self.scalar_position += scalar_len + terminator_len;
+            self.cursor += terminator_len;
+            self.start = self.cursor;
+            self.line_index += 1;
+            return Some(line);
+        }
+
+        self.finished = true;
+        let content = &self.page[self.start..];
+        let scalar_len = content.chars().count();
+        Some(PhysicalLine {
+            index: self.line_index,
+            byte_start: self.start,
+            byte_end: bytes.len(),
+            scalar_start: self.scalar_position,
+            scalar_end: self.scalar_position + scalar_len,
+            content,
+            terminator: FurnitureLineTerminator::None,
+        })
+    }
+}
+
+fn physical_lines(page: &str) -> PhysicalLines<'_> {
+    PhysicalLines::new(page)
 }
 
 fn is_ignorable_char(c: char) -> bool {
@@ -635,93 +674,198 @@ struct NormalizedToken {
     case: LetterCase,
 }
 
-struct NumericTemplate {
-    template: String,
+/// One candidate line's collapsed numeric slots in template order. A slot
+/// whose checked `u64` parse overflowed is marked in the compact overflow
+/// bitset rather than widening every value to an `Option`.
+#[derive(Clone, Default)]
+struct SlotValues {
+    values: Vec<u64>,
+    overflow_bits: Vec<u64>,
+}
+
+impl SlotValues {
+    fn clear(&mut self) {
+        self.values.clear();
+        self.overflow_bits.clear();
+    }
+
+    fn push(&mut self, value: Option<u64>) {
+        let index = self.values.len();
+        match value {
+            Some(value) => self.values.push(value),
+            None => {
+                self.values.push(0);
+                set_bitset_bit(&mut self.overflow_bits, index);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn get(&self, index: usize) -> Option<u64> {
+        compact_value_at(&self.values, &self.overflow_bits, index)
+    }
+}
+
+fn compact_value_at(values: &[u64], overflow_bits: &[u64], index: usize) -> Option<u64> {
+    let value = *values.get(index)?;
+    if bitset_contains(overflow_bits, index) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn set_bitset_bit(bits: &mut Vec<u64>, index: usize) {
+    let word = index / 64;
+    if bits.len() <= word {
+        bits.resize(word + 1, 0);
+    }
+    bits[word] |= 1u64 << (index % 64);
+}
+
+fn bitset_contains(bits: &[u64], index: usize) -> bool {
+    bits.get(index / 64)
+        .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+}
+
+struct NumericAnalysis<'a> {
+    template: &'a str,
     /// One entry per collapsed numeric slot, in template order. `None` marks
     /// a run whose checked `u64` parse overflowed.
-    values: Vec<Option<u64>>,
+    values: &'a SlotValues,
 }
 
-struct LineAnalysis {
+struct CandidateAnalysis<'a> {
+    exact: &'a str,
+    numeric: Option<NumericAnalysis<'a>>,
+}
+
+/// Reusable buffers for one transient candidate analysis. Discovery and
+/// matching read the borrowed view immediately, so no per-candidate strings or
+/// value vectors are retained between passes or across pages.
+#[derive(Default)]
+struct CandidateAnalyzer {
+    tokens: Vec<NormalizedToken>,
+    token_count: usize,
     exact: String,
-    numeric: Option<NumericTemplate>,
+    template: String,
+    values: SlotValues,
+    pagination_positions: Vec<usize>,
 }
 
-fn analyze_candidate(trimmed: &str) -> Option<LineAnalysis> {
-    if trimmed.is_empty() {
-        return None;
+impl CandidateAnalyzer {
+    fn new() -> Self {
+        Self::default()
     }
-    let mut scalar_count = 0usize;
-    let mut has_alphanumeric = false;
-    for c in trimmed.chars() {
-        scalar_count += 1;
-        if scalar_count > MAX_CANDIDATE_SCALARS {
+
+    fn analyze_candidate<'a>(&'a mut self, trimmed: &str) -> Option<CandidateAnalysis<'a>> {
+        if trimmed.is_empty() {
             return None;
         }
-        if c.is_alphanumeric() {
-            has_alphanumeric = true;
+        let mut scalar_count = 0usize;
+        let mut has_alphanumeric = false;
+        for c in trimmed.chars() {
+            scalar_count += 1;
+            if scalar_count > MAX_CANDIDATE_SCALARS {
+                return None;
+            }
+            if c.is_alphanumeric() {
+                has_alphanumeric = true;
+            }
         }
-    }
-    if !has_alphanumeric {
-        return None;
-    }
+        if !has_alphanumeric {
+            return None;
+        }
 
-    // A single pass over whitespace-separated tokens strips zero-width
-    // characters, folds dash and quote variants, collapses whitespace, and
-    // lowercases while retaining each token's original letter case for the
-    // Roman-numeral uniform-case rule.
-    let mut tokens = Vec::new();
-    for raw in trimmed.split(|c: char| c.is_whitespace()) {
-        if raw.is_empty() {
-            continue;
-        }
-        let mut text = String::with_capacity(raw.len());
-        let mut saw_upper = false;
-        let mut saw_lower = false;
-        for c in raw.chars() {
-            if is_ignorable_char(c) {
+        // A single pass over whitespace-separated tokens strips zero-width
+        // characters, folds dash and quote variants, collapses whitespace, and
+        // lowercases while retaining each token's original letter case for the
+        // Roman-numeral uniform-case rule.
+        self.token_count = 0;
+        for raw in trimmed.split(|c: char| c.is_whitespace()) {
+            if raw.is_empty() {
                 continue;
             }
-            if c.is_ascii_uppercase() {
-                saw_upper = true;
+            let token_index = self.token_count;
+            if token_index == self.tokens.len() {
+                self.tokens.push(NormalizedToken {
+                    text: String::new(),
+                    case: LetterCase::None,
+                });
             }
-            if c.is_ascii_lowercase() {
-                saw_lower = true;
+            let slot = &mut self.tokens[token_index];
+            slot.text.clear();
+            slot.case = LetterCase::None;
+            let mut saw_upper = false;
+            let mut saw_lower = false;
+            for c in raw.chars() {
+                if is_ignorable_char(c) {
+                    continue;
+                }
+                if c.is_ascii_uppercase() {
+                    saw_upper = true;
+                }
+                if c.is_ascii_lowercase() {
+                    saw_lower = true;
+                }
+                let folded = match c {
+                    '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+                    '\u{2018}' | '\u{2019}' => '\'',
+                    '\u{201C}' | '\u{201D}' => '"',
+                    other => other,
+                };
+                for lower in folded.to_lowercase() {
+                    slot.text.push(lower);
+                }
             }
-            let folded = match c {
-                '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-                '\u{2018}' | '\u{2019}' => '\'',
-                '\u{201C}' | '\u{201D}' => '"',
-                other => other,
+            if slot.text.is_empty() {
+                continue;
+            }
+            slot.case = match (saw_upper, saw_lower) {
+                (true, true) => LetterCase::Mixed,
+                (true, false) => LetterCase::Upper,
+                (false, true) => LetterCase::Lower,
+                (false, false) => LetterCase::None,
             };
-            for lower in folded.to_lowercase() {
-                text.push(lower);
+            self.token_count += 1;
+        }
+        if self.token_count == 0 {
+            return None;
+        }
+        let tokens = &self.tokens[..self.token_count];
+        self.exact.clear();
+        for (index, token) in tokens.iter().enumerate() {
+            if index > 0 {
+                self.exact.push(' ');
             }
+            self.exact.push_str(&token.text);
         }
-        if text.is_empty() {
-            continue;
+        if self.exact.is_empty() {
+            return None;
         }
-        let case = match (saw_upper, saw_lower) {
-            (true, true) => LetterCase::Mixed,
-            (true, false) => LetterCase::Upper,
-            (false, true) => LetterCase::Lower,
-            (false, false) => LetterCase::None,
-        };
-        tokens.push(NormalizedToken { text, case });
+        let numeric_present = build_numeric_template(
+            tokens,
+            &self.exact,
+            &mut self.template,
+            &mut self.values,
+            &mut self.pagination_positions,
+        );
+        let numeric = numeric_present.then(|| NumericAnalysis {
+            template: &self.template,
+            values: &self.values,
+        });
+        Some(CandidateAnalysis {
+            exact: &self.exact,
+            numeric,
+        })
     }
-    if tokens.is_empty() {
-        return None;
-    }
-    let exact = tokens
-        .iter()
-        .map(|token| token.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if exact.is_empty() {
-        return None;
-    }
-    let numeric = numeric_template(&tokens, &exact);
-    Some(LineAnalysis { exact, numeric })
 }
 
 fn decimal_digit_value(c: char) -> Option<u64> {
@@ -819,17 +963,18 @@ fn is_page_cue(token: &str) -> bool {
     matches!(token, "page" | "p." | "p" | "pg" | "pg.")
 }
 
-/// If the whole normalised line is a recognised pagination form, return the
-/// token indices that hold its numeric or Roman positions.
-fn pagination_number_positions(tokens: &[NormalizedToken]) -> Option<Vec<usize>> {
+/// If the whole normalised line is a recognised pagination form, fill
+/// `positions` with the token indices that hold its numeric or Roman positions.
+fn pagination_number_positions(tokens: &[NormalizedToken], positions: &mut Vec<usize>) -> bool {
+    positions.clear();
     match tokens {
-        [token] if is_numeric_word(token) => Some(vec![0]),
-        [cue, token] if is_page_cue(&cue.text) && is_numeric_word(token) => Some(vec![1]),
+        [token] if is_numeric_word(token) => positions.push(0),
+        [cue, token] if is_page_cue(&cue.text) && is_numeric_word(token) => positions.push(1),
         [left, token, right] if left.text == "-" && right.text == "-" && is_numeric_word(token) => {
-            Some(vec![1])
+            positions.push(1);
         }
         [first, of, last] if of.text == "of" && is_numeric_word(first) && is_numeric_word(last) => {
-            Some(vec![0, 2])
+            positions.extend([0, 2]);
         }
         [cue, first, of, last]
             if is_page_cue(&cue.text)
@@ -837,10 +982,11 @@ fn pagination_number_positions(tokens: &[NormalizedToken]) -> Option<Vec<usize>>
                 && of.text == "of"
                 && is_numeric_word(last) =>
         {
-            Some(vec![1, 3])
+            positions.extend([1, 3]);
         }
-        _ => None,
+        _ => return false,
     }
+    true
 }
 
 fn is_currency_or_percent(c: char) -> bool {
@@ -984,33 +1130,39 @@ fn has_heading_keyword(tokens: &[NormalizedToken]) -> bool {
     })
 }
 
-fn numeric_template(tokens: &[NormalizedToken], exact: &str) -> Option<NumericTemplate> {
+fn build_numeric_template(
+    tokens: &[NormalizedToken],
+    exact: &str,
+    template: &mut String,
+    values: &mut SlotValues,
+    pagination_positions: &mut Vec<usize>,
+) -> bool {
     if exact.chars().any(is_currency_or_percent) {
-        return None;
+        return false;
     }
     if has_decimal_or_grouped_amount(exact) || has_outline_prefix(exact) {
-        return None;
+        return false;
     }
 
-    let pagination_positions = pagination_number_positions(tokens);
-    let mut transformed_tokens = Vec::with_capacity(tokens.len());
-    let mut values = Vec::new();
-
+    let has_pagination_positions = pagination_number_positions(tokens, pagination_positions);
+    values.clear();
+    template.clear();
     for (token_index, token) in tokens.iter().enumerate() {
-        let collapse_roman = pagination_positions
-            .as_ref()
-            .is_some_and(|positions| positions.contains(&token_index));
+        if token_index > 0 {
+            template.push(' ');
+        }
+        let collapse_roman =
+            has_pagination_positions && pagination_positions.contains(&token_index);
         if collapse_roman && let Some(value) = roman_value(token) {
-            transformed_tokens.push("#".to_string());
+            template.push('#');
             values.push(Some(value));
             continue;
         }
 
-        let mut transformed = String::with_capacity(token.text.len());
         let mut chars = token.text.chars().peekable();
         while let Some(c) = chars.next() {
             let Some(first_digit) = decimal_digit_value(c) else {
-                transformed.push(c);
+                template.push(c);
                 continue;
             };
             let mut value = Some(first_digit);
@@ -1025,59 +1177,135 @@ fn numeric_template(tokens: &[NormalizedToken], exact: &str) -> Option<NumericTe
                         .and_then(|scaled| scaled.checked_add(next_digit))
                 });
             }
-            transformed.push('#');
+            template.push('#');
             values.push(value);
         }
-        transformed_tokens.push(transformed);
     }
 
     if values.is_empty() {
-        return None;
+        return false;
     }
-    if values.len() == 1 && pagination_positions.is_none() && has_heading_keyword(tokens) {
-        return None;
+    if values.len() == 1 && !has_pagination_positions && has_heading_keyword(tokens) {
+        return false;
     }
-    let template = transformed_tokens.join(" ");
-    if template == exact {
-        return None;
-    }
-    Some(NumericTemplate { template, values })
+    template != exact
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ClusterKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ClusterScope {
     band: FurnitureBand,
     slot: usize,
     fingerprint: FurnitureFingerprint,
-    template: String,
 }
 
-struct Occurrence {
-    page_index: usize,
-    values: Vec<Option<u64>>,
+#[derive(Clone, Copy)]
+enum ClusterValues<'a> {
+    Exact,
+    Numeric(&'a SlotValues),
+}
+
+impl ClusterValues<'_> {
+    fn fingerprint(&self) -> FurnitureFingerprint {
+        match self {
+            Self::Exact => FurnitureFingerprint::Exact,
+            Self::Numeric(_) => FurnitureFingerprint::NumericTemplate,
+        }
+    }
+
+    fn into_first_values(self) -> FirstValues {
+        match self {
+            Self::Exact => FirstValues::Empty,
+            Self::Numeric(values) => FirstValues::from_slot_values(values),
+        }
+    }
 }
 
 enum FirstValues {
     Empty,
     One(u64),
-    Boxed(Box<[Option<u64>]>),
+    Boxed(SlotValues),
 }
 
 impl FirstValues {
-    fn from_vec(values: Vec<Option<u64>>) -> Self {
-        match values.as_slice() {
-            [] => Self::Empty,
-            [Some(value)] => Self::One(*value),
-            _ => Self::Boxed(values.into_boxed_slice()),
+    fn from_slot_values(values: &SlotValues) -> Self {
+        if values.len() == 1
+            && let Some(value) = values.get(0)
+        {
+            return Self::One(value);
+        }
+        Self::Boxed(values.clone())
+    }
+}
+
+/// Flat compact storage for a numeric-template cluster's per-occurrence slot
+/// values. Rows keep their individual lengths because a template string can
+/// collide across inputs with different literal-`#` placements, and the pair
+/// check compares rows only when their lengths match.
+#[derive(Default)]
+struct NumericTable {
+    row_ends: Vec<usize>,
+    values: Vec<u64>,
+    overflow_bits: Vec<u64>,
+}
+
+impl NumericTable {
+    fn push_first_row(&mut self, first: FirstValues) {
+        match first {
+            FirstValues::Empty => self.row_ends.push(0),
+            FirstValues::One(value) => {
+                self.values.push(value);
+                self.row_ends.push(self.values.len());
+            }
+            FirstValues::Boxed(values) => self.push_row(&values),
         }
     }
 
-    fn into_vec(self) -> Vec<Option<u64>> {
-        match self {
-            Self::Empty => Vec::new(),
-            Self::One(value) => vec![Some(value)],
-            Self::Boxed(values) => values.into_vec(),
+    fn push_row(&mut self, row: &SlotValues) {
+        let SlotValues {
+            values,
+            overflow_bits,
+        } = row;
+        let start = self.values.len();
+        if self.values.is_empty() && self.row_ends.is_empty() {
+            self.values.clone_from(values);
+            self.overflow_bits.clone_from(overflow_bits);
+        } else {
+            self.values.extend_from_slice(values);
+            for (word_index, &word) in overflow_bits.iter().enumerate() {
+                let mut remaining = word;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros() as usize;
+                    set_bitset_bit(&mut self.overflow_bits, start + word_index * 64 + bit);
+                    remaining &= remaining - 1;
+                }
+            }
         }
+        self.row_ends.push(self.values.len());
+    }
+
+    fn first_row_len(&self) -> usize {
+        self.row_ends.first().copied().unwrap_or(0)
+    }
+
+    fn row_start(&self, row: usize) -> usize {
+        if row == 0 {
+            0
+        } else {
+            self.row_ends.get(row - 1).copied().unwrap_or(0)
+        }
+    }
+
+    fn row_len(&self, row: usize) -> usize {
+        let start = self.row_start(row);
+        self.row_ends
+            .get(row)
+            .copied()
+            .unwrap_or(start)
+            .saturating_sub(start)
+    }
+
+    fn flat_value(&self, index: usize) -> Option<u64> {
+        compact_value_at(&self.values, &self.overflow_bits, index)
     }
 }
 
@@ -1098,12 +1326,15 @@ struct Cluster<'a> {
     fingerprint: FurnitureFingerprint,
     template: String,
     sample: &'a str,
-    occurrences: Vec<Occurrence>,
+    /// Page indices in strictly ascending discovery order.
+    occurrences: Vec<usize>,
+    /// Slot values aligned with `occurrences`, present for numeric templates.
+    numeric: Option<NumericTable>,
 }
 
 struct DiscoveryState<'a> {
     /// Interning map only: output order always comes from `first_seen_seq`.
-    interner: HashMap<ClusterKey, InternedCluster<'a>>,
+    interner: HashMap<ClusterScope, HashMap<String, InternedCluster<'a>>>,
     clusters: Vec<Cluster<'a>>,
     candidate_counts: [Vec<usize>; 2],
     exact_cluster_counts: [Vec<usize>; 2],
@@ -1125,118 +1356,116 @@ impl<'a> DiscoveryState<'a> {
         &mut self,
         band: FurnitureBand,
         slot: usize,
-        fingerprint: FurnitureFingerprint,
-        template: String,
+        template: &str,
         sample: &'a str,
-        occurrence: Occurrence,
+        page_index: usize,
+        values: ClusterValues,
     ) {
-        let key = ClusterKey {
+        let fingerprint = values.fingerprint();
+        let scope = ClusterScope {
             band,
             slot,
             fingerprint,
-            template,
         };
-        match self.interner.entry(key) {
-            Entry::Vacant(entry) => {
-                if fingerprint == FurnitureFingerprint::Exact
-                    && let Some(count) = self.exact_cluster_counts[band.index()].get_mut(slot)
-                {
-                    *count += 1;
-                }
-                let first_seen_seq = self.next_seq;
-                self.next_seq += 1;
-                entry.insert(InternedCluster::Pending {
+        let by_template = self.interner.entry(scope).or_default();
+        let Some(existing) = by_template.get_mut(template) else {
+            if fingerprint == FurnitureFingerprint::Exact
+                && let Some(count) = self.exact_cluster_counts[band.index()].get_mut(slot)
+            {
+                *count += 1;
+            }
+            let first_seen_seq = self.next_seq;
+            self.next_seq += 1;
+            by_template.insert(
+                template.to_owned(),
+                InternedCluster::Pending {
                     first_seen_seq,
-                    first_page: occurrence.page_index,
+                    first_page: page_index,
                     sample,
-                    first_values: FirstValues::from_vec(occurrence.values),
+                    first_values: values.into_first_values(),
+                },
+            );
+            return;
+        };
+        match existing {
+            InternedCluster::Pending { first_page, .. } => {
+                if *first_page == page_index {
+                    return;
+                }
+                let index = self.clusters.len();
+                let owned_template = template.to_owned();
+                let previous = std::mem::replace(existing, InternedCluster::Promoted(index));
+                let InternedCluster::Pending {
+                    first_seen_seq,
+                    first_page,
+                    sample,
+                    first_values,
+                } = previous
+                else {
+                    unreachable!("occupied pending entry just matched Pending");
+                };
+                let numeric = match values {
+                    ClusterValues::Exact => None,
+                    ClusterValues::Numeric(current) => {
+                        let mut table = NumericTable::default();
+                        table.push_first_row(first_values);
+                        table.push_row(current);
+                        Some(table)
+                    }
+                };
+                self.clusters.push(Cluster {
+                    first_seen_seq,
+                    band,
+                    slot,
+                    fingerprint,
+                    template: owned_template,
+                    sample,
+                    occurrences: vec![first_page, page_index],
+                    numeric,
                 });
             }
-            Entry::Occupied(mut entry) => match entry.get_mut() {
-                InternedCluster::Pending { first_page, .. } => {
-                    if *first_page == occurrence.page_index {
-                        return;
-                    }
-                    let template = entry.key().template.clone();
-                    let index = self.clusters.len();
-                    let previous = entry.insert(InternedCluster::Promoted(index));
-                    let InternedCluster::Pending {
-                        first_seen_seq,
-                        first_page,
-                        sample,
-                        first_values,
-                    } = previous
-                    else {
-                        unreachable!("occupied pending entry just matched Pending");
-                    };
-                    self.clusters.push(Cluster {
-                        first_seen_seq,
-                        band,
-                        slot,
-                        fingerprint,
-                        template,
-                        sample,
-                        occurrences: vec![
-                            Occurrence {
-                                page_index: first_page,
-                                values: first_values.into_vec(),
-                            },
-                            occurrence,
-                        ],
-                    });
-                }
-                InternedCluster::Promoted(index) => {
-                    let cluster = &mut self.clusters[*index];
-                    if cluster
-                        .occurrences
-                        .last()
-                        .is_none_or(|last| last.page_index != occurrence.page_index)
+            InternedCluster::Promoted(index) => {
+                let cluster = &mut self.clusters[*index];
+                if cluster.occurrences.last() != Some(&page_index) {
+                    cluster.occurrences.push(page_index);
+                    if let ClusterValues::Numeric(current) = values
+                        && let Some(numeric) = cluster.numeric.as_mut()
                     {
-                        cluster.occurrences.push(occurrence);
+                        numeric.push_row(current);
                     }
                 }
-            },
+            }
         }
     }
 
     fn register_candidate(
         &mut self,
-        line: &PhysicalLine<'a>,
+        trimmed: &'a str,
+        analysis: &CandidateAnalysis<'_>,
         band: FurnitureBand,
         slot: usize,
         page_index: usize,
     ) {
-        let trimmed = line.content.trim();
-        let Some(analysis) = analyze_candidate(trimmed) else {
-            return;
-        };
         let band_index = band.index();
         if let Some(count) = self.candidate_counts[band_index].get_mut(slot) {
             *count += 1;
         }
-        let LineAnalysis { exact, numeric } = analysis;
         self.intern_cluster(
             band,
             slot,
-            FurnitureFingerprint::Exact,
-            exact,
+            analysis.exact,
             trimmed,
-            Occurrence {
-                page_index,
-                values: Vec::new(),
-            },
+            page_index,
+            ClusterValues::Exact,
         );
-        if let Some(numeric) = numeric {
+        if let Some(numeric) = &analysis.numeric {
             self.intern_cluster(
                 band,
                 slot,
-                FurnitureFingerprint::NumericTemplate,
                 numeric.template,
                 trimmed,
-                Occurrence {
-                    page_index,
-                    values: numeric.values,
-                },
+                page_index,
+                ClusterValues::Numeric(numeric.values),
             );
         }
     }
@@ -1265,104 +1494,154 @@ fn discovery_split(non_empty: usize, header_lines: usize, footer_lines: usize) -
     }
 }
 
-fn numeric_pair_valid(previous: &Occurrence, current: &Occurrence, tracked: usize) -> bool {
-    if previous.values.len() != current.values.len() || tracked >= previous.values.len() {
-        return false;
+#[cfg(test)]
+thread_local! {
+    // Deterministic work evidence for numeric-dense scaling tests: counts the
+    // slot comparisons performed by numeric run detection.
+    static NUMERIC_SLOT_COMPARISONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_numeric_slot_comparison() {
+    NUMERIC_SLOT_COMPARISONS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn reset_numeric_slot_comparisons() {
+    NUMERIC_SLOT_COMPARISONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn numeric_slot_comparisons() -> usize {
+    NUMERIC_SLOT_COMPARISONS.with(std::cell::Cell::get)
+}
+
+/// The single slot that can track pagination between two consecutive
+/// occurrences. A valid pair differs in exactly one slot, every other slot is
+/// present and equal, and that slot's value advances by a positive delta no
+/// larger than the page gap.
+fn numeric_transition(
+    cluster: &Cluster<'_>,
+    numeric: &NumericTable,
+    transition: usize,
+    slot_count: usize,
+) -> Option<usize> {
+    let previous_len = numeric.row_len(transition);
+    if previous_len != numeric.row_len(transition + 1) {
+        return None;
     }
-    let (Some(previous_value), Some(current_value)) =
-        (previous.values[tracked], current.values[tracked])
-    else {
-        return false;
-    };
-    let Some(delta_value) = current_value.checked_sub(previous_value) else {
-        return false;
-    };
-    if delta_value == 0 {
-        return false;
-    }
-    let delta_page = current.page_index.saturating_sub(previous.page_index);
-    if delta_page == 0 || (delta_value as u128) > (delta_page as u128) {
-        return false;
-    }
-    for slot in 0..previous.values.len() {
-        if slot == tracked {
-            continue;
-        }
-        let (Some(a), Some(b)) = (previous.values[slot], current.values[slot]) else {
-            return false;
+    let previous_start = numeric.row_start(transition);
+    let current_start = numeric.row_start(transition + 1);
+    let mut differing: Option<(usize, u64, u64)> = None;
+    for slot in 0..previous_len {
+        #[cfg(test)]
+        note_numeric_slot_comparison();
+        let (Some(previous_value), Some(current_value)) = (
+            numeric.flat_value(previous_start + slot),
+            numeric.flat_value(current_start + slot),
+        ) else {
+            return None;
         };
-        if a != b {
-            return false;
+        if previous_value != current_value {
+            if differing.is_some() {
+                return None;
+            }
+            differing = Some((slot, previous_value, current_value));
         }
     }
-    true
+    let (tracked, previous_value, current_value) = differing?;
+    if tracked >= slot_count {
+        return None;
+    }
+    let delta_value = current_value.checked_sub(previous_value)?;
+    if delta_value == 0 {
+        return None;
+    }
+    let previous_page = cluster.occurrences[transition];
+    let current_page = cluster.occurrences[transition + 1];
+    let delta_page = current_page.saturating_sub(previous_page);
+    if delta_page == 0 || (delta_value as u128) > (delta_page as u128) {
+        return None;
+    }
+    Some(tracked)
+}
+
+/// Visit every maximal same-slot run of consecutive valid transitions as
+/// `(tracked_slot, first_occurrence, occurrence_count)`.
+fn visit_numeric_runs(
+    cluster: &Cluster<'_>,
+    numeric: &NumericTable,
+    slot_count: usize,
+    mut visit: impl FnMut(usize, usize, usize),
+) {
+    let occurrence_count = cluster.occurrences.len();
+    if occurrence_count < 2 {
+        return;
+    }
+    let mut segment_label = numeric_transition(cluster, numeric, 0, slot_count);
+    let mut segment_start = 0usize;
+    for transition in 1..occurrence_count - 1 {
+        let label = numeric_transition(cluster, numeric, transition, slot_count);
+        if label != segment_label {
+            if let Some(slot) = segment_label {
+                let run_len = transition - segment_start + 1;
+                visit(slot, segment_start, run_len);
+            }
+            segment_label = label;
+            segment_start = transition;
+        }
+    }
+    if let Some(slot) = segment_label {
+        visit(slot, segment_start, occurrence_count - segment_start);
+    }
 }
 
 /// Find a single page-tracking numeric slot for a numeric-template cluster,
 /// retain every run of at least `min_pages`, and return the union of those
 /// run pages in ascending physical order.
 fn numeric_run_pages(cluster: &Cluster<'_>, min_pages: usize) -> Option<Vec<usize>> {
-    let occurrences = &cluster.occurrences;
-    let slot_count = occurrences.first()?.values.len();
-    if slot_count == 0 {
+    let numeric = cluster.numeric.as_ref()?;
+    let slot_count = numeric.first_row_len();
+    if slot_count == 0 || cluster.occurrences.len() < min_pages {
         return None;
     }
 
-    let mut best_pages: Vec<usize> = Vec::new();
-    let mut best_max_run = 0usize;
-
-    for tracked in 0..slot_count {
-        let mut retained_pages = Vec::new();
-        let mut max_run = 0usize;
-        let mut run_start = 0usize;
-        let mut run_len = 0usize;
-
-        let mut index = 0usize;
-        while index < occurrences.len() {
-            if run_len == 0 {
-                run_start = index;
-                run_len = 1;
-                index += 1;
-            } else if numeric_pair_valid(&occurrences[index - 1], &occurrences[index], tracked) {
-                run_len += 1;
-                index += 1;
-            } else {
-                if run_len >= min_pages {
-                    retained_pages.extend(
-                        occurrences[run_start..run_start + run_len]
-                            .iter()
-                            .map(|occurrence| occurrence.page_index),
-                    );
-                    max_run = max_run.max(run_len);
-                }
-                run_start = index;
-                run_len = 1;
-                index += 1;
-            }
-        }
+    let mut retained_lens = vec![0usize; slot_count];
+    let mut max_runs = vec![0usize; slot_count];
+    visit_numeric_runs(cluster, numeric, slot_count, |slot, _, run_len| {
         if run_len >= min_pages {
-            retained_pages.extend(
-                occurrences[run_start..run_start + run_len]
-                    .iter()
-                    .map(|occurrence| occurrence.page_index),
-            );
-            max_run = max_run.max(run_len);
+            retained_lens[slot] += run_len;
+            max_runs[slot] = max_runs[slot].max(run_len);
         }
+    });
 
-        if !retained_pages.is_empty()
-            && (retained_pages.len() > best_pages.len()
-                || (retained_pages.len() == best_pages.len() && max_run > best_max_run))
-        {
-            best_pages = retained_pages;
-            best_max_run = max_run;
+    let mut best_slot: Option<usize> = None;
+    for slot in 0..slot_count {
+        let retained_len = retained_lens[slot];
+        if retained_len == 0 {
+            continue;
+        }
+        let better = match best_slot {
+            None => true,
+            Some(best) => {
+                retained_len > retained_lens[best]
+                    || (retained_len == retained_lens[best] && max_runs[slot] > max_runs[best])
+            }
+        };
+        if better {
+            best_slot = Some(slot);
         }
     }
+    let best_slot = best_slot?;
 
-    if best_pages.is_empty() {
-        None
-    } else {
-        Some(best_pages)
-    }
+    let mut pages = Vec::new();
+    visit_numeric_runs(cluster, numeric, slot_count, |slot, start, run_len| {
+        if slot == best_slot && run_len >= min_pages {
+            pages.extend_from_slice(&cluster.occurrences[start..start + run_len]);
+        }
+    });
+    if pages.is_empty() { None } else { Some(pages) }
 }
 
 struct EvidenceContext {
@@ -1484,30 +1763,123 @@ impl SlotPatternLookup {
     }
 }
 
-fn pattern_better(candidate: usize, incumbent: usize, patterns: &[FurniturePattern]) -> bool {
-    let candidate_pattern = &patterns[candidate];
-    let incumbent_pattern = &patterns[incumbent];
-    if candidate_pattern.pages.len() != incumbent_pattern.pages.len() {
-        return candidate_pattern.pages.len() > incumbent_pattern.pages.len();
+fn pattern_better(
+    candidate: usize,
+    incumbent: usize,
+    patterns: &[FurniturePattern],
+    support_page_counts: &[usize],
+) -> bool {
+    let candidate_support = support_page_counts[candidate];
+    let incumbent_support = support_page_counts[incumbent];
+    if candidate_support != incumbent_support {
+        return candidate_support > incumbent_support;
     }
-    let candidate_is_header = candidate_pattern.band == FurnitureBand::Header;
-    let incumbent_is_header = incumbent_pattern.band == FurnitureBand::Header;
+    let candidate_is_header = patterns[candidate].band == FurnitureBand::Header;
+    let incumbent_is_header = patterns[incumbent].band == FurnitureBand::Header;
     if candidate_is_header != incumbent_is_header {
         return candidate_is_header;
     }
     candidate < incumbent
 }
 
-fn analysis_for_line<'cache>(
-    cache: &'cache mut HashMap<usize, Option<LineAnalysis>>,
-    line: &PhysicalLine<'_>,
-) -> Option<&'cache LineAnalysis> {
-    cache
-        .entry(line.index)
-        .or_insert_with(|| analyze_candidate(line.content.trim()))
-        .as_ref()
+/// The largest number of compact candidate lines a single page can retain.
+const MAX_PAGE_CANDIDATES: usize = MAX_LINE_SLOTS * 2;
+
+/// Fixed per-page metadata for the compact candidate lines retained in the
+/// shared flat buffer. `head_indices` and `tail_indices` are candidate offsets
+/// relative to `candidate_offset`; entries may share a candidate when a short
+/// page's header and footer quotas overlap.
+struct PageEdges {
+    page_index: usize,
+    candidate_offset: usize,
+    non_empty_count: usize,
+    head_count: u8,
+    tail_count: u8,
+    head_indices: [u8; MAX_LINE_SLOTS],
+    tail_indices: [u8; MAX_LINE_SLOTS],
 }
 
+/// Split one page once and append only the head and tail non-empty lines that
+/// discovery or matching can examine; interior body lines are never stored.
+fn collect_page_edges<'a>(
+    page: &'a str,
+    page_index: usize,
+    header_lines: usize,
+    footer_lines: usize,
+    candidates: &mut Vec<PhysicalLine<'a>>,
+) -> Option<PageEdges> {
+    let mut head_lines = [None; MAX_LINE_SLOTS];
+    let mut tail_lines = [None; MAX_LINE_SLOTS];
+    let mut head_count = 0usize;
+    let mut tail_count = 0usize;
+    let mut tail_start = 0usize;
+    let mut non_empty_count = 0usize;
+
+    for line in physical_lines(page) {
+        if is_blank_line(line.content) {
+            continue;
+        }
+        non_empty_count += 1;
+        if head_count < header_lines {
+            head_lines[head_count] = Some(line);
+            head_count += 1;
+        }
+        if footer_lines > 0 {
+            if tail_count < footer_lines {
+                tail_lines[(tail_start + tail_count) % footer_lines] = Some(line);
+                tail_count += 1;
+            } else {
+                tail_lines[tail_start] = Some(line);
+                tail_start = (tail_start + 1) % footer_lines;
+            }
+        }
+    }
+    if non_empty_count == 0 {
+        return None;
+    }
+
+    let candidate_offset = candidates.len();
+    for head in &head_lines[..head_count] {
+        candidates.push(head.expect("head slot populated"));
+    }
+    let mut head_indices = [0u8; MAX_LINE_SLOTS];
+    for (slot, index) in head_indices.iter_mut().take(head_count).enumerate() {
+        *index = slot as u8;
+    }
+
+    let mut ascending_tail_indices = [0u8; MAX_LINE_SLOTS];
+    for logical in 0..tail_count {
+        let line = tail_lines[(tail_start + logical) % footer_lines].expect("tail slot populated");
+        let candidate_index = match candidates[candidate_offset..]
+            .iter()
+            .position(|candidate| candidate.index == line.index)
+        {
+            Some(index) => index,
+            None => {
+                let index = candidates.len() - candidate_offset;
+                candidates.push(line);
+                index
+            }
+        };
+        ascending_tail_indices[logical] = candidate_index as u8;
+    }
+    let mut tail_indices = [0u8; MAX_LINE_SLOTS];
+    for slot in 0..tail_count {
+        tail_indices[slot] = ascending_tail_indices[tail_count - 1 - slot];
+    }
+
+    Some(PageEdges {
+        page_index,
+        candidate_offset,
+        non_empty_count,
+        head_count: head_count as u8,
+        tail_count: tail_count as u8,
+        head_indices,
+        tail_indices,
+    })
+}
+
+#[derive(Clone, Copy)]
 struct PageMatch {
     band: FurnitureBand,
     pattern_index: usize,
@@ -1519,17 +1891,24 @@ struct PageMatch {
 
 fn set_page_match(
     matches: &mut [Option<PageMatch>],
+    candidate_index: usize,
     line: &PhysicalLine<'_>,
     band: FurnitureBand,
     pattern_index: usize,
     patterns: &[FurniturePattern],
+    support_page_counts: &[usize],
 ) {
-    let replace = match &matches[line.index] {
+    let replace = match &matches[candidate_index] {
         None => true,
-        Some(existing) => pattern_better(pattern_index, existing.pattern_index, patterns),
+        Some(existing) => pattern_better(
+            pattern_index,
+            existing.pattern_index,
+            patterns,
+            support_page_counts,
+        ),
     };
     if replace {
-        matches[line.index] = Some(PageMatch {
+        matches[candidate_index] = Some(PageMatch {
             band,
             pattern_index,
             byte_start: line.byte_start,
@@ -1542,17 +1921,18 @@ fn set_page_match(
 
 fn choose_slot_pattern(
     lookup: &SlotPatternLookup,
-    analysis: &LineAnalysis,
+    analysis: &CandidateAnalysis<'_>,
     patterns: &[FurniturePattern],
+    support_page_counts: &[usize],
 ) -> Option<usize> {
-    let exact = lookup.exact.get(&analysis.exact).copied();
+    let exact = lookup.exact.get(analysis.exact).copied();
     let numeric = analysis
         .numeric
         .as_ref()
-        .and_then(|numeric| lookup.numeric.get(&numeric.template).copied());
+        .and_then(|numeric| lookup.numeric.get(numeric.template).copied());
     match (exact, numeric) {
         (Some(exact), Some(numeric)) => {
-            if pattern_better(numeric, exact, patterns) {
+            if pattern_better(numeric, exact, patterns, support_page_counts) {
                 Some(numeric)
             } else {
                 Some(exact)
@@ -1579,37 +1959,64 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
     }
 
     let mut discovery = DiscoveryState::new(header_lines, footer_lines);
+    let mut analyzer = CandidateAnalyzer::new();
 
     let mut non_empty_page_count = 0usize;
     let mut non_empty_pages = Vec::new();
+    let mut candidates: Vec<PhysicalLine<'_>> = Vec::new();
+    let mut page_edges: Vec<PageEdges> = Vec::new();
 
     for (page_index, &page) in pages.iter().enumerate() {
-        let lines = split_physical_lines(page);
-        let non_empty_lines: Vec<&PhysicalLine<'_>> = lines
-            .iter()
-            .filter(|line| !is_blank_line(line.content))
-            .collect();
-        if non_empty_lines.is_empty() {
+        let Some(edges) = collect_page_edges(
+            page,
+            page_index,
+            header_lines,
+            footer_lines,
+            &mut candidates,
+        ) else {
             continue;
-        }
+        };
         non_empty_page_count += 1;
         non_empty_pages.push(page_index);
 
         let (head_count, tail_count) =
-            discovery_split(non_empty_lines.len(), header_lines, footer_lines);
-        for (slot, line) in non_empty_lines[..head_count].iter().enumerate() {
-            discovery.register_candidate(line, FurnitureBand::Header, slot, page_index);
+            discovery_split(edges.non_empty_count, header_lines, footer_lines);
+        let candidate_offset = edges.candidate_offset;
+        for (slot, &index) in edges.head_indices.iter().take(head_count).enumerate() {
+            let local_index = usize::from(index);
+            let line = candidates[candidate_offset + local_index];
+            let trimmed = line.content.trim();
+            if let Some(analysis) = analyzer.analyze_candidate(trimmed) {
+                discovery.register_candidate(
+                    trimmed,
+                    &analysis,
+                    FurnitureBand::Header,
+                    slot,
+                    page_index,
+                );
+            }
         }
-        let n = non_empty_lines.len();
-        for slot in 0..tail_count {
-            let line = non_empty_lines[n - 1 - slot];
-            discovery.register_candidate(line, FurnitureBand::Footer, slot, page_index);
+        for (slot, &index) in edges.tail_indices.iter().take(tail_count).enumerate() {
+            let local_index = usize::from(index);
+            let line = candidates[candidate_offset + local_index];
+            let trimmed = line.content.trim();
+            if let Some(analysis) = analyzer.analyze_candidate(trimmed) {
+                discovery.register_candidate(
+                    trimmed,
+                    &analysis,
+                    FurnitureBand::Footer,
+                    slot,
+                    page_index,
+                );
+            }
         }
+        page_edges.push(edges);
     }
 
     if non_empty_page_count < min_pages {
         return FurnitureReport::empty(pages.len(), non_empty_page_count);
     }
+    candidates.shrink_to_fit();
 
     let DiscoveryState {
         mut clusters,
@@ -1654,11 +2061,7 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
     let mut patterns: Vec<FurniturePattern> = Vec::new();
     for cluster in clusters {
         let support_pages = if cluster.fingerprint == FurnitureFingerprint::Exact {
-            cluster
-                .occurrences
-                .iter()
-                .map(|occurrence| occurrence.page_index)
-                .collect()
+            cluster.occurrences.clone()
         } else {
             let Some(pages) = numeric_run_pages(&cluster, min_pages) else {
                 continue;
@@ -1714,89 +2117,114 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         }
     }
 
-    let mut final_lines: Vec<FurnitureLine> = Vec::new();
+    let support_page_counts: Vec<usize> =
+        patterns.iter().map(|pattern| pattern.pages.len()).collect();
+    let mut pattern_pages: Vec<Vec<usize>> = Vec::with_capacity(patterns.len());
+    for pattern in &mut patterns {
+        let mut pages = std::mem::take(&mut pattern.pages);
+        pages.clear();
+        pattern_pages.push(pages);
+    }
+
+    let line_reserve = support_page_counts
+        .iter()
+        .sum::<usize>()
+        .min(candidates.len());
+    let candidate_text_bytes: usize = candidates.iter().map(|line| line.content.len()).sum();
+    let expected_text_reserve = candidate_text_bytes
+        .saturating_mul(line_reserve)
+        .checked_div(candidates.len())
+        .unwrap_or(0);
+    let mut final_lines: Vec<FurnitureLine> = Vec::with_capacity(line_reserve);
     let mut expected = ExpectedLines::default();
-    let mut pattern_pages: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
+    expected.reserve(line_reserve, expected_text_reserve);
 
-    for (page_index, &page) in pages.iter().enumerate() {
-        let lines = split_physical_lines(page);
-        let non_empty_lines: Vec<&PhysicalLine<'_>> = lines
-            .iter()
-            .filter(|line| !is_blank_line(line.content))
-            .collect();
-        if non_empty_lines.is_empty() {
-            continue;
-        }
+    for edges in &page_edges {
+        let page_index = edges.page_index;
+        let candidate_offset = edges.candidate_offset;
+        let head_count = usize::from(edges.head_count);
+        let tail_count = usize::from(edges.tail_count);
+        let mut matches: [Option<PageMatch>; MAX_PAGE_CANDIDATES] = [None; MAX_PAGE_CANDIDATES];
 
-        let mut matches: Vec<Option<PageMatch>> = (0..lines.len()).map(|_| None).collect();
-        let mut analysis_cache: HashMap<usize, Option<LineAnalysis>> = HashMap::new();
-
-        let header_slots = header_lines.min(non_empty_lines.len());
-        for slot in 0..header_slots {
+        for slot in 0..head_count {
             if lookup[0][slot].is_empty() {
                 continue;
             }
-            let line = non_empty_lines[slot];
-            let Some(analysis) = analysis_for_line(&mut analysis_cache, line) else {
+            let local_index = usize::from(edges.head_indices[slot]);
+            let line = candidates[candidate_offset + local_index];
+            let trimmed = line.content.trim();
+            let Some(analysis) = analyzer.analyze_candidate(trimmed) else {
                 continue;
             };
-            let Some(pattern_index) = choose_slot_pattern(&lookup[0][slot], analysis, &patterns)
+            let Some(pattern_index) =
+                choose_slot_pattern(&lookup[0][slot], &analysis, &patterns, &support_page_counts)
             else {
                 continue;
             };
             set_page_match(
                 &mut matches,
-                line,
+                local_index,
+                &line,
                 FurnitureBand::Header,
                 pattern_index,
                 &patterns,
+                &support_page_counts,
             );
         }
 
-        let footer_slots = footer_lines.min(non_empty_lines.len());
-        for slot in 0..footer_slots {
+        for slot in 0..tail_count {
             if lookup[1][slot].is_empty() {
                 continue;
             }
-            let line = non_empty_lines[non_empty_lines.len() - 1 - slot];
-            let Some(analysis) = analysis_for_line(&mut analysis_cache, line) else {
+            let local_index = usize::from(edges.tail_indices[slot]);
+            let line = candidates[candidate_offset + local_index];
+            let trimmed = line.content.trim();
+            let Some(analysis) = analyzer.analyze_candidate(trimmed) else {
                 continue;
             };
-            let Some(pattern_index) = choose_slot_pattern(&lookup[1][slot], analysis, &patterns)
+            let Some(pattern_index) =
+                choose_slot_pattern(&lookup[1][slot], &analysis, &patterns, &support_page_counts)
             else {
                 continue;
             };
             set_page_match(
                 &mut matches,
-                line,
+                local_index,
+                &line,
                 FurnitureBand::Footer,
                 pattern_index,
                 &patterns,
+                &support_page_counts,
             );
         }
 
-        let mut kept_indices = Vec::new();
-        for line in &non_empty_lines {
-            match &matches[line.index] {
+        let mut kept_candidates = [0usize; MAX_PAGE_CANDIDATES];
+        let mut kept_count = 0usize;
+        for &index in &edges.head_indices[..head_count] {
+            let local_index = usize::from(index);
+            match matches[local_index] {
                 Some(page_match) if page_match.band == FurnitureBand::Header => {
-                    kept_indices.push(line.index);
+                    kept_candidates[kept_count] = local_index;
+                    kept_count += 1;
                 }
                 _ => break,
             }
         }
-        for line in non_empty_lines.iter().rev() {
-            match &matches[line.index] {
+        for &index in &edges.tail_indices[..tail_count] {
+            let local_index = usize::from(index);
+            match matches[local_index] {
                 Some(page_match) if page_match.band == FurnitureBand::Footer => {
-                    kept_indices.push(line.index);
+                    kept_candidates[kept_count] = local_index;
+                    kept_count += 1;
                 }
                 _ => break,
             }
         }
-        kept_indices.sort_unstable();
+        kept_candidates[..kept_count].sort_unstable();
 
-        for line_index in kept_indices {
-            let line = &lines[line_index];
-            let Some(page_match) = &matches[line_index] else {
+        for &local_index in &kept_candidates[..kept_count] {
+            let line = candidates[candidate_offset + local_index];
+            let Some(page_match) = matches[local_index] else {
                 continue;
             };
             final_lines.push(FurnitureLine {
@@ -1818,6 +2246,9 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         }
     }
 
+    drop(candidates);
+    drop(page_edges);
+
     let mut old_to_new: Vec<Option<usize>> = vec![None; patterns.len()];
     let mut final_patterns = Vec::new();
     for (old_index, mut pattern) in patterns.into_iter().enumerate() {
@@ -1827,6 +2258,7 @@ pub fn detect_page_furniture(pages: &[&str], options: FurnitureOptions) -> Furni
         let new_index = final_patterns.len();
         old_to_new[old_index] = Some(new_index);
         pattern.pages = std::mem::take(&mut pattern_pages[old_index]);
+        pattern.pages.shrink_to_fit();
         pattern.coverage = pattern.pages.len() as f64 / non_empty_page_count as f64;
         final_patterns.push(pattern);
     }

@@ -105,6 +105,8 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 
+use crate::json_shared_impl::{DecimalInt, drop_iteratively};
+
 /// The smallest integer RFC 8785 permits as an I-JSON safe integer,
 /// `-(2^53 - 1)`.
 pub const JCS_MIN_SAFE_INT: i64 = -((1i64 << 53) - 1);
@@ -184,31 +186,22 @@ pub enum JcsValue {
     Object(Vec<(String, JcsValue)>),
 }
 
-/// Tears a tree down iteratively: a recursively nested `Vec<JcsValue>` would
-/// overflow the call stack at the depths this module supports on both ends,
-/// so each node drains its children onto a work stack instead. One node's own
-/// fields are the only thing the recursive `Drop` still runs on.
+/// Tears a tree down iteratively through the shared crate-private teardown
+/// helper: a recursively nested `Vec<JcsValue>` would overflow the call
+/// stack at the depths this module supports on both ends, so each node
+/// drains its children onto a work stack instead. One node's own fields are
+/// the only thing the recursive `Drop` still runs on.
 impl Drop for JcsValue {
     fn drop(&mut self) {
-        let mut stack: Vec<JcsValue> = Vec::new();
-        drain_children(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain_children(&mut node, &mut stack);
-        }
-    }
-}
-
-/// Moves `node`'s children onto the teardown stack, leaving `node` empty so
-/// its own `Drop` stays shallow.
-fn drain_children(node: &mut JcsValue, stack: &mut Vec<JcsValue>) {
-    match node {
-        JcsValue::Array(items) => stack.append(items),
-        JcsValue::Object(entries) => stack.extend(entries.drain(..).map(|(_, value)| value)),
-        JcsValue::Null
-        | JcsValue::Bool(_)
-        | JcsValue::Int(_)
-        | JcsValue::Float(_)
-        | JcsValue::Str(_) => {}
+        drop_iteratively(self, |node, stack| match node {
+            JcsValue::Array(items) => stack.append(items),
+            JcsValue::Object(entries) => stack.extend(entries.drain(..).map(|(_, value)| value)),
+            JcsValue::Null
+            | JcsValue::Bool(_)
+            | JcsValue::Int(_)
+            | JcsValue::Float(_)
+            | JcsValue::Str(_) => {}
+        });
     }
 }
 
@@ -242,10 +235,8 @@ impl StrSink for Sha256 {
     }
 }
 
-/// The digit spellings the emitter builds from: the first ten are the decimal
-/// digits the integer path indexes, and all sixteen are the lowercase hex
-/// digits of the `\u00xx` escape.
-const DIGITS: [&str; 16] = [
+/// The lowercase hex digit spellings of the `\u00xx` escape.
+const HEX_DIGITS: [&str; 16] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
 ];
 
@@ -293,8 +284,8 @@ fn write_string<S: StrSink>(text: &str, sink: &mut S) {
             Escape::Fixed(spelling) => sink.write(spelling),
             Escape::C0(control) => {
                 sink.write("\\u00");
-                sink.write(DIGITS[usize::from(control >> 4)]);
-                sink.write(DIGITS[usize::from(control & 0xF)]);
+                sink.write(HEX_DIGITS[usize::from(control >> 4)]);
+                sink.write(HEX_DIGITS[usize::from(control & 0xF)]);
             }
         }
         run_start = index + ch.len_utf8();
@@ -305,29 +296,12 @@ fn write_string<S: StrSink>(text: &str, sink: &mut S) {
     sink.write("\"");
 }
 
-/// Writes `value` as plain decimal digits: built right-to-left in a stack
-/// buffer and handed to the sink one digit at a time, because the sink speaks
-/// text and the alternative is a per-integer `format!` allocation on the
-/// number-heavy path. Nineteen bytes cover every i64 magnitude, including
-/// `i64::MIN`'s `2^63`.
+/// Writes `value` as plain decimal digits through the shared stack-buffer
+/// formatter, so the text sink gets the spelling with no per-integer
+/// `format!` allocation on the number-heavy path.
 fn write_int<S: StrSink>(value: i64, sink: &mut S) {
-    if value < 0 {
-        sink.write("-");
-    }
-    let mut magnitude = value.unsigned_abs();
-    let mut digits = [0u8; 19];
-    let mut position = digits.len();
-    loop {
-        position -= 1;
-        digits[position] = (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    for digit in &digits[position..] {
-        sink.write(DIGITS[usize::from(*digit)]);
-    }
+    let decimal = DecimalInt::new(value);
+    sink.write(decimal.as_str());
 }
 
 /// RFC 8785 section 3.2.3 order: lexicographic over UTF-16 code units.

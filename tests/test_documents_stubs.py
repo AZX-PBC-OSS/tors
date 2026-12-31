@@ -880,6 +880,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "XlsxStructure": [
             "sheets",
             "chartsheets",
+            "tabs",
             "defined_names",
             "date1904",
             "unreadable_sheets",
@@ -888,6 +889,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "text_truncated",
             "number_format_omitted",
         ],
+        "XlsxTab": ["name", "kind"],
         "XlsxSheet": [
             "name",
             "state",
@@ -1069,6 +1071,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "HtmlStructure": HtmlStructure,
         "DocxBlock": type(docx.blocks[0]),
         "XlsxSheet": type(xlsx.sheets[0]),
+        "XlsxTab": type(xlsx.tabs[0]),
         "XlsxCell": type(xlsx.sheets[0].cells[0]),
         "XlsxDefinedName": type(xlsx.defined_names[0]),
         "XlsxHyperlink": type(xlsx.sheets[0].hyperlinks[0]),

@@ -2,9 +2,13 @@
 
 Every measurement below names its workload, and derived memory envelopes name
 their inputs. The ledgers are `tests/page_furniture_alloc_scaling.rs`,
+`tests/grounding_alloc_scaling.rs`, `tests/gfm_strip_alloc_scaling.rs`,
+`tests/chunk_truncate_alloc_scaling.rs`, `tests/text_utils_alloc_scaling.rs`,
+`tests/redaction_alloc_scaling.rs`, `tests/scrub_folded_scaling.rs`,
 `tests/test_documents_page_furniture.py`, `tests/test_gil_release.py`,
-`tests/test_performance.py`, `tests/test_scaling_pins.py`, and the bench
-scripts in `tools/` (corpus construction and methodology included there).
+`tests/test_performance.py`, `tests/test_scaling_pins.py`,
+`tests/test_scrub_folded_scaling.py`, and the bench scripts in `tools/`
+(corpus construction and methodology included there).
 
 ## GIL release
 
@@ -22,7 +26,11 @@ the GIL with a periodic detached yield; `chunk_to_offsets` is its GIL-free
 twin).
 `minhash_signature`'s marshalling is bounded by contract (`num_perm` ints,
 ≤ 1024): 11 ms worst gaps over ~460 ms walls at 12 MiB, the ping floor plus
-that bounded list, with no streaming twin warranted.
+that bounded list, with no streaming twin warranted. The report span/sentence
+dict lists (`CompiledRedactor` spans, `scrub_pii_report` / `scrub_secrets_report`
+spans, `ground_sentences` / `grounding_report` sentences) share the chunked
+marshalling too, and PII/secret span names stay static `&'static str` end to
+end, with no per-span owned `String` allocations.
 
 One measured nuance: when the native pass is very fast, the O(output)
 return-marshalling residue is a structurally larger fraction of the wall, and
@@ -39,6 +47,29 @@ Already-normalized 12 MiB text returns the original object after a SIMD
 sentinel scan, skipping the full pipeline: 2.4-7.7 ms where a full pass costs
 100+ ms (16-43x: normalize 123.0 ms → 2.89 ms, finalize 126.3 ms → 7.72 ms,
 min-of-5 build vs build).
+
+## GFM inline stripping
+
+`gfm_strip_impl`'s inline stages borrow the line through `Cow` when a stage
+has nothing to change, and a markup-free line (no backtick, backslash, link
+or image opener, emphasis marker, or autolink bracket) skips the char
+collection and escape table in `strip_emphasis_and_links_at_depth` as well as
+the backtick pass in `lift_code_spans`. `tests/gfm_strip_alloc_scaling.rs`
+pins this with thread-local allocation accounting on ASCII and multibyte
+entity-free prose across 32 to 128 lines on both unescape lanes: the
+allocation call count is unchanged and the only added bytes are the final
+output copy, one copy for the pinned document rather than one per line and
+per stage.
+
+## Redaction folding
+
+`tests/scrub_folded_scaling.rs` bounds folded redaction with thread-local
+allocation accounting: zero-allocation no-edit paths and linear allocation
+growth across a 200 to 3200 repeat ladder for repeated auth headers, the
+cookie/auth wrapper shapes, serialized header arrays, and quoted auth lists.
+`tests/test_scrub_folded_scaling.py` measures the same shapes through
+raw `scrub_log_text` and `CompiledRedactor.scrub`/`scrub_folded` with
+equal-span thread CPU and rejects any doubling above `3.0x` growth.
 
 ## Page furniture
 
@@ -84,8 +115,9 @@ line) fixture through detection plus Python report conversion and bounds its
 procfs `VmHWM` under 300 MiB; off procfs that bound skips after the
 behavioural assertions run. No wall-clock threshold is asserted.
 
-The Python binding holds the packed core report directly and shares only the
-bounded furniture pattern leaves, so converting a report adds no per-line
+The Python binding holds the packed core report directly and builds
+short-lived shared pattern leaves only when `patterns` is accessed, so
+converting a report retains no duplicate pattern storage and adds no per-line
 wrapper allocations. On Linux,
 `tests/test_documents_page_furniture.py::test_retained_report_rss_stays_within_packed_envelope_across_line_counts`
 runs disposable children at 524,288 and 1,048,576 matched lines (16 header and
@@ -120,9 +152,11 @@ algorithmic properties rather than wall-clock measurements:
 - Transient per-call memory holds the `O(m + n)` interned token id vectors
   (`usize` per token), the `O(m)` rolling DP columns, and when
   `token_threshold < 1.0`, one deduplicated `PreparedPattern` per unique query
-  token, the optional up-to-256 KiB flat pair table, and a lazy per-column
-  `Vec<char>` (4 bytes per character) only when a query token exceeds 64
-  characters and enters banded DP.
+  token (its characters plus, for the 1..=64-character Myers range, a
+  128-entry `u64` ASCII lookup table of about 1 KiB or a sparse non-ASCII
+  fallback), the optional up-to-256 KiB flat pair table, and a lazy
+  per-column `Vec<char>` (4 bytes per character) only when a query token
+  exceeds 64 characters and enters banded DP.
 - The opt-in Stage 2 traceback is bounded by `MAX_TRACE_CELLS = 4_194_304` cells
   (4 MiB) for the selected span. That span is at most `2m - 1` tokens, so the
   matrix grows with query length only, never haystack length; a request above
@@ -370,8 +404,9 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   one codepoint count and nothing else: no window consults a level, so not
   even the literal's scan runs.
 - Duplicate separators are deduped at slot construction, so `[None] * 100`
-  costs what `[None]` does (~0.5 ms at a 2000-codepoint budget over 6 MiB)
-  and `[" "] * 100` what `[" "]` does (~9 ms). Before that fix the
+  costs what `[None]` does (~0.75 ms of thread CPU at a 2000-codepoint
+  budget over 6 MiB of prose, the paragraph walk alone) and `[" "] * 100`
+  what `[" "]` does (~9 ms wall). Before that fix the
   per-duplicate spelling was an unbounded, caller-controlled cost
   (`[None] * 100` measured 17.2 s and +3,120 MiB peak RSS; `[" "] * 100`
   790 ms and +1,560 MiB), and between the dedup and the lazy levels a
@@ -392,6 +427,29 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   list first (pure-ASCII text skips the grapheme bitmap entirely):
   `chunk_by_words` over 12 MiB went from ~1.9 s and ~500 MiB transient to
   ~160 ms and ~90 MiB, and to ~52 ms and ~2 MiB once the walk streamed.
+- `chunk_text` and `chunk_text_overlapping` cut on the shared compact
+  `GraphemeIndex` bitmap (ASCII all-ones with CRLF LF bits cleared) and a
+  streaming whitespace tracker advanced over monotonically increasing cuts,
+  instead of two per-cluster `Vec<usize>` arrays (about 16 bytes per
+  codepoint). The hard-cut fallback is the single `GraphemeIndex::hard_cut`
+  implementation. `truncate_to_bounds` and `truncate_to_bytes` bound their
+  grapheme-boundary walks to the prefix without parallel `Vec<usize>` offset
+  grids, using a byte GB3 shortcut when the probe through the budget is pure
+  ASCII and a zero-allocation forward boundary cursor otherwise. Word
+  segmentation reads at most two non-WB4 codepoints of right context rather
+  than scanning a giant word to the document's end. Sentence segmentation
+  scans only a slice extending one char past the last in-budget
+  cluster boundary; SB8's right-context resolution may look further only when
+  a candidate terminator break's lookahead crosses that slice, stopping at
+  the first SB8-significant character, so an unterminated lowercase tail
+  resolves inside the bounded prefix. `truncate_to_grapheme_bounds`
+  and `truncate_ellipsis` share the ASCII shortcut in
+  `last_grapheme_byte_within`. `tests/chunk_truncate_alloc_scaling.rs` pins
+  near-full ASCII chunking and truncation under 2 bytes per input byte on
+  a 1 MiB fixture (versus the former 16-byte-per-codepoint grid), and pins
+  equal allocation for a 64-codepoint budget over 4 KiB and 2 MiB ASCII
+  inputs so small-budget truncation allocation stays independent of the
+  unread tail.
 
 The line and paragraph twins are byte-level scans: `memchr2` hops between
 break bytes behind an 8-byte inline density window (dense break runs never
@@ -506,10 +564,17 @@ sparser list returns' measured stand-in at 170,037 sentences over the same
 exist for the retention that costs: the same sequence, streamed, each
 `__next__` holding the GIL for one tuple without retaining a Python tuple list.
 
-`word_bounds`, `grapheme_bounds`, and `chunk_markdown` share the chunked
-marshalling instead: large lists are built in chunks that periodically release
-the GIL (roughly every 7 ms), keeping a concurrent event loop responsive while
-the list is constructed (pinned in `tests/test_gil_release.py`). The O(spans) tuple
+`word_bounds`, `grapheme_bounds`, `chunk_markdown`, the report span/sentence
+dict lists (`CompiledRedactor.find_spans` / `find_spans_folded` /
+`scrub_report`, `scrub_pii_report`, `scrub_secrets_report`, `highlight`,
+`ground_sentences`, `grounding_report`), and the fold-family marshalling share
+the chunked marshalling instead: large lists are built in chunks that
+periodically release the GIL (roughly every 7 ms), keeping a concurrent event
+loop responsive while the list is constructed (pinned in
+`tests/test_gil_release.py`). PII and secret report span names are static
+`&'static str` values, so those spans pay no owned `String` allocation per
+span.
+The O(spans) tuple
 construction itself does not get cheaper (`word_bounds` on 12 MiB of prose
 still produces 3.67M spans), and one GIL-held cost remains that no chunking
 can spread, belonging to the caller rather than the call: CPython frees a
@@ -552,3 +617,23 @@ token count (single-codepoint tokens, no fold branching) despite ~3x the
 UTF-8 bytes. A 2k-token chunk — the per-hit shape a RAG search calls —
 sits at the ~1 ms thread-hop boundary, which is why `tors.aio.highlight`
 exists.
+
+`tests/grounding_alloc_scaling.rs` pins the bounded-work guarantees with
+thread-local allocation accounting: tokenization makes no further allocations
+past `MAX_TEXT_TOKENS` and `MAX_QUERY_TOKENS` for Latin and CJK inputs, fuzzy
+window matching does not materialize a `DiffOp` vector per window, and the
+grounding report's optional query path reuses the prepared text and sentence
+spans without a second tokenization.
+
+The allocation ledger cannot distinguish stopping from scanning a tail that
+produces no tokens: tokenization yields borrowed slices and the per-segment
+scans allocate nothing, so a regression that keeps walking the unread tail
+while suppressing emission and folding would keep the same allocation counts.
+Complementary thread-CPU scaling cells in `tests/test_scaling_pins.py` cover
+that gap. For both Latin and CJK they compare inputs at roughly 2x and 64x
+`MAX_TEXT_TOKENS` (through a non-matching `highlight`, before lazy sentence
+segmentation) and queries at roughly 2x and 64x `MAX_QUERY_TOKENS` (through
+`ground_sentences`), with a 3.0x gate: capped work measures 0.92-1.05x across
+ten pairs, while walking the unread tail measures ~12-13x for Latin and
+~23-26x for CJK. `tests/test_ground_sentences.py` also pins a ~10 MiB Latin
+query against a tiny query through `ground_sentences`.

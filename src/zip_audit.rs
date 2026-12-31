@@ -7,7 +7,10 @@
 //! The audited entry points are `pub(crate)` because the documents tests drive
 //! this machinery directly; nothing outside the crate can reach them.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 
 use crate::bounded_io::read_bounded_into;
 
@@ -355,7 +358,7 @@ fn audit_declared_pass(
         // The local header is read here so a part the reader would take for a
         // different one is refused before anything inflates, and so a span
         // that runs past the input is named as truncated rather than clamped.
-        let header = local_header(bytes, part)?;
+        local_header(bytes, part)?;
         if !matches!(part.method, 0 | 8) {
             return Err(ZipAuditError::UnsupportedCompressionMethod {
                 part: part.name.to_vec(),
@@ -385,8 +388,6 @@ fn audit_declared_pass(
                 compressed: part.compressed_size,
             });
         }
-        // The span the reader would inflate must be entirely inside the input.
-        compressed_span(bytes, header.data_start, part)?;
     }
     Ok(declared_total)
 }
@@ -429,10 +430,126 @@ pub(crate) struct LocalHeader {
     pub(crate) data_start: usize,
 }
 
-/// Read one part's local file header and verify that it agrees with the
-/// directory record on everything a reader would otherwise take from the
-/// wrong side: the bytes at `header_start` really are a local file header for
-/// this entry's name, compression method, and encryption state.
+/// The exact compressed byte span of one part, with both ends already verified
+/// inside the container's opened length.
+#[derive(Clone, Copy)]
+struct ResolvedSpan {
+    start: u64,
+    len: u64,
+}
+
+/// Why a part's header or span could not be resolved: malformed ZIP bytes
+/// (closed as a `ZipAuditError`) or an environmental failure of the byte
+/// source (the file shrank after open).
+enum PartReadError {
+    Refused(ZipAuditError),
+    Io(std::io::Error),
+}
+
+/// A container's bytes as the part readers see them: an in-memory slice, or a
+/// seekable reader whose opened length is known. Callers verify every range
+/// against [`ContainerSource::opened_len`] before reading, so a range past that
+/// length is malformed ZIP input while a short read inside it is an
+/// environmental reader failure.
+trait ContainerSource {
+    /// Bytes known to exist when the container was opened.
+    fn opened_len(&self) -> u64;
+    /// Copy exactly `buf.len()` bytes at `at`.
+    fn read_exact_at(&mut self, at: u64, buf: &mut [u8]) -> std::io::Result<()>;
+    /// Return exactly `len` bytes at `at`, borrowing an in-memory slice or
+    /// reading a seekable source into a temporary buffer.
+    fn bytes_at(&mut self, at: u64, len: usize) -> std::io::Result<Cow<'_, [u8]>>;
+    /// A bounded byte stream over a resolved compressed span.
+    type Span<'s>: BufRead
+    where
+        Self: 's;
+    /// Seek to the span start and return its byte stream.
+    fn open_span<'s>(&'s mut self, span: &ResolvedSpan) -> std::io::Result<Self::Span<'s>>;
+}
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl<'a> ContainerSource for SliceSource<'a> {
+    type Span<'s>
+        = &'s [u8]
+    where
+        Self: 's;
+
+    fn opened_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&mut self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let range = slice_range(self.0.len(), at, buf.len()).ok_or_else(range_outside)?;
+        buf.copy_from_slice(&self.0[range]);
+        Ok(())
+    }
+
+    fn bytes_at(&mut self, at: u64, len: usize) -> std::io::Result<Cow<'_, [u8]>> {
+        let range = slice_range(self.0.len(), at, len).ok_or_else(range_outside)?;
+        Ok(Cow::Borrowed(&self.0[range]))
+    }
+
+    fn open_span<'s>(&'s mut self, span: &ResolvedSpan) -> std::io::Result<Self::Span<'s>> {
+        let len = usize::try_from(span.len).map_err(|_| range_outside())?;
+        let range = slice_range(self.0.len(), span.start, len).ok_or_else(range_outside)?;
+        Ok(&self.0[range])
+    }
+}
+
+struct SeekableSource<'a, R> {
+    reader: &'a mut R,
+    len: u64,
+}
+
+impl<R: std::io::Read + std::io::Seek> ContainerSource for SeekableSource<'_, R> {
+    type Span<'s>
+        = BufReader<SpanReader<'s, R>>
+    where
+        Self: 's;
+
+    fn opened_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&mut self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        std::io::Seek::seek(&mut *self.reader, std::io::SeekFrom::Start(at))?;
+        std::io::Read::read_exact(&mut *self.reader, buf)
+    }
+
+    fn bytes_at(&mut self, at: u64, len: usize) -> std::io::Result<Cow<'_, [u8]>> {
+        let mut buf = vec![0u8; len];
+        self.read_exact_at(at, &mut buf)?;
+        Ok(Cow::Owned(buf))
+    }
+
+    fn open_span<'s>(&'s mut self, span: &ResolvedSpan) -> std::io::Result<Self::Span<'s>> {
+        std::io::Seek::seek(&mut *self.reader, std::io::SeekFrom::Start(span.start))?;
+        Ok(BufReader::new(SpanReader {
+            inner: &mut *self.reader,
+            remaining: span.len,
+        }))
+    }
+}
+
+fn slice_range(total: usize, at: u64, len: usize) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(at).ok()?;
+    let end = start.checked_add(len)?;
+    (end <= total).then_some(start..end)
+}
+
+fn range_outside() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "the byte range extends past the container length",
+    )
+}
+
+/// The one local-header and compressed-span resolver shared by every ZIP part
+/// reader. It verifies the bytes at `header_start` are a local file header for
+/// this entry's name, compression method, and encryption state, and that the
+/// whole declared compressed span lies inside the container's opened length
+/// before any cap comparison or clamping.
 ///
 /// Deliberately NOT compared: general-purpose bit 3 (streaming writers leave
 /// the local sizes and CRC zero), the local CRC-32, the local compressed and
@@ -440,35 +557,98 @@ pub(crate) struct LocalHeader {
 /// legitimately differs in containers real writers produce (streaming Office
 /// and LibreOffice output, Python's `zipfile`, .NET's `ZipArchive`), and none
 /// of them changes which bytes the reader inflates.
-pub(crate) fn local_header(bytes: &[u8], part: &ZipPart<'_>) -> Result<LocalHeader, ZipAuditError> {
+fn resolve_part<S: ContainerSource>(
+    source: &mut S,
+    part: &ZipPart<'_>,
+) -> Result<ResolvedSpan, PartReadError> {
     if part.strong_encryption {
-        return Err(ZipAuditError::StrongEncryption {
+        return Err(PartReadError::Refused(ZipAuditError::StrongEncryption {
             part: part.name.to_vec(),
-        });
+        }));
     }
     if part.encrypted {
-        return Err(ZipAuditError::EncryptedPart {
+        return Err(PartReadError::Refused(ZipAuditError::EncryptedPart {
+            part: part.name.to_vec(),
+        }));
+    }
+    let unreadable = || {
+        PartReadError::Refused(ZipAuditError::UnreadableLocalHeader {
+            part: part.name.to_vec(),
+        })
+    };
+    let opened_len = source.opened_len();
+    let fixed_end = part.header_start.checked_add(30).ok_or_else(unreadable)?;
+    if fixed_end > opened_len {
+        return Err(unreadable());
+    }
+    let mut fixed = [0u8; 30];
+    source
+        .read_exact_at(part.header_start, &mut fixed)
+        .map_err(PartReadError::Io)?;
+    let Some(offset) = local_header_data_offset(&fixed) else {
+        return Err(unreadable());
+    };
+    let name_len = le16(&fixed, 26).ok_or_else(unreadable)? as usize;
+    let name_end = fixed_end
+        .checked_add(name_len as u64)
+        .ok_or_else(unreadable)?;
+    if name_end > opened_len {
+        return Err(unreadable());
+    }
+    let name = source
+        .bytes_at(fixed_end, name_len)
+        .map_err(PartReadError::Io)?;
+    local_header_matches_part(&fixed, &name, part).map_err(PartReadError::Refused)?;
+    let data_start = part
+        .header_start
+        .checked_add(offset as u64)
+        .ok_or_else(unreadable)?;
+    let span_end = data_start
+        .checked_add(part.compressed_size)
+        .ok_or_else(|| {
+            PartReadError::Refused(ZipAuditError::TruncatedPart {
+                part: part.name.to_vec(),
+            })
+        })?;
+    if span_end > opened_len {
+        return Err(PartReadError::Refused(ZipAuditError::TruncatedPart {
+            part: part.name.to_vec(),
+        }));
+    }
+    Ok(ResolvedSpan {
+        start: data_start,
+        len: part.compressed_size,
+    })
+}
+
+/// Collapse a resolver failure for the in-memory lanes, which have no
+/// environmental I/O to report. A slice source cannot fail a read after the
+/// resolver has checked its range against the slice length.
+fn slice_refusal(err: PartReadError, part: &ZipPart<'_>) -> ZipAuditError {
+    match err {
+        PartReadError::Refused(err) => err,
+        PartReadError::Io(_) => ZipAuditError::UnreadableLocalHeader {
+            part: part.name.to_vec(),
+        },
+    }
+}
+
+/// Read one part's local file header, verify that it agrees with the directory
+/// record on everything a reader would otherwise take from the wrong side, and
+/// verify that its declared compressed span lies entirely inside `bytes`. The
+/// checks live in the shared [`resolve_part`] used by every ZIP audit lane.
+pub(crate) fn local_header(bytes: &[u8], part: &ZipPart<'_>) -> Result<LocalHeader, ZipAuditError> {
+    if usize::try_from(part.header_start).is_err() {
+        return Err(ZipAuditError::UnaddressableHeader {
             part: part.name.to_vec(),
         });
     }
-    let header =
-        usize::try_from(part.header_start).map_err(|_| ZipAuditError::UnaddressableHeader {
+    let mut source = SliceSource(bytes);
+    let span = resolve_part(&mut source, part).map_err(|err| slice_refusal(err, part))?;
+    let data_start =
+        usize::try_from(span.start).map_err(|_| ZipAuditError::UnaddressableHeader {
             part: part.name.to_vec(),
         })?;
-    let unreadable = || ZipAuditError::UnreadableLocalHeader {
-        part: part.name.to_vec(),
-    };
-    let fixed_end = header.checked_add(30).ok_or_else(unreadable)?;
-    let fixed = bytes.get(header..fixed_end).ok_or_else(unreadable)?;
-    let Some(offset) = local_header_data_offset(fixed) else {
-        return Err(unreadable());
-    };
-    let name_len = le16(fixed, 26).ok_or_else(unreadable)? as usize;
-    let name_start = fixed_end;
-    let name_end = name_start.checked_add(name_len).ok_or_else(unreadable)?;
-    let name = bytes.get(name_start..name_end).ok_or_else(unreadable)?;
-    let data_start = header.checked_add(offset).ok_or_else(unreadable)?;
-    local_header_matches_part(fixed, name, part)?;
     Ok(LocalHeader { data_start })
 }
 
@@ -481,7 +661,7 @@ fn local_header_matches_part(
     name: &[u8],
     part: &ZipPart<'_>,
 ) -> Result<(), ZipAuditError> {
-    if name != part.name {
+    if name != part.name.as_ref() {
         return Err(ZipAuditError::LocalHeaderMismatch {
             part: part.name.to_vec(),
             field: "file name",
@@ -512,29 +692,14 @@ fn local_header_matches_part(
     Ok(())
 }
 
-/// The exact span the reader would inflate for `part`: `compressed_size` bytes
-/// from `data_start`, which must lie entirely inside `bytes`. A declared span
-/// past the end of the input is a refusal (the reader would read a truncated
-/// stream), never a silent clamp.
-fn compressed_span<'a>(
-    bytes: &'a [u8],
-    data_start: usize,
-    part: &ZipPart<'_>,
-) -> Result<&'a [u8], ZipAuditError> {
-    let truncated = || ZipAuditError::TruncatedPart {
-        part: part.name.to_vec(),
-    };
-    let compressed = usize::try_from(part.compressed_size).unwrap_or(usize::MAX);
-    let end = data_start.checked_add(compressed).ok_or_else(truncated)?;
-    bytes.get(data_start..end).ok_or_else(truncated)
-}
-
 /// One central-directory entry, the fields the audit and bounded sniffer
-/// consume. `name` borrows directly from the archive bytes (decoded lossily
-/// only on error paths); `header_start` is the LOCAL header's position after
-/// the prepend rebase.
+/// consume. `name` borrows directly from the archive bytes in the in-memory
+/// and single-call seekable lanes, or is detached into an owned buffer when a
+/// resolved directory outlives the region buffer it was parsed from; error
+/// paths decode it lossily. `header_start` is the LOCAL header's position
+/// after the prepend rebase.
 pub(crate) struct ZipPart<'a> {
-    pub(crate) name: &'a [u8],
+    pub(crate) name: Cow<'a, [u8]>,
     pub(crate) method: u16,
     pub(crate) encrypted: bool,
     /// The strong-encryption bit (`0x40`) of the directory record's
@@ -548,11 +713,28 @@ pub(crate) struct ZipPart<'a> {
     pub(crate) header_start: u64,
 }
 
-/// Per-`(base, delta)` memo for EOCD resolution: remembers the largest record
-/// count already fully parsed (so duplicate/subsumed EOCD records skip in
-/// O(1) without re-walking or amplifying memory) and the earliest 1-based
-/// record index where parsing failed (so identical failing candidates skip in
-/// O(1)).
+impl ZipPart<'_> {
+    /// Detach this record's name from the archive or region buffer so the
+    /// whole directory can outlive the walk that parsed it without re-reading
+    /// or re-parsing central-directory bytes.
+    pub(crate) fn to_owned_part(&self) -> ZipPart<'static> {
+        ZipPart {
+            name: Cow::Owned(self.name.to_vec()),
+            method: self.method,
+            encrypted: self.encrypted,
+            strong_encryption: self.strong_encryption,
+            compressed_size: self.compressed_size,
+            uncompressed_size: self.uncompressed_size,
+            crc32: self.crc32,
+            header_start: self.header_start,
+        }
+    }
+}
+
+/// Per-`(base, delta)` memo entry for EOCD resolution: remembers the largest
+/// record count already fully parsed (so duplicate/subsumed EOCD records skip
+/// in O(1) without re-walking) and the earliest 1-based record index where
+/// parsing failed (so identical failing candidates skip in O(1)).
 #[derive(Default)]
 pub(crate) struct DirState {
     parsed_max: u64,
@@ -562,6 +744,73 @@ pub(crate) struct DirState {
 impl DirState {
     pub(crate) fn record_failure(&mut self, at: u64) {
         self.failed_at = Some(self.failed_at.map_or(at, |prev| prev.min(at)));
+    }
+}
+
+/// The most distinct `(base, delta)` directory states one walk memoizes.
+/// Each entry is a key and a [`DirState`]; at this cap the hash table retains
+/// under half a MiB on 64-bit, independent of input length or the
+/// walked-record budget.
+pub(crate) const MAX_DIRECTORY_MEMO_ENTRIES: usize = 4096;
+
+/// Why a bounded directory-state memo refused a new candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirMemoError {
+    CapReached,
+    OutOfMemory,
+}
+
+impl DirMemoError {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::CapReached => {
+                "end-of-directory candidate states exceed this lane's directory-state memo cap"
+            }
+            Self::OutOfMemory => "insufficient memory to retain this lane's directory-state memo",
+        }
+    }
+}
+
+/// Request-local `(base, delta)` directory-state memo shared by every EOCD
+/// walker. Bounded by [`MAX_DIRECTORY_MEMO_ENTRIES`], with fallible allocation
+/// for each new entry, so a varying-delta signature flood fails closed instead
+/// of retaining memory proportional to the input or walked-record budget.
+#[derive(Default)]
+struct DirMemo {
+    states: HashMap<(u64, u64), DirState>,
+}
+
+impl DirMemo {
+    fn state_mut(&mut self, key: (u64, u64)) -> Result<&mut DirState, DirMemoError> {
+        if !self.states.contains_key(&key) {
+            if self.states.len() >= MAX_DIRECTORY_MEMO_ENTRIES {
+                return Err(DirMemoError::CapReached);
+            }
+            self.states
+                .try_reserve(1)
+                .map_err(|_| DirMemoError::OutOfMemory)?;
+        }
+        Ok(self.states.entry(key).or_default())
+    }
+
+    /// Whether a candidate's walk is already implied by the memo: a record
+    /// count no larger than one this key fully parsed, or one that reaches the
+    /// same key's earliest recorded failure.
+    fn skips(&self, base: u64, delta: u64, records: u64) -> bool {
+        self.states.get(&(base, delta)).is_some_and(|state| {
+            records <= state.parsed_max || state.failed_at.is_some_and(|at| records >= at)
+        })
+    }
+
+    fn record_failure(&mut self, base: u64, delta: u64, at: u64) -> Result<(), DirMemoError> {
+        self.state_mut((base, delta))?.record_failure(at);
+        Ok(())
+    }
+
+    fn record_complete(&mut self, base: u64, delta: u64, records: u64) -> Result<(), DirMemoError> {
+        let state = self.state_mut((base, delta))?;
+        state.parsed_max = state.parsed_max.max(records);
+        Ok(())
     }
 }
 
@@ -611,7 +860,7 @@ fn walk_cd_records<'a>(
 /// 1x `bytes.len() / 46`; 2x with a 1,024-record floor leaves headroom for a
 /// genuine fallback candidate while refusing O(K × R) overlapping or
 /// varying-delta amplification fail-closed.
-fn max_audited_cd_records(len: usize) -> u64 {
+pub(crate) fn max_audited_cd_records(len: usize) -> u64 {
     ((len / 46) as u64).saturating_mul(2).max(1024)
 }
 
@@ -630,7 +879,9 @@ fn max_audited_cd_records(len: usize) -> u64 {
 /// the same central-directory record twice, while two distinct records in one
 /// directory sharing a single local header keep distinct offsets and are both
 /// audited. Cumulative record walks across non-subsumed candidates are bounded
-/// by [`max_audited_cd_records`] and fail closed if exceeded.
+/// by [`max_audited_cd_records`], and the request-local directory-state memo
+/// keeps at most [`MAX_DIRECTORY_MEMO_ENTRIES`] entries with fallible
+/// allocation; either bound fails closed when crossed.
 ///
 /// `max_entries` bounds both one candidate's record count (checked before its
 /// walk) and the deduplicated union (checked as it grows), so a directory that
@@ -644,161 +895,10 @@ pub(crate) fn zip_parts(
 }
 
 pub(crate) fn zip_parts_with_index<'a>(
-    mut index: EocdScanIndex<'a>,
+    index: EocdScanIndex<'a>,
     max_entries: usize,
 ) -> Result<Option<Vec<ZipPart<'a>>>, ZipAuditError> {
-    let bytes = index.bytes;
-    let unauditable = ZipAuditError::unparsed;
-    let max_total_records = max_audited_cd_records(bytes.len());
-    let mut walked_records: u64 = 0;
-    let mut saw_signature = false;
-    let mut resolved_any = false;
-    let mut union: Vec<ZipPart<'_>> = Vec::new();
-    let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
-    let mut seen_parts: HashSet<(usize, u64)> = HashSet::new();
-    let mut scratch: Vec<(usize, ZipPart<'_>)> = Vec::new();
-    // Candidates by backward scan on the signature's last byte (the rare
-    // one: memchr's search over the reader's own whole-file range);
-    // `probe` shrinks past each hit so earlier signatures surface next.
-    let mut probe = bytes.len();
-    while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
-        probe = hit;
-        let Some(pos) = hit.checked_sub(3) else { break };
-        if !bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG) {
-            continue;
-        }
-        saw_signature = true;
-        let Some(found) = (match resolve_eocd(&mut index, pos) {
-            Ok(found) => found,
-            Err(EocdIndexError::LimitExceeded) => {
-                return Err(unauditable(
-                    "end-of-directory candidates exceed this lane's signature-index budget",
-                ));
-            }
-            Err(EocdIndexError::OutOfMemory) => {
-                return Err(unauditable(
-                    "insufficient memory to build this lane's end-of-directory signature index",
-                ));
-            }
-        }) else {
-            // The reader rejects this candidate (its disks, its comment,
-            // its zip64 follow-ups) and tries an earlier signature: so
-            // does this scan. Rejection is never silent acceptance of the
-            // remaining bytes; the union below still covers every earlier
-            // candidate that resolves.
-            continue;
-        };
-        let ResolvedEocd {
-            records,
-            base,
-            delta,
-        } = found;
-        if records == 0 {
-            // An empty directory contributes nothing; the reader's own
-            // missing-part error stands for the candidate it picks.
-            resolved_any = true;
-            continue;
-        }
-        let Some(base) = usize::try_from(base).ok() else {
-            continue;
-        };
-        // A record needs at least its 46 fixed bytes: an entry count the
-        // span between the directory's first record and the end of file
-        // cannot physically hold is forged, and walking it is waste (the
-        // reader's own sequential walk would die the same way, rejecting
-        // the candidate).
-        if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
-            continue;
-        }
-        // The per-candidate entry cap: refused before the walk materializes
-        // anything, so a directory claiming millions of records costs one
-        // comparison rather than one allocation per record.
-        if records > max_entries as u64 {
-            return Err(ZipAuditError::TooManyEntries {
-                entries: records,
-                ceiling: max_entries,
-            });
-        }
-        if let Some(state) = seen_dirs.get(&(base, delta)) {
-            if records <= state.parsed_max {
-                resolved_any = true;
-                continue;
-            }
-            if state.failed_at.is_some_and(|at| records >= at) {
-                continue;
-            }
-        }
-        scratch.clear();
-        // The candidate cap above bounds this reservation. Make allocation
-        // failure a refusal rather than an abort while the untrusted walk
-        // materializes its records.
-        scratch.try_reserve(records as usize).map_err(|_| {
-            unauditable("insufficient memory to retain this lane's central-directory entries")
-        })?;
-        match walk_cd_records(
-            bytes,
-            base,
-            records,
-            delta,
-            max_total_records,
-            &mut walked_records,
-            |record_offset, part| scratch.push((record_offset, part)),
-        ) {
-            CdWalkOutcome::BudgetExhausted => {
-                return Err(unauditable(
-                    "end-of-directory candidates exceed this lane's central-directory audit budget",
-                ));
-            }
-            CdWalkOutcome::FailedAt(at_idx) => {
-                seen_dirs
-                    .entry((base, delta))
-                    .or_default()
-                    .record_failure(at_idx);
-                continue;
-            }
-            CdWalkOutcome::Complete => {}
-        }
-        // Only a candidate whose records fully parse counts as resolved:
-        // one whose walk dies mid-record is a candidate the reader's own
-        // walk rejects the same way, so neither side ever reads a partial
-        // take.
-        let state = seen_dirs.entry((base, delta)).or_default();
-        state.parsed_max = state.parsed_max.max(records);
-        resolved_any = true;
-        for (record_offset, part) in scratch.drain(..) {
-            let key = (record_offset, delta);
-            if seen_parts.contains(&key) {
-                continue;
-            }
-            // Refuse the first new entry past the cap, before retaining it.
-            // Both collections reserve fallibly so an allocation failure is
-            // an unauditable-container error rather than a process abort.
-            if union.len() >= max_entries {
-                return Err(ZipAuditError::TooManyEntries {
-                    entries: (union.len() as u64).saturating_add(1),
-                    ceiling: max_entries,
-                });
-            }
-            union.try_reserve(1).map_err(|_| {
-                unauditable("insufficient memory to retain this lane's central-directory entries")
-            })?;
-            seen_parts.try_reserve(1).map_err(|_| {
-                unauditable("insufficient memory to retain this lane's central-directory entries")
-            })?;
-            seen_parts.insert(key);
-            union.push(part);
-        }
-    }
-    if !saw_signature {
-        return Ok(None);
-    }
-    if resolved_any {
-        Ok(Some(union))
-    } else {
-        Err(unauditable(
-            "no end-of-directory candidate resolved to a central directory",
-        ))
-    }
+    walk_eocd_candidates(index, LadderMode::Union { max_entries })
 }
 
 /// The bytes one ZIP directory walk may read, with the offset those bytes sit
@@ -849,14 +949,54 @@ pub(crate) fn first_eocd_zip_parts_with_index<'a>(
 }
 
 fn first_eocd_zip_parts_with_policy<'a>(
-    mut index: EocdScanIndex<'a>,
+    index: EocdScanIndex<'a>,
     refuse_over_cap: bool,
 ) -> Option<Vec<ZipPart<'a>>> {
+    walk_eocd_candidates(index, LadderMode::First { refuse_over_cap })
+        .ok()
+        .flatten()
+}
+
+/// Which candidate policy the shared in-memory EOCD ladder enforces.
+#[derive(Clone, Copy)]
+enum LadderMode {
+    /// Union every resolving candidate, deduplicated by `(record_offset, delta)`
+    /// and capped by `max_entries`.
+    Union { max_entries: usize },
+    /// Return the first resolving candidate from EOF; an over-cap candidate is
+    /// skipped unless `refuse_over_cap` asks the call to fail instead.
+    First { refuse_over_cap: bool },
+}
+
+/// The shared in-memory EOCD candidate ladder behind [`zip_parts_with_index`]
+/// and [`first_eocd_zip_parts_with_policy`]: scan end-of-directory signatures
+/// backward, resolve each candidate through [`resolve_eocd`], apply the lane's
+/// entry cap and physical-fit checks, skip candidates the bounded [`DirMemo`]
+/// already decides, and walk the central-directory records under
+/// [`max_audited_cd_records`].
+///
+/// Every refusal is returned as a [`ZipAuditError`]; the first-resolving lane
+/// maps any refusal to an absent directory in its thin wrapper.
+fn walk_eocd_candidates<'a>(
+    mut index: EocdScanIndex<'a>,
+    mode: LadderMode,
+) -> Result<Option<Vec<ZipPart<'a>>>, ZipAuditError> {
     let bytes = index.bytes;
+    let union_mode = matches!(mode, LadderMode::Union { .. });
     let max_total_records = max_audited_cd_records(bytes.len());
     let mut walked_records: u64 = 0;
-    let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
-    let mut scratch: Vec<ZipPart<'_>> = Vec::new();
+    let mut memo = DirMemo::default();
+    let mut saw_signature = false;
+    let mut resolved_any = false;
+    let mut union: Vec<ZipPart<'a>> = Vec::new();
+    let mut seen_parts: HashSet<(usize, u64)> = HashSet::new();
+    let mut scratch_parts: Vec<ZipPart<'a>> = Vec::new();
+    // Only the union lane records each part's central-directory offset for its
+    // `(record_offset, delta)` deduplication key.
+    let mut scratch_offsets: Vec<usize> = Vec::new();
+    // Candidates by backward scan on the signature's last byte (the rare
+    // one: memchr's search over the reader's own whole-file range);
+    // `probe` shrinks past each hit so earlier signatures surface next.
     let mut probe = bytes.len();
     while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
         probe = hit;
@@ -864,42 +1004,113 @@ fn first_eocd_zip_parts_with_policy<'a>(
         if !bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG) {
             continue;
         }
-        let Some(ResolvedEocd {
+        saw_signature = true;
+        let Some(found) = (match resolve_eocd(&mut index, pos) {
+            Ok(found) => found,
+            Err(EocdIndexError::LimitExceeded) => {
+                return Err(ZipAuditError::unparsed(
+                    "end-of-directory candidates exceed this lane's signature-index budget",
+                ));
+            }
+            Err(EocdIndexError::OutOfMemory) => {
+                return Err(ZipAuditError::unparsed(
+                    "insufficient memory to build this lane's end-of-directory signature index",
+                ));
+            }
+        }) else {
+            // The reader rejects this candidate (its disks, its comment,
+            // its zip64 follow-ups) and tries an earlier signature: so
+            // does this scan. Rejection is never silent acceptance of the
+            // remaining bytes; the union below still covers every earlier
+            // candidate that resolves.
+            continue;
+        };
+        let ResolvedEocd {
             records,
             base,
             delta,
-        }) = (match resolve_eocd(&mut index, pos) {
-            Ok(found) => found,
-            Err(_) => return None,
-        })
-        else {
-            continue;
-        };
+        } = found;
         if records == 0 {
-            return Some(Vec::new());
-        }
-        if records > SNIFF_MAX_ZIP_ENTRIES {
-            if refuse_over_cap {
-                return None;
+            match mode {
+                LadderMode::First { .. } => return Ok(Some(Vec::new())),
+                // An empty directory contributes nothing; the reader's own
+                // missing-part error stands for the candidate it picks.
+                LadderMode::Union { .. } => {
+                    resolved_any = true;
+                    continue;
+                }
             }
-            // Skip an over-cap candidate and keep scanning earlier EOCD
-            // signatures, matching the seekable walker's FirstResolving policy
-            // so a forged trailing ZIP64 decoy cannot hide a real directory.
-            continue;
         }
-        let Some(base) = usize::try_from(base).ok() else {
+        let base = match mode {
+            LadderMode::Union { max_entries } => {
+                let Some(base) = usize::try_from(base).ok() else {
+                    continue;
+                };
+                // A record needs at least its 46 fixed bytes: an entry count
+                // the span between the directory's first record and the end
+                // of file cannot physically hold is forged, and walking it is
+                // waste (the reader's own sequential walk would die the same
+                // way, rejecting the candidate).
+                if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+                    continue;
+                }
+                // The per-candidate entry cap: refused before the walk
+                // materializes anything, so a directory claiming millions of
+                // records costs one comparison rather than one allocation per
+                // record.
+                if records > max_entries as u64 {
+                    return Err(ZipAuditError::TooManyEntries {
+                        entries: records,
+                        ceiling: max_entries,
+                    });
+                }
+                base
+            }
+            LadderMode::First { refuse_over_cap } => {
+                // The sniffing cap is checked before the physical-fit test so
+                // an over-cap directory cannot hide behind a fit rejection.
+                if records > SNIFF_MAX_ZIP_ENTRIES {
+                    if refuse_over_cap {
+                        return Ok(None);
+                    }
+                    // Skip an over-cap candidate and keep scanning earlier EOCD
+                    // signatures, matching the seekable walker's FirstResolving
+                    // policy so a forged trailing ZIP64 decoy cannot hide a real
+                    // directory.
+                    continue;
+                }
+                let Some(base) = usize::try_from(base).ok() else {
+                    continue;
+                };
+                if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+                    continue;
+                }
+                base
+            }
+        };
+        let Ok(record_slots) = usize::try_from(records) else {
             continue;
         };
-        if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+        if memo.skips(base as u64, delta, records) {
             continue;
         }
-        if seen_dirs
-            .get(&(base, delta))
-            .is_some_and(|state| state.failed_at.is_some_and(|at| records >= at))
-        {
-            continue;
+        scratch_parts.clear();
+        // The entry caps above bound these reservations. Make allocation
+        // failure a refusal rather than an abort while the untrusted walk
+        // materializes its records.
+        scratch_parts.try_reserve(record_slots).map_err(|_| {
+            ZipAuditError::unparsed(
+                "insufficient memory to retain this lane's central-directory entries",
+            )
+        })?;
+        if union_mode {
+            scratch_offsets.clear();
+            scratch_offsets.try_reserve(record_slots).map_err(|_| {
+                ZipAuditError::unparsed(
+                    "insufficient memory to retain this lane's central-directory entries",
+                )
+            })?;
         }
-        scratch.clear();
         match walk_cd_records(
             bytes,
             base,
@@ -907,20 +1118,81 @@ fn first_eocd_zip_parts_with_policy<'a>(
             delta,
             max_total_records,
             &mut walked_records,
-            |_, part| scratch.push(part),
+            |record_offset, part| {
+                if union_mode {
+                    scratch_offsets.push(record_offset);
+                }
+                scratch_parts.push(part);
+            },
         ) {
-            CdWalkOutcome::BudgetExhausted => return None,
+            CdWalkOutcome::BudgetExhausted => {
+                return Err(ZipAuditError::unparsed(
+                    "end-of-directory candidates exceed this lane's central-directory audit budget",
+                ));
+            }
             CdWalkOutcome::FailedAt(at_idx) => {
-                seen_dirs
-                    .entry((base, delta))
-                    .or_default()
-                    .record_failure(at_idx);
+                memo.record_failure(base as u64, delta, at_idx)
+                    .map_err(|err| ZipAuditError::unparsed(err.reason()))?;
                 continue;
             }
-            CdWalkOutcome::Complete => return Some(scratch),
+            CdWalkOutcome::Complete => {}
+        }
+        match mode {
+            LadderMode::First { .. } => return Ok(Some(scratch_parts)),
+            LadderMode::Union { max_entries } => {
+                // Only a candidate whose records fully parse counts as
+                // resolved: one whose walk dies mid-record is a candidate the
+                // reader's own walk rejects the same way, so neither side ever
+                // reads a partial take.
+                memo.record_complete(base as u64, delta, records)
+                    .map_err(|err| ZipAuditError::unparsed(err.reason()))?;
+                resolved_any = true;
+                for (&record_offset, part) in scratch_offsets.iter().zip(scratch_parts.drain(..)) {
+                    let key = (record_offset, delta);
+                    if seen_parts.contains(&key) {
+                        continue;
+                    }
+                    // Refuse the first new entry past the cap, before retaining
+                    // it. Both collections reserve fallibly so an allocation
+                    // failure is an unauditable-container error rather than a
+                    // process abort.
+                    if union.len() >= max_entries {
+                        return Err(ZipAuditError::TooManyEntries {
+                            entries: (union.len() as u64).saturating_add(1),
+                            ceiling: max_entries,
+                        });
+                    }
+                    union.try_reserve(1).map_err(|_| {
+                        ZipAuditError::unparsed(
+                            "insufficient memory to retain this lane's central-directory entries",
+                        )
+                    })?;
+                    seen_parts.try_reserve(1).map_err(|_| {
+                        ZipAuditError::unparsed(
+                            "insufficient memory to retain this lane's central-directory entries",
+                        )
+                    })?;
+                    seen_parts.insert(key);
+                    union.push(part);
+                }
+            }
         }
     }
-    None
+    match mode {
+        LadderMode::Union { .. } => {
+            if !saw_signature {
+                return Ok(None);
+            }
+            if resolved_any {
+                Ok(Some(union))
+            } else {
+                Err(ZipAuditError::unparsed(
+                    "no end-of-directory candidate resolved to a central directory",
+                ))
+            }
+        }
+        LadderMode::First { .. } => Ok(None),
+    }
 }
 
 /// The bounded tail window a seekable reader materializes first: room for the
@@ -934,10 +1206,11 @@ pub(crate) const SEEK_TAIL_WINDOW_BYTES: usize = 1024 * 1024;
 /// zip64 end-of-directory record outside the tail window.
 pub(crate) const SEEK_ZIP64_RECORD_CAP: usize = 1024 * 1024;
 
-/// The most a seekable reader materializes for a container's central
-/// directory when it does not fit the tail window: 16 MiB of directory
-/// records plus the 1 MiB tail the zip64 record, locator, and end record live
-/// in (17 MiB total).
+/// The most a seekable reader materializes as its central-directory region
+/// buffer when the directory does not fit the tail window: 16 MiB of
+/// directory records plus the 1 MiB tail the zip64 record, locator, and end
+/// record live in (17 MiB total). Request-local signature-index and
+/// directory-memo tables are bounded separately.
 pub(crate) const SEEK_DIRECTORY_REGION_CAP: usize = 17 * 1024 * 1024;
 
 /// Why a seekable container's directory could not be walked. Callers that owe
@@ -1025,7 +1298,11 @@ enum SeekableDispatch<F> {
 /// [`SEEK_DIRECTORY_REGION_CAP`]), the missing prefix is read once and
 /// prepended so that candidate is resolved before any earlier EOCD in the
 /// tail can hijack the result. At most two expansions run per call, bounding
-/// total I/O and memory to [`SEEK_DIRECTORY_REGION_CAP`].
+/// the materialized directory-region buffer and its I/O to
+/// [`SEEK_DIRECTORY_REGION_CAP`]. Beyond that buffer, one call also retains a
+/// bounded request-local signature index ([`EocdScanIndex`]), a [`DirMemo`]
+/// capped at [`MAX_DIRECTORY_MEMO_ENTRIES`] entries, and at most
+/// [`SNIFF_MAX_ZIP_ENTRIES`] returned records.
 ///
 /// `Ok(None)` means the windows carry no end-of-directory signature at all.
 /// `Err(ZipSeekError::Unresolved)` means a ZIP signature was present but no
@@ -1042,9 +1319,37 @@ where
     walk_seekable_zip_parts(
         reader,
         len,
-        SeekableDispatch::FirstResolving(|r: &mut R, parts: &[ZipPart<'_>]| {
-            inspect.take().expect("FirstResolving runs once")(r, parts)
-        }),
+        SeekableDispatch::FirstResolving(
+            |r: &mut R, parts: &[ZipPart<'_>], _skipped_cap: Option<&'static str>| {
+                inspect.take().expect("FirstResolving runs once")(r, parts)
+            },
+        ),
+        |_| false,
+    )
+}
+
+/// First-resolving sibling of [`with_seekable_zip_parts`] that also reports
+/// whether a closer-to-EOF candidate hit an over-cap refusal before the
+/// resolved directory was reached. The resolved records are still returned
+/// so a caller can reuse one parsed directory while remembering that selected
+/// reads would have refused this container.
+pub(crate) fn with_seekable_zip_parts_recording_cap<R, T>(
+    reader: &mut R,
+    len: u64,
+    inspect: impl FnOnce(&mut R, &[ZipPart<'_>], Option<&'static str>) -> T,
+) -> Result<Option<T>, ZipSeekError>
+where
+    R: std::io::Read + std::io::Seek,
+{
+    let mut inspect = Some(inspect);
+    walk_seekable_zip_parts(
+        reader,
+        len,
+        SeekableDispatch::FirstResolving(
+            |r: &mut R, parts: &[ZipPart<'_>], skipped_cap: Option<&'static str>| {
+                inspect.take().expect("FirstResolving runs once")(r, parts, skipped_cap)
+            },
+        ),
         |_| false,
     )
 }
@@ -1060,10 +1365,15 @@ pub(crate) fn with_seekable_zip_parts_fail_closed<R, T>(
 where
     R: std::io::Read + std::io::Seek,
 {
+    let mut inspect = inspect;
     walk_seekable_zip_parts(
         reader,
         len,
-        SeekableDispatch::SelectedReads(inspect),
+        SeekableDispatch::SelectedReads(
+            |r: &mut R, parts: &[ZipPart<'_>], _skipped_cap: Option<&'static str>| {
+                inspect(r, parts)
+            },
+        ),
         |_| false,
     )
 }
@@ -1082,10 +1392,15 @@ pub(crate) fn inspect_seekable_zip_fail_closed<R, E>(
 where
     R: std::io::Read + std::io::Seek,
 {
+    let mut inspect = inspect;
     walk_seekable_zip_parts(
         reader,
         len,
-        SeekableDispatch::FailClosed(inspect),
+        SeekableDispatch::FailClosed(
+            |r: &mut R, parts: &[ZipPart<'_>], _skipped_cap: Option<&'static str>| {
+                inspect(r, parts)
+            },
+        ),
         |outcome| match outcome {
             Ok(true) => true,
             Ok(false) => false,
@@ -1102,7 +1417,7 @@ fn walk_seekable_zip_parts<R, T, F>(
 ) -> Result<Option<T>, ZipSeekError>
 where
     R: std::io::Read + std::io::Seek,
-    F: FnMut(&mut R, &[ZipPart<'_>]) -> T,
+    F: FnMut(&mut R, &[ZipPart<'_>], Option<&'static str>) -> T,
 {
     let min_allowed_start = len.saturating_sub(SEEK_DIRECTORY_REGION_CAP as u64);
     // The cast is lossless: `min` bounds the length by the window constant.
@@ -1114,7 +1429,7 @@ where
     let max_region_len = len.min(SEEK_DIRECTORY_REGION_CAP as u64) as usize;
     let max_total_records = max_audited_cd_records(max_region_len);
     let mut walked_records: u64 = 0;
-    let mut seen_dirs: HashMap<(u64, u64), DirState> = HashMap::new();
+    let mut seen_dirs = DirMemo::default();
     let mut probe_abs = len;
     let mut saw_signature = false;
     let mut over_cap_reason: Option<&'static str> = None;
@@ -1170,10 +1485,10 @@ where
                     SeekableStep::Resolved(parts) => match &mut dispatch {
                         SeekableDispatch::FirstResolving(inspect)
                         | SeekableDispatch::SelectedReads(inspect) => {
-                            return Ok(Some(inspect(reader, &parts)));
+                            return Ok(Some(inspect(reader, &parts, over_cap_reason)));
                         }
                         SeekableDispatch::FailClosed(inspect) => {
-                            let outcome = inspect(reader, &parts);
+                            let outcome = inspect(reader, &parts, over_cap_reason);
                             if over_cap_reason.is_none() || is_positive_or_io(&outcome) {
                                 return Ok(Some(outcome));
                             }
@@ -1225,7 +1540,7 @@ fn evaluate_seekable_candidate<'a>(
     min_allowed_start: u64,
     max_total_records: u64,
     walked_records: &mut u64,
-    seen_dirs: &mut HashMap<(u64, u64), DirState>,
+    seen_dirs: &mut DirMemo,
 ) -> SeekableStep<'a> {
     let win_base = index.base;
     let abs_pos = win_base + pos as u64;
@@ -1378,13 +1693,18 @@ fn evaluate_seekable_candidate<'a>(
         return SeekableStep::Rejected;
     }
     let abs_cd_base = win_base + cd_buf_pos as u64;
-    if seen_dirs
-        .get(&(abs_cd_base, delta))
-        .is_some_and(|state| state.failed_at.is_some_and(|at| records >= at))
-    {
+    if seen_dirs.skips(abs_cd_base, delta, records) {
         return SeekableStep::Rejected;
     }
+    let Ok(record_slots) = usize::try_from(records) else {
+        return SeekableStep::Rejected;
+    };
     let mut parts = Vec::new();
+    if parts.try_reserve(record_slots).is_err() {
+        return SeekableStep::BudgetExhausted(
+            "insufficient memory to retain this lane's central-directory entries",
+        );
+    }
     match walk_cd_records(
         bytes,
         cd_buf_pos,
@@ -1398,11 +1718,10 @@ fn evaluate_seekable_candidate<'a>(
             "end-of-directory candidates exceed this lane's central-directory audit budget",
         ),
         CdWalkOutcome::FailedAt(at_idx) => {
-            seen_dirs
-                .entry((abs_cd_base, delta))
-                .or_default()
-                .record_failure(at_idx);
-            SeekableStep::Rejected
+            match seen_dirs.record_failure(abs_cd_base, delta, at_idx) {
+                Ok(()) => SeekableStep::Rejected,
+                Err(err) => SeekableStep::BudgetExhausted(err.reason()),
+            }
         }
         CdWalkOutcome::Complete => SeekableStep::Resolved(parts),
     }
@@ -1455,6 +1774,9 @@ pub(crate) enum EocdIndexError {
 /// - ZIP64 (`zip64_first_match`): first matching record per valid ZIP64
 ///   locator hard-capped at `MAX_ZIP64_INDEX_ENTRIES` (~2 MiB on 64-bit),
 ///   answering every query in O(1) time.
+///
+/// Both tables are bounded alongside the separate request-local
+/// directory-state memo capped by [`MAX_DIRECTORY_MEMO_ENTRIES`].
 pub(crate) struct EocdScanIndex<'a> {
     pub(crate) bytes: &'a [u8],
     /// The offset `bytes` sits at in the input (zero for a whole-input walk).
@@ -2143,7 +2465,7 @@ fn parse_cd_record<'a>(
     Some((
         record_end,
         ZipPart {
-            name,
+            name: Cow::Borrowed(name),
             method,
             encrypted: flags & 1 == 1,
             strong_encryption: flags & 0x40 != 0,
@@ -2276,13 +2598,19 @@ fn local_header_data_offset(fixed: &[u8]) -> Option<usize> {
 }
 
 /// Locate a ZIP part's compressed byte span through its local file header,
-/// after [`local_header`] has verified the header is this entry's own.
+/// after [`local_header`] has verified the header is this entry's own and the
+/// declared span lies inside `bytes`.
 fn part_compressed_span<'a>(
     bytes: &'a [u8],
     part: &ZipPart<'_>,
 ) -> Result<&'a [u8], ZipAuditError> {
     let header = local_header(bytes, part)?;
-    compressed_span(bytes, header.data_start, part)
+    let truncated = || ZipAuditError::TruncatedPart {
+        part: part.name.to_vec(),
+    };
+    let len = usize::try_from(part.compressed_size).map_err(|_| truncated())?;
+    let end = header.data_start.checked_add(len).ok_or_else(truncated)?;
+    bytes.get(header.data_start..end).ok_or_else(truncated)
 }
 
 /// The bytes one part inflates to, counted (never materialized: the only
@@ -2330,6 +2658,23 @@ pub(crate) fn part_inflated_bytes(
             let mut decoder = flate2::bufread::DeflateDecoder::new(span);
             let mut count: u64 = 0;
             let hard_stop = limits.max_part_bytes.min(remaining).saturating_add(1);
+            let check_count = |count: u64, consumed: u64| -> Result<(), ZipAuditError> {
+                if count > limits.max_part_bytes {
+                    return Err(ZipAuditError::InflatedPart {
+                        part: part.name.to_vec(),
+                        part_inflated: count,
+                        ceiling: limits.max_part_bytes,
+                    });
+                }
+                if ratio_exceeded(count, consumed, limits) {
+                    return Err(ZipAuditError::InflatedRatio {
+                        part: part.name.to_vec(),
+                        inflated: count,
+                        consumed,
+                    });
+                }
+                Ok(())
+            };
             loop {
                 if count >= hard_stop {
                     break;
@@ -2341,26 +2686,16 @@ pub(crate) fn part_inflated_bytes(
                     Ok(0) => break,
                     Ok(n) => {
                         count += n as u64;
-                        if count > limits.max_part_bytes {
-                            return Err(ZipAuditError::InflatedPart {
-                                part: part.name.to_vec(),
-                                part_inflated: count,
-                                ceiling: limits.max_part_bytes,
-                            });
-                        }
-                        if ratio_exceeded(count, decoder.total_in(), limits) {
-                            return Err(ZipAuditError::InflatedRatio {
-                                part: part.name.to_vec(),
-                                inflated: count,
-                                consumed: decoder.total_in(),
-                            });
-                        }
+                        check_count(count, decoder.total_in())?;
                     }
-                    // a stream that dies mid-part: the reader's own inflate
-                    // dies the same way on the same bytes, so the count so
-                    // far is what it could have produced
+                    // A stream that dies mid-part can emit bytes in the same
+                    // read that reports the error. Count and check those too.
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(_) => {
+                        count = decoder.total_out();
+                        check_count(count, decoder.total_in())?;
+                        break;
+                    }
                 }
             }
             Ok(count)
@@ -2383,144 +2718,109 @@ pub(crate) enum BoundedPart {
 }
 
 /// Read one stored or deflated ZIP part into memory up to `cap` bytes,
-/// stopping at `cap + 1` without trusting declared sizes.
+/// stopping at `cap + 1` without trusting declared sizes. A declared span past
+/// the end of `bytes` is `Unreadable` before any cap comparison, matching the
+/// seekable twin.
 pub(crate) fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> BoundedPart {
-    let Ok(span) = part_compressed_span(bytes, part) else {
-        return BoundedPart::Unreadable;
-    };
-    match part.method {
-        0 => {
-            if span.len() > cap {
-                BoundedPart::ExceedsCap
-            } else {
-                BoundedPart::Ok(span.to_vec())
-            }
-        }
-        8 => inflate_bounded(span, cap),
-        _ => BoundedPart::Unreadable,
-    }
+    let mut source = SliceSource(bytes);
+    read_bounded_part(&mut source, part, cap, false)
 }
 
 /// [`read_zip_part_bounded`]'s seekable twin: read one stored or deflated part
-/// through its LOCAL header (whose name/extra lengths can differ from the
-/// central record's, exactly as [`part_compressed_span`] reads them) by seeking
-/// the reader the directory came from, into memory up to `cap` bytes and never
-/// trusting a declared size. The same name, method, and encryption checks as
-/// the in-memory reader keep both sniffing lanes on one contract.
+/// through the same local-header and compressed-span resolver, into memory up
+/// to `cap` bytes and never trusting a declared size. `len` is the container's
+/// opened length.
 ///
-/// `len` is the container's opened length so genuinely truncated archive spans
-/// (extending past `len`) stay `Unreadable`, while a short read inside
-/// `0..len` (the file shrank after open) stays `Io(UnexpectedEof)`.
+/// Both bounded lanes apply the same truncation rule: a declared span extending
+/// past `len` is `Unreadable` before any cap comparison or clamping, while a
+/// short read inside `0..len` (the file shrank after open) stays
+/// `Io(UnexpectedEof)`.
 pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     len: u64,
     part: &ZipPart<'_>,
     cap: usize,
 ) -> BoundedPart {
-    use std::io::{Error, ErrorKind, Read as _, SeekFrom};
-    if part.strong_encryption || part.encrypted {
-        return BoundedPart::Unreadable;
-    }
-    if part
-        .header_start
-        .checked_add(30)
-        .is_none_or(|end| end > len)
-    {
-        return BoundedPart::Unreadable;
-    }
-    if let Err(err) = reader.seek(SeekFrom::Start(part.header_start)) {
-        return BoundedPart::Io(err);
-    }
-    let mut fixed = [0u8; 30];
-    if let Err(err) = reader.read_exact(&mut fixed) {
-        // The 30-byte header lay inside `0..len` at open time, so even
-        // `UnexpectedEof` here means the file shrank under the read.
-        return BoundedPart::Io(err);
-    }
-    let Some(offset) = local_header_data_offset(&fixed) else {
-        return BoundedPart::Unreadable;
+    let mut source = SeekableSource { reader, len };
+    read_bounded_part(&mut source, part, cap, true)
+}
+
+/// One bounded sniffing read shared by the in-memory and seekable lanes.
+fn read_bounded_part<S: ContainerSource>(
+    source: &mut S,
+    part: &ZipPart<'_>,
+    cap: usize,
+    probe_stored_oversize: bool,
+) -> BoundedPart {
+    use std::io::Read as _;
+
+    let span = match resolve_part(source, part) {
+        Ok(span) => span,
+        Err(PartReadError::Refused(_)) => return BoundedPart::Unreadable,
+        Err(PartReadError::Io(err)) => return BoundedPart::Io(err),
     };
-    let name_len = le16(&fixed, 26).expect("fixed local header is 30 bytes") as usize;
-    let name_end = part
-        .header_start
-        .checked_add(30)
-        .and_then(|start| start.checked_add(name_len as u64));
-    if name_end.is_none_or(|end| end > len) {
-        return BoundedPart::Unreadable;
-    }
-    let mut name = vec![0u8; name_len];
-    if let Err(err) = reader.read_exact(&mut name) {
-        return BoundedPart::Io(err);
-    }
-    if local_header_matches_part(&fixed, &name, part).is_err() {
-        return BoundedPart::Unreadable;
-    }
-    let Some(data_start) = part.header_start.checked_add(offset as u64) else {
-        return BoundedPart::Unreadable;
-    };
-    if data_start > len {
-        return BoundedPart::Unreadable;
-    }
     match part.method {
         0 => {
-            // Stored: the inflated bytes are the compressed span, read
-            // through the +1 sentinel that tells an over-cap part apart
-            // from one that merely fills the cap exactly. A declared span that
-            // extends past `len` is genuinely truncated (`Unreadable`), while a
-            // short read inside `0..len` means the file shrank (`Io`).
-            let span = part.compressed_size.min((cap as u64).saturating_add(1));
-            if data_start.checked_add(span).is_none_or(|end| end > len) {
-                return BoundedPart::Unreadable;
+            if span.len > cap as u64 {
+                if probe_stored_oversize {
+                    // Preserve the seekable lane's cap + 1 read: a file that
+                    // shrank after open is an I/O failure, not a cap result.
+                    let reader = match source.open_span(&span) {
+                        Ok(reader) => reader,
+                        Err(err) => return BoundedPart::Io(err),
+                    };
+                    let probe_len = (cap as u64).saturating_add(1);
+                    let mut out = Vec::new();
+                    if let Err(err) = reader.take(probe_len).read_to_end(&mut out) {
+                        return BoundedPart::Io(err);
+                    }
+                    if out.len() as u64 != probe_len {
+                        return BoundedPart::Io(container_shrank_error());
+                    }
+                }
+                return BoundedPart::ExceedsCap;
             }
-            if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
+            let reader = match source.open_span(&span) {
+                Ok(reader) => reader,
+                Err(err) => return BoundedPart::Io(err),
+            };
+            let mut out = Vec::with_capacity(span.len as usize);
+            if let Err(err) = reader.take(span.len).read_to_end(&mut out) {
                 return BoundedPart::Io(err);
             }
-            let mut out = Vec::new();
-            if let Err(err) = reader.by_ref().take(span).read_to_end(&mut out) {
-                return BoundedPart::Io(err);
+            if out.len() as u64 != span.len {
+                return BoundedPart::Io(container_shrank_error());
             }
-            if (out.len() as u64) < span {
-                return BoundedPart::Io(Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "the container is shorter than the length it was opened with",
-                ));
-            }
-            if out.len() > cap {
-                BoundedPart::ExceedsCap
-            } else {
-                BoundedPart::Ok(out)
-            }
+            BoundedPart::Ok(out)
         }
         8 => {
-            if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
-                return BoundedPart::Io(err);
-            }
-            // Only the bytes inside `data_start..len` existed at open time.
-            // `ExpectedSpanReader` turns a premature EOF before that count into
-            // an environmental `Io(UnexpectedEof)` while delivering a clean
-            // `Ok(0)` at the end of the span so a genuinely truncated deflate
-            // payload inside an intact file remains `Unreadable`.
-            let expected = part.compressed_size.min(len - data_start);
-            let span = ExpectedSpanReader {
-                inner: reader.by_ref(),
-                remaining: expected,
+            let reader = match source.open_span(&span) {
+                Ok(reader) => reader,
+                Err(err) => return BoundedPart::Io(err),
             };
-            inflate_bounded(span, cap)
+            inflate_bounded(reader, cap)
         }
         _ => BoundedPart::Unreadable,
     }
+}
+
+fn container_shrank_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "the container is shorter than the length it was opened with",
+    )
 }
 
 /// Bounded reader over a byte range verified to exist within the file's opened
 /// length: returns `Ok(0)` once `remaining` bytes have been delivered, and
 /// surfaces an environmental `UnexpectedEof` if the underlying reader hits EOF
 /// earlier (meaning the file shrank after open).
-struct ExpectedSpanReader<R> {
-    inner: R,
+struct SpanReader<'a, R> {
+    inner: &'a mut R,
     remaining: u64,
 }
 
-impl<R: std::io::Read> std::io::Read for ExpectedSpanReader<R> {
+impl<R: std::io::Read> std::io::Read for SpanReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.remaining == 0 || buf.is_empty() {
             return Ok(0);
@@ -2530,12 +2830,7 @@ impl<R: std::io::Read> std::io::Read for ExpectedSpanReader<R> {
             .min(buf.len());
         loop {
             match self.inner.read(&mut buf[..limit]) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "the container is shorter than the length it was opened with",
-                    ));
-                }
+                Ok(0) => return Err(container_shrank_error()),
                 Ok(n) => {
                     self.remaining -= n as u64;
                     return Ok(n);
@@ -2547,39 +2842,55 @@ impl<R: std::io::Read> std::io::Read for ExpectedSpanReader<R> {
     }
 }
 
-/// Inflate a deflated ZIP part into memory up to `cap` bytes, stopping at
-/// `cap + 1` without trusting declared sizes. `compressed` is the part's
-/// compressed stream: a sliced span in memory, a bounded file read otherwise.
-fn inflate_bounded<R: std::io::Read>(compressed: R, cap: usize) -> BoundedPart {
-    use std::cell::Cell;
-    use std::io::Read as _;
-    use std::rc::Rc;
+/// Records whether the underlying byte source failed so an inflate error can
+/// be reported as an environmental I/O failure rather than malformed deflate.
+/// flate2 uses overlapping error kinds for the two sides; the flag avoids
+/// guessing from `ErrorKind`.
+struct TrackReader<'a, R> {
+    inner: R,
+    failed: &'a Cell<bool>,
+}
 
-    // flate2 uses overlapping error kinds for malformed deflate and for an
-    // underlying reader. Record which side failed instead of guessing from
-    // ErrorKind, so a reader's `Other` or `InvalidInput` stays an I/O error.
-    struct TrackReader<R> {
-        inner: R,
-        failed: Rc<Cell<bool>>,
-    }
-    impl<R: std::io::Read> std::io::Read for TrackReader<R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            match self.inner.read(buf) {
-                Err(err) if err.kind() != std::io::ErrorKind::Interrupted => {
-                    self.failed.set(true);
-                    Err(err)
-                }
-                result => result,
+impl<R: std::io::Read> std::io::Read for TrackReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Err(err) if err.kind() != std::io::ErrorKind::Interrupted => {
+                self.failed.set(true);
+                Err(err)
             }
+            result => result,
+        }
+    }
+}
+
+impl<R: BufRead> BufRead for TrackReader<'_, R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self.inner.fill_buf() {
+            Err(err) if err.kind() != std::io::ErrorKind::Interrupted => {
+                self.failed.set(true);
+                Err(err)
+            }
+            result => result,
         }
     }
 
-    let failed = Rc::new(Cell::new(false));
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+/// Inflate a deflated ZIP part into memory up to `cap` bytes, stopping at
+/// `cap + 1` without trusting declared sizes. `compressed` is the part's
+/// compressed stream: a sliced span in memory, a bounded file read otherwise.
+fn inflate_bounded<R: BufRead>(compressed: R, cap: usize) -> BoundedPart {
+    use std::io::Read as _;
+
+    let failed = Cell::new(false);
     let tracked = TrackReader {
         inner: compressed,
-        failed: Rc::clone(&failed),
+        failed: &failed,
     };
-    let decoder = flate2::read::DeflateDecoder::new(tracked);
+    let decoder = flate2::bufread::DeflateDecoder::new(tracked);
     let mut capped = decoder.take((cap as u64).saturating_add(1));
     let mut out = Vec::new();
     let mut scratch = [0u8; 8 * 1024];
@@ -2675,142 +2986,28 @@ fn zip_part_error(err: ZipAuditError, produced: u64) -> CheckedPartError {
 }
 
 /// Read one stored or deflated ZIP part into memory up to `cap` bytes,
-/// enforcing the local/central directory match, the inflate-ratio guard above
-/// its floor, and streaming central CRC-32 verification. Stops at `cap + 1`
+/// enforcing the shared local/central directory match and compressed-span
+/// bounds, the inflate-ratio guard above its floor under the caller-supplied
+/// `limits`, and streaming central CRC-32 verification. Stops at `cap + 1`
 /// produced bytes without trusting declared sizes, reporting the actual
-/// produced byte count even when the read overflows or fails.
+/// produced byte count even when the read overflows or fails. A declared span
+/// past the end of `bytes` is refused as a truncated part before any cap
+/// comparison.
 pub(crate) fn read_zip_part_bounded_checked(
     bytes: &[u8],
     part: &ZipPart<'_>,
     cap: usize,
+    limits: &ZipAuditLimits,
 ) -> Result<CheckedPartRead, CheckedPartError> {
-    let header = local_header(bytes, part).map_err(|err| zip_part_error(err, 0))?;
-    let span =
-        compressed_span(bytes, header.data_start, part).map_err(|err| zip_part_error(err, 0))?;
-    read_checked_span(span, part, cap)
-}
-
-fn read_checked_span(
-    span: &[u8],
-    part: &ZipPart<'_>,
-    cap: usize,
-) -> Result<CheckedPartRead, CheckedPartError> {
-    match part.method {
-        0 => {
-            let produced = span.len() as u64;
-            if span.len() > cap {
-                return Ok(CheckedPartRead {
-                    outcome: CheckedPartOutcome::ExceedsCap {
-                        stored_span_len: Some(produced),
-                    },
-                    produced: (cap as u64).saturating_add(1),
-                });
-            }
-            let actual = crc32fast::hash(span);
-            if actual != part.crc32 {
-                return Err(CheckedPartError {
-                    reason: CheckedPartErrorReason::CrcMismatch {
-                        part: part.name.to_vec(),
-                        expected: part.crc32,
-                        actual,
-                    },
-                    produced,
-                });
-            }
-            Ok(CheckedPartRead {
-                outcome: CheckedPartOutcome::Complete(span.to_vec()),
-                produced,
-            })
-        }
-        8 => {
-            use std::io::Read as _;
-            let mut decoder = flate2::bufread::DeflateDecoder::new(span);
-            let limit = (cap as u64).saturating_add(1);
-            let mut produced: u64 = 0;
-            let mut out = Vec::new();
-            let mut hasher = crc32fast::Hasher::new();
-            let mut scratch = [0u8; 16 * 1024];
-            loop {
-                let remaining = limit.saturating_sub(produced);
-                let want = usize::try_from(remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(scratch.len());
-                if want == 0 {
-                    return Ok(CheckedPartRead {
-                        outcome: CheckedPartOutcome::ExceedsCap {
-                            stored_span_len: None,
-                        },
-                        produced,
-                    });
-                }
-                match decoder.read(&mut scratch[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        produced = produced.saturating_add(n as u64);
-                        let consumed = decoder.total_in();
-                        if ratio_exceeded(produced, consumed, &ZipAuditLimits::DEFAULT) {
-                            return Err(CheckedPartError {
-                                reason: CheckedPartErrorReason::Zip(ZipAuditError::InflatedRatio {
-                                    part: part.name.to_vec(),
-                                    inflated: produced,
-                                    consumed,
-                                }),
-                                produced,
-                            });
-                        }
-                        if produced > cap as u64 {
-                            return Ok(CheckedPartRead {
-                                outcome: CheckedPartOutcome::ExceedsCap {
-                                    stored_span_len: None,
-                                },
-                                produced,
-                            });
-                        }
-                        hasher.update(&scratch[..n]);
-                        out.extend_from_slice(&scratch[..n]);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        return Err(CheckedPartError {
-                            reason: CheckedPartErrorReason::MalformedDeflate {
-                                part: part.name.to_vec(),
-                                detail: err.to_string(),
-                            },
-                            produced,
-                        });
-                    }
-                }
-            }
-            let actual = hasher.finalize();
-            if actual != part.crc32 {
-                return Err(CheckedPartError {
-                    reason: CheckedPartErrorReason::CrcMismatch {
-                        part: part.name.to_vec(),
-                        expected: part.crc32,
-                        actual,
-                    },
-                    produced,
-                });
-            }
-            Ok(CheckedPartRead {
-                outcome: CheckedPartOutcome::Complete(out),
-                produced,
-            })
-        }
-        _ => Err(zip_part_error(
-            ZipAuditError::UnsupportedCompressionMethod {
-                part: part.name.to_vec(),
-                method: part.method,
-            },
-            0,
-        )),
-    }
+    let mut source = SliceSource(bytes);
+    read_checked_part(&mut source, part, cap, limits)
 }
 
 /// [`read_zip_part_bounded_checked`]'s seekable twin: reads one stored or
-/// deflated part through its local header into memory up to `cap` bytes with
-/// the same name/method/encryption match, inflate-ratio guard, and streaming
-/// central CRC-32 verification. `len` is the container's opened length so a
+/// deflated part through the same shared local-header and compressed-span
+/// resolver, into memory up to `cap` bytes with the same inflate-ratio guard
+/// under the caller-supplied `limits`, streaming central CRC-32 verification,
+/// and produced byte accounting. `len` is the container's opened length so a
 /// declared span past it is refused as truncated while an environmental short
 /// read inside `0..len` stays an I/O error.
 pub(crate) fn read_zip_part_from_seekable_checked<R: std::io::Read + std::io::Seek>(
@@ -2818,229 +3015,157 @@ pub(crate) fn read_zip_part_from_seekable_checked<R: std::io::Read + std::io::Se
     len: u64,
     part: &ZipPart<'_>,
     cap: usize,
+    limits: &ZipAuditLimits,
 ) -> Result<CheckedPartRead, CheckedPartError> {
-    use std::cell::Cell;
-    use std::io::{Error, ErrorKind, Read as _, SeekFrom};
-    use std::rc::Rc;
+    let mut source = SeekableSource { reader, len };
+    read_checked_part(&mut source, part, cap, limits)
+}
 
-    if part.strong_encryption {
-        return Err(zip_part_error(
-            ZipAuditError::StrongEncryption {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
-    }
-    if part.encrypted {
-        return Err(zip_part_error(
-            ZipAuditError::EncryptedPart {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
-    }
-    if part
-        .header_start
-        .checked_add(30)
-        .is_none_or(|end| end > len)
-    {
-        return Err(zip_part_error(
-            ZipAuditError::UnreadableLocalHeader {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
-    }
-    reader
-        .seek(SeekFrom::Start(part.header_start))
-        .map_err(|err| CheckedPartError {
-            reason: CheckedPartErrorReason::Io(err),
-            produced: 0,
-        })?;
-    let mut fixed = [0u8; 30];
-    reader
-        .read_exact(&mut fixed)
-        .map_err(|err| CheckedPartError {
-            reason: CheckedPartErrorReason::Io(err),
-            produced: 0,
-        })?;
-    let Some(offset) = local_header_data_offset(&fixed) else {
-        return Err(zip_part_error(
-            ZipAuditError::UnreadableLocalHeader {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
+fn read_checked_part<S: ContainerSource>(
+    source: &mut S,
+    part: &ZipPart<'_>,
+    cap: usize,
+    limits: &ZipAuditLimits,
+) -> Result<CheckedPartRead, CheckedPartError> {
+    let span = match resolve_part(source, part) {
+        Ok(span) => span,
+        Err(PartReadError::Refused(err)) => return Err(zip_part_error(err, 0)),
+        Err(PartReadError::Io(err)) => {
+            return Err(CheckedPartError {
+                reason: CheckedPartErrorReason::Io(err),
+                produced: 0,
+            });
+        }
     };
-    let name_len = le16(&fixed, 26).expect("fixed local header is 30 bytes") as usize;
-    let name_end = part
-        .header_start
-        .checked_add(30)
-        .and_then(|start| start.checked_add(name_len as u64));
-    if name_end.is_none_or(|end| end > len) {
-        return Err(zip_part_error(
-            ZipAuditError::UnreadableLocalHeader {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
-    }
-    let mut name = vec![0u8; name_len];
-    reader
-        .read_exact(&mut name)
-        .map_err(|err| CheckedPartError {
-            reason: CheckedPartErrorReason::Io(err),
-            produced: 0,
-        })?;
-    if let Err(err) = local_header_matches_part(&fixed, &name, part) {
-        return Err(zip_part_error(err, 0));
-    }
-    let Some(data_start) = part.header_start.checked_add(offset as u64) else {
-        return Err(zip_part_error(
-            ZipAuditError::UnreadableLocalHeader {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
-    };
-    if data_start > len {
-        return Err(zip_part_error(
-            ZipAuditError::UnreadableLocalHeader {
-                part: part.name.to_vec(),
-            },
-            0,
-        ));
-    }
     if !matches!(part.method, 0 | 8) {
-        return Err(zip_part_error(
-            ZipAuditError::UnsupportedCompressionMethod {
-                part: part.name.to_vec(),
-                method: part.method,
-            },
-            0,
-        ));
+        return Err(unsupported_method(part));
     }
-    if data_start
-        .checked_add(part.compressed_size)
-        .is_none_or(|end| end > len)
-    {
-        return Err(zip_part_error(
-            ZipAuditError::TruncatedPart {
-                part: part.name.to_vec(),
+    if part.method == 0 && span.len > cap as u64 {
+        return Ok(CheckedPartRead {
+            outcome: CheckedPartOutcome::ExceedsCap {
+                stored_span_len: Some(span.len),
             },
-            0,
-        ));
+            produced: (cap as u64).saturating_add(1),
+        });
     }
+    let reader = source.open_span(&span).map_err(|err| CheckedPartError {
+        reason: CheckedPartErrorReason::Io(err),
+        produced: 0,
+    })?;
+    read_checked_span(reader, part, span.len, cap, limits)
+}
+
+fn unsupported_method(part: &ZipPart<'_>) -> CheckedPartError {
+    zip_part_error(
+        ZipAuditError::UnsupportedCompressionMethod {
+            part: part.name.to_vec(),
+            method: part.method,
+        },
+        0,
+    )
+}
+
+/// One checked stored or deflated read over a validated compressed span.
+fn read_checked_span<R: BufRead>(
+    reader: R,
+    part: &ZipPart<'_>,
+    span_len: u64,
+    cap: usize,
+    limits: &ZipAuditLimits,
+) -> Result<CheckedPartRead, CheckedPartError> {
     match part.method {
-        0 => {
-            if part.compressed_size > cap as u64 {
-                return Ok(CheckedPartRead {
-                    outcome: CheckedPartOutcome::ExceedsCap {
-                        stored_span_len: Some(part.compressed_size),
-                    },
-                    produced: (cap as u64).saturating_add(1),
-                });
-            }
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(|err| CheckedPartError {
-                    reason: CheckedPartErrorReason::Io(err),
-                    produced: 0,
-                })?;
-            let mut out = Vec::new();
-            let mut hasher = crc32fast::Hasher::new();
-            let mut scratch = [0u8; 16 * 1024];
-            let mut remaining = part.compressed_size;
-            let mut produced: u64 = 0;
-            while remaining > 0 {
-                let want = usize::try_from(remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(scratch.len());
-                match reader.read(&mut scratch[..want]) {
-                    Ok(0) => {
-                        return Err(CheckedPartError {
-                            reason: CheckedPartErrorReason::Io(Error::new(
-                                ErrorKind::UnexpectedEof,
-                                "the container is shorter than the length it was opened with",
-                            )),
-                            produced,
-                        });
-                    }
-                    Ok(n) => {
-                        remaining -= n as u64;
-                        produced += n as u64;
-                        hasher.update(&scratch[..n]);
-                        out.extend_from_slice(&scratch[..n]);
-                    }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        return Err(CheckedPartError {
-                            reason: CheckedPartErrorReason::Io(err),
-                            produced,
-                        });
-                    }
-                }
-            }
-            let actual = hasher.finalize();
-            if actual != part.crc32 {
+        0 => read_checked_stored(reader, part, span_len),
+        8 => read_checked_deflated(reader, part, cap, limits),
+        _ => Err(unsupported_method(part)),
+    }
+}
+
+fn read_checked_stored<R: BufRead>(
+    mut reader: R,
+    part: &ZipPart<'_>,
+    span_len: u64,
+) -> Result<CheckedPartRead, CheckedPartError> {
+    let mut out = Vec::with_capacity(span_len as usize);
+    let mut hasher = crc32fast::Hasher::new();
+    let mut remaining = span_len;
+    let mut produced: u64 = 0;
+    while remaining > 0 {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
                 return Err(CheckedPartError {
-                    reason: CheckedPartErrorReason::CrcMismatch {
-                        part: part.name.to_vec(),
-                        expected: part.crc32,
-                        actual,
-                    },
+                    reason: CheckedPartErrorReason::Io(err),
                     produced,
                 });
             }
-            Ok(CheckedPartRead {
-                outcome: CheckedPartOutcome::Complete(out),
+        };
+        if buf.is_empty() {
+            return Err(CheckedPartError {
+                reason: CheckedPartErrorReason::Io(container_shrank_error()),
                 produced,
-            })
+            });
         }
-        8 => {
-            struct TrackReader<R> {
-                inner: R,
-                failed: Rc<Cell<bool>>,
-            }
-            impl<R: std::io::Read> std::io::Read for TrackReader<R> {
-                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                    match self.inner.read(buf) {
-                        Err(err) if err.kind() != ErrorKind::Interrupted => {
-                            self.failed.set(true);
-                            Err(err)
-                        }
-                        result => result,
-                    }
-                }
-            }
+        let take = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        hasher.update(&buf[..take]);
+        out.extend_from_slice(&buf[..take]);
+        produced += take as u64;
+        remaining -= take as u64;
+        reader.consume(take);
+    }
+    finish_checked_part(out, produced, hasher.finalize(), part)
+}
 
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(|err| CheckedPartError {
-                    reason: CheckedPartErrorReason::Io(err),
-                    produced: 0,
-                })?;
-            let failed = Rc::new(Cell::new(false));
-            let span = ExpectedSpanReader {
-                inner: reader.by_ref(),
-                remaining: part.compressed_size,
-            };
-            let tracked = TrackReader {
-                inner: span,
-                failed: Rc::clone(&failed),
-            };
-            let mut decoder = flate2::read::DeflateDecoder::new(tracked);
-            let limit = (cap as u64).saturating_add(1);
-            let mut produced: u64 = 0;
-            let mut out = Vec::new();
-            let mut hasher = crc32fast::Hasher::new();
-            let mut scratch = [0u8; 16 * 1024];
-            loop {
-                let remaining = limit.saturating_sub(produced);
-                let want = usize::try_from(remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(scratch.len());
-                if want == 0 {
+fn read_checked_deflated<R: BufRead>(
+    reader: R,
+    part: &ZipPart<'_>,
+    cap: usize,
+    limits: &ZipAuditLimits,
+) -> Result<CheckedPartRead, CheckedPartError> {
+    use std::io::Read as _;
+
+    let failed = Cell::new(false);
+    let tracked = TrackReader {
+        inner: reader,
+        failed: &failed,
+    };
+    let mut decoder = flate2::bufread::DeflateDecoder::new(tracked);
+    let limit = (cap as u64).saturating_add(1);
+    let mut produced: u64 = 0;
+    let mut out = Vec::new();
+    let mut hasher = crc32fast::Hasher::new();
+    let mut scratch = [0u8; 16 * 1024];
+    loop {
+        let remaining = limit.saturating_sub(produced);
+        let want = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(scratch.len());
+        if want == 0 {
+            return Ok(CheckedPartRead {
+                outcome: CheckedPartOutcome::ExceedsCap {
+                    stored_span_len: None,
+                },
+                produced,
+            });
+        }
+        match decoder.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                produced = produced.saturating_add(n as u64);
+                let consumed = decoder.total_in();
+                if ratio_exceeded(produced, consumed, limits) {
+                    return Err(CheckedPartError {
+                        reason: CheckedPartErrorReason::Zip(ZipAuditError::InflatedRatio {
+                            part: part.name.to_vec(),
+                            inflated: produced,
+                            consumed,
+                        }),
+                        produced,
+                    });
+                }
+                if produced > cap as u64 {
                     return Ok(CheckedPartRead {
                         outcome: CheckedPartOutcome::ExceedsCap {
                             stored_span_len: None,
@@ -3048,72 +3173,48 @@ pub(crate) fn read_zip_part_from_seekable_checked<R: std::io::Read + std::io::Se
                         produced,
                     });
                 }
-                match decoder.read(&mut scratch[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        produced = produced.saturating_add(n as u64);
-                        let consumed = decoder.total_in();
-                        if ratio_exceeded(produced, consumed, &ZipAuditLimits::DEFAULT) {
-                            return Err(CheckedPartError {
-                                reason: CheckedPartErrorReason::Zip(ZipAuditError::InflatedRatio {
-                                    part: part.name.to_vec(),
-                                    inflated: produced,
-                                    consumed,
-                                }),
-                                produced,
-                            });
-                        }
-                        if produced > cap as u64 {
-                            return Ok(CheckedPartRead {
-                                outcome: CheckedPartOutcome::ExceedsCap {
-                                    stored_span_len: None,
-                                },
-                                produced,
-                            });
-                        }
-                        hasher.update(&scratch[..n]);
-                        out.extend_from_slice(&scratch[..n]);
-                    }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) if failed.get() => {
-                        return Err(CheckedPartError {
-                            reason: CheckedPartErrorReason::Io(err),
-                            produced,
-                        });
-                    }
-                    Err(err) => {
-                        return Err(CheckedPartError {
-                            reason: CheckedPartErrorReason::MalformedDeflate {
-                                part: part.name.to_vec(),
-                                detail: err.to_string(),
-                            },
-                            produced,
-                        });
-                    }
-                }
+                hasher.update(&scratch[..n]);
+                out.extend_from_slice(&scratch[..n]);
             }
-            let actual = hasher.finalize();
-            if actual != part.crc32 {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if failed.get() => {
                 return Err(CheckedPartError {
-                    reason: CheckedPartErrorReason::CrcMismatch {
-                        part: part.name.to_vec(),
-                        expected: part.crc32,
-                        actual,
-                    },
-                    produced,
+                    reason: CheckedPartErrorReason::Io(err),
+                    produced: decoder.total_out(),
                 });
             }
-            Ok(CheckedPartRead {
-                outcome: CheckedPartOutcome::Complete(out),
-                produced,
-            })
+            Err(err) => {
+                return Err(CheckedPartError {
+                    reason: CheckedPartErrorReason::MalformedDeflate {
+                        part: part.name.to_vec(),
+                        detail: err.to_string(),
+                    },
+                    produced: decoder.total_out(),
+                });
+            }
         }
-        _ => Err(zip_part_error(
-            ZipAuditError::UnsupportedCompressionMethod {
-                part: part.name.to_vec(),
-                method: part.method,
-            },
-            0,
-        )),
     }
+    finish_checked_part(out, produced, hasher.finalize(), part)
+}
+
+fn finish_checked_part(
+    out: Vec<u8>,
+    produced: u64,
+    actual: u32,
+    part: &ZipPart<'_>,
+) -> Result<CheckedPartRead, CheckedPartError> {
+    if actual != part.crc32 {
+        return Err(CheckedPartError {
+            reason: CheckedPartErrorReason::CrcMismatch {
+                part: part.name.to_vec(),
+                expected: part.crc32,
+                actual,
+            },
+            produced,
+        });
+    }
+    Ok(CheckedPartRead {
+        outcome: CheckedPartOutcome::Complete(out),
+        produced,
+    })
 }

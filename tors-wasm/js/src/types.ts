@@ -6,6 +6,8 @@
  * span names, for ASCII, BMP multibyte and astral text alike.
  */
 
+export type { KeyMatcherLimitExceededAction, LimitExceededAction } from "./vocabulary.js";
+
 /** One redaction: what fired, and the UTF-16 span it replaced in the input. */
 export interface RedactorSpan {
   /** The rule or kind that fired, such as `aws_access_key` or `api_keys:aws`. */
@@ -30,16 +32,6 @@ export interface SpanObject {
 
 /** A span `unfoldSpans` reads: a report span, an object span, or a coordinate pair. */
 export type SpanInput = RedactorSpan | SpanObject | SpanCoordinates;
-
-/** What a scan past a limit does: refuse, or answer fail-closed. */
-export type LimitExceededAction = "throw" | "redact";
-
-/**
- * What a compiled key matcher answers for a key past its input cap: refuse, or fail
- * closed. `"match"` fails closed for `isSensitive` only; `matchingKey` still refuses,
- * because a matched key name cannot be fabricated from a key nobody scanned.
- */
-export type KeyMatcherLimitExceededAction = "throw" | "match";
 
 /** `scrubSecretsReport`'s answer: the scrubbed text, what fired, and where. */
 export interface SecretReport {
@@ -97,7 +89,9 @@ export interface RedactorReport {
  * `foldWithOffsets`'s answer: the folded text and how to map a span back.
  *
  * Pass the whole object to {@link unfoldSpans}; it is the fold/unfold contract the
- * module produced, not a caller-built shape.
+ * module produced, backed by the module's typed origin maps so mapping costs only the
+ * spans passed. A hand-built or copied object is validated against the same contract
+ * before it is mapped.
  */
 export interface FoldedText {
   /** The folded text. */
@@ -110,12 +104,13 @@ export interface FoldedText {
    *
    * Every code unit of a folded scalar carries the start offset of the source scalar it
    * came from, so a fold that re-shaped a scalar (`ﬁ` -> `fi`, astral `𝐀` -> `A`) never
-   * maps a span onto a fragment of it.
+   * maps a span onto a fragment of it. When inspected it is a plain `number[]`.
    */
   readonly origins: readonly number[] | null;
   /**
    * One past the last source UTF-16 code unit each folded code unit covers, or `null`
-   * (or absent) when `origins[k] + 1` is already exact for every entry.
+   * (or absent) when `origins[k] + 1` is already exact for every entry; when present and
+   * inspected it is a plain `number[]`.
    *
    * Present when a kept astral source scalar spans two code units, or when a collapsed
    * whitespace run covers several source scalars. Both cases need the end map to unfold

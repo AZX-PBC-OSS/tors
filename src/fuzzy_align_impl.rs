@@ -60,8 +60,10 @@
 //! is deterministic and prefers the shortest span at equal cost. The DP state
 //! is O(m), independent of the haystack length. Transient per-call memory
 //! additionally holds the interned id vectors (one `usize` per token), and
-//! when `token_threshold < 1.0`, one prepared pattern per unique query token,
-//! an optional flat per-call pair table (up to 65,536 `u32` entries / 256 KiB)
+//! when `token_threshold < 1.0`, one prepared pattern per unique query token
+//! (its characters plus, for the 1..=64-character Myers range, a 128-entry
+//! ASCII `u64` lookup table or a sparse non-ASCII fallback), an optional flat
+//! per-call pair table (up to 65,536 `u32` entries / 256 KiB)
 //! when tokens repeat, and a lazy per-column `Vec<char>` (4 bytes per
 //! character) only when a query token exceeds 64 characters and enters banded
 //! DP.
@@ -1932,10 +1934,6 @@ mod tests {
         let query: Vec<&str> = query_owned.iter().map(String::as_str).collect();
         let haystack: Vec<&str> = haystack_owned.iter().map(String::as_str).collect();
         let mut alignment = prepare(&query, &haystack, 0);
-        assert!(
-            alignment.pair_costs.is_empty(),
-            "distinct tokens should not allocate a pair cache"
-        );
         let err = alignment
             .best_span(0, &Budget::expire_after_checks(1, 7.0))
             .expect_err("uncached Myers character work must trigger mid-loop expiry");
@@ -2300,22 +2298,14 @@ mod tests {
     // --- preparation dedup, exact-only bypass, and bounded pair cache ------
 
     #[test]
-    fn exact_only_threshold_skips_pattern_preparation_and_pair_cache() {
+    fn exact_only_threshold_skips_pattern_preparation_and_keeps_exact_alignment() {
         let query = ["alpha", "beta", "alpha", "gamma"];
         let haystack = ["alpha", "other", "alpha", "gamma"];
         let mut alignment = prepare(&query, &haystack, COST_SCALE);
-        assert!(
-            alignment.patterns.is_empty(),
-            "exact-only threshold must not prepare character patterns"
-        );
         let span = alignment
             .best_span(0, &Budget::new(None))
             .unwrap()
             .expect("three exact tokens provide positive evidence");
-        assert!(
-            alignment.pair_costs.is_empty(),
-            "exact-only threshold must never populate the pair cache"
-        );
         let ops = alignment.operations(&span, &Budget::new(None)).unwrap();
         let expected = reference_alignment(&query, &haystack, &config_with(1.0)).unwrap();
         assert_eq!((span.start, span.end, span.cost_ppm), expected);
@@ -2332,10 +2322,25 @@ mod tests {
         .unwrap();
         assert_eq!(full.operations.as_ref().unwrap(), &ops);
         assert_operations_reconstruct(&full, &query, &haystack);
+
+        // Exact-only construction prepares no character patterns, so it does
+        // not cross the pattern-preparation mid-loop budget check that long
+        // query tokens would otherwise trigger.
+        let big = "a".repeat(DEADLINE_CHECK_INTERVAL / 2 + 1);
+        let other = "b".repeat(DEADLINE_CHECK_INTERVAL / 2 + 1);
+        let long_query = [big.as_str(), other.as_str()];
+        let interned = intern_token_ids(&long_query, &["x"], &Budget::new(None)).unwrap();
+        PreparedAlignment::new(
+            &["x"],
+            interned,
+            COST_SCALE,
+            &Budget::expire_after_checks(1, 9.0),
+        )
+        .expect("exact-only threshold must not prepare character patterns");
     }
 
     #[test]
-    fn repeated_vocabulary_dedups_patterns_and_matches_reference_with_cache() {
+    fn repeated_vocabulary_matches_the_reference_across_thresholds() {
         // Repeated tokens in both query and haystack exercise query-pattern
         // deduplication and per-call pair-cost cache hits across thresholds.
         let query = ["colour", "fox", "colour", "brown", "fox", "colour"];
@@ -2345,12 +2350,6 @@ mod tests {
         for threshold in [0.0, 0.75, 0.8, 1.0] {
             let threshold_ppm = to_ppm(threshold);
             let mut alignment = prepare(&query, &haystack, threshold_ppm);
-            if threshold_ppm == COST_SCALE {
-                assert!(alignment.patterns.is_empty());
-            } else {
-                // Only 3 distinct query tokens: "colour", "fox", "brown".
-                assert_eq!(alignment.patterns.len(), 3);
-            }
             let config = AlignConfig {
                 token_threshold: threshold,
                 include_ops: true,
@@ -2359,21 +2358,6 @@ mod tests {
             let actual = fuzzy_align_tokens(&query, &haystack, &config).unwrap();
             let expected = reference_alignment(&query, &haystack, &config);
             let span = alignment.best_span(0, &Budget::new(None)).unwrap();
-            if threshold_ppm < COST_SCALE {
-                assert!(
-                    !alignment.pair_costs.is_empty(),
-                    "fuzzy sweep should allocate the flat pair cache at threshold {threshold}"
-                );
-                assert!(
-                    alignment
-                        .pair_costs
-                        .iter()
-                        .any(|&entry| entry != PAIR_COST_UNCOMPUTED),
-                    "fuzzy sweep should populate the flat pair cache at threshold {threshold}"
-                );
-            } else {
-                assert!(alignment.pair_costs.is_empty());
-            }
             match (&actual, expected, span) {
                 (Some(actual), Some((start, end, cost)), Some(span)) => {
                     assert_eq!(
@@ -2390,18 +2374,48 @@ mod tests {
     }
 
     #[test]
-    fn pair_cache_skips_distinct_and_oversized_grids_while_keeping_exact_costs() {
-        // Case 1: all-distinct tokens have zero reuse, so the flat cache is
-        // skipped entirely while Stage 1 and Stage 2 still produce exact costs.
+    fn repeated_query_tokens_prepare_one_pattern_under_a_tight_budget() {
+        let repeated = "a".repeat(100);
+        let query: Vec<&str> = std::iter::repeat_n(repeated.as_str(), 1_000).collect();
+        let interned = intern_token_ids(&query, &["x"], &Budget::new(None)).unwrap();
+        PreparedAlignment::new(
+            &["x"],
+            interned,
+            to_ppm(0.75),
+            &Budget::expire_after_checks(1, 10.0),
+        )
+        .expect("repeated query tokens must prepare one pattern, not one per occurrence");
+    }
+
+    #[test]
+    fn repeated_vocabulary_serves_repeated_cells_under_a_tight_budget() {
+        let token = |prefix: String, fill: char| -> String {
+            let mut token = prefix;
+            token.extend(std::iter::repeat_n(fill, 64 - token.len()));
+            token
+        };
+        let query_owned: Vec<String> = (0..24).map(|i| token(format!("q{}", i % 8), 'a')).collect();
+        let haystack_owned: Vec<String> =
+            (0..48).map(|i| token(format!("h{}", i % 8), 'b')).collect();
+        let query: Vec<&str> = query_owned.iter().map(String::as_str).collect();
+        let haystack: Vec<&str> = haystack_owned.iter().map(String::as_str).collect();
+        let mut alignment = prepare(&query, &haystack, 0);
+        let span = alignment
+            .best_span(0, &Budget::expire_after_checks(1, 11.0))
+            .expect("cached pair costs must avoid repeated Myers character work")
+            .expect("the repeated vocabulary has positive evidence");
+        assert!(span.cost_ppm > 0);
+    }
+
+    #[test]
+    fn distinct_and_oversized_grids_keep_exact_costs() {
+        // Case 1: all-distinct tokens have zero reuse; Stage 1 and Stage 2
+        // still produce exact costs.
         let distinct_q: Vec<String> = (0..16).map(|i| format!("a{i:05}")).collect();
         let distinct_h: Vec<String> = (0..32).map(|i| format!("b{i:05}")).collect();
         let q_refs: Vec<&str> = distinct_q.iter().map(String::as_str).collect();
         let h_refs: Vec<&str> = distinct_h.iter().map(String::as_str).collect();
         let mut distinct = prepare(&q_refs, &h_refs, 0);
-        assert!(
-            distinct.pair_costs.is_empty(),
-            "all-distinct tokens must skip allocating the pair cache"
-        );
         let distinct_span = distinct
             .best_span(0, &Budget::new(None))
             .unwrap()
@@ -2411,20 +2425,31 @@ mod tests {
             .unwrap();
         let distinct_op_cost: u64 = distinct_ops.iter().map(|op| op.cost_ppm).sum();
         assert_eq!(distinct_op_cost, distinct_span.cost_ppm);
+        let last_q = q_refs.len() - 1;
+        let last_h = h_refs.len() - 1;
+        let mut col = HaystackColumn::new(distinct.haystack_ids[last_h], h_refs[last_h]);
+        let mut work = 0usize;
+        let got = distinct
+            .substitution_cost(last_q, &mut col, &mut work, &Budget::new(None))
+            .unwrap();
+        assert_eq!(
+            got,
+            reference_substitution_cost(q_refs[last_q], h_refs[last_h], 0)
+        );
+        assert!(
+            work >= 6,
+            "a zero-reuse grid must not serve a cached pair cost"
+        );
 
         // Case 2: even with heavy repetition, a unique-pair grid larger than
-        // MAX_PAIR_CACHE_ENTRIES (260 * 520 = 135,200 > 65,536) skips the flat
-        // table and computes exact costs directly.
+        // MAX_PAIR_CACHE_ENTRIES (260 * 520 = 135,200 > 65,536) computes exact
+        // costs directly.
         let query_owned: Vec<String> = (0..260).map(|i| format!("a{i:05}")).collect();
         let haystack_owned: Vec<String> = (0..260).map(|i| format!("b{i:05}")).collect();
         let query: Vec<&str> = query_owned.iter().map(String::as_str).collect();
         let mut haystack: Vec<&str> = haystack_owned.iter().map(String::as_str).collect();
         haystack.extend(haystack_owned.iter().map(String::as_str));
         let mut alignment = prepare(&query, &haystack, 0);
-        assert!(
-            alignment.pair_costs.is_empty(),
-            "grids exceeding MAX_PAIR_CACHE_ENTRIES must skip allocating the pair cache"
-        );
         let span = alignment
             .best_span(0, &Budget::new(None))
             .unwrap()

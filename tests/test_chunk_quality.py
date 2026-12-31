@@ -27,7 +27,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean, min_wall_ms
+from loop_harness import assert_grows_within, first_clean
 
 # Arbitrary Unicode for the span/structure properties: any text the
 # chunk family can emit (surrogates excluded, never valid in decoded
@@ -131,6 +131,28 @@ class TestDegeneratePins:
         with pytest.raises(ValueError, match="tau"):
             tors.chunk_quality([(0, 5)], "One two three.", tau=-1)
 
+    def test_lone_surrogate_error_precedes_tau_conversion(self) -> None:
+        # Argument extraction is left to right: text's UTF-8 conversion
+        # precedes tau's i64 conversion, before either body's validation.
+        with pytest.raises(UnicodeEncodeError) as excinfo:
+            tors.chunk_quality([], "bad \udcff text", tau=2**70)
+        assert type(excinfo.value) is UnicodeEncodeError
+
+    def test_span_bounds_are_codepoint_counts_never_byte_lengths(self) -> None:
+        # Mixed-script text where the byte length diverges from the
+        # codepoint count (2-byte ö, 3-byte CJK, 4-byte astral emoji plus
+        # its variation selector): the range bound is the CODEPOINT count
+        # (the chunk family's offset unit, read O(1) from the str's own
+        # cached count), so the full-text span is valid and a byte-length
+        # span overruns and refuses.
+        text = "Öl 午後 🛠️"
+        codepoints = len(text)
+        assert len(text.encode("utf-8")) > codepoints, "pin lost its byte/codepoint divergence"
+        out = tors.chunk_quality([(0, codepoints)], text)
+        assert set(out) == {"integrity", "cohesion"}
+        with pytest.raises(ValueError, match="0 <= start <= end"):
+            tors.chunk_quality([(0, len(text.encode("utf-8")))], text)
+
     def test_a_bare_str_chunks_argument_is_refused(self) -> None:
         # The bounded walk's refusal of the char-split footgun.
         with pytest.raises(TypeError):
@@ -212,9 +234,12 @@ class TestScaling:
     @pytest.mark.timing
     def test_chunk_quality_stays_linear_in_the_text(self) -> None:
         """The whole pass is one segmentation + one shingle pass per
-        chunk and sentence: doubling the text at most ~doubles the wall
-        (measured ~1.4x per doubling at these sizes), gate 3.0x per
-        doubling (test_scaling_pins.py's gate)."""
+        chunk and sentence: quadrupling the text at most ~quadruples the
+        calling-thread CPU time (measured ~4x at these sizes), gate 3.0x
+        per doubling (test_scaling_pins.py's gate). Thread CPU keeps the
+        growth judgment independent of runner descheduling, which made
+        separately measured short walls (sub-millisecond) read >9x from
+        a single scheduler or GC hit despite unchanged work."""
         sentence = "The quarterly oil sample interval was adjusted after the review. "
         small = sentence * 100
         large = sentence * 400
@@ -223,12 +248,14 @@ class TestScaling:
             chunks = tors.chunk_text(text, 300)
             return tors.chunk_quality(chunks, text)
 
-        small_ms = min_wall_ms(run, small, samples=5)
-        large_ms = min_wall_ms(run, large, samples=5)
         factor = len(large) / len(small)
-        assert large_ms < (3.0 ** math.log2(factor)) * small_ms, (
-            f"{small_ms:.2f}ms -> {large_ms:.2f}ms for a {factor:.0f}x text: "
-            "chunk_quality grew superlinear in the text"
+        assert_grows_within(
+            lambda: run(small),
+            lambda: run(large),
+            allowed=3.0 ** math.log2(factor),
+            label="the chunk_quality scaling pin",
+            claim="chunk_quality grew superlinear in the text",
+            samples=5,
         )
 
 

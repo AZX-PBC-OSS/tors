@@ -18,7 +18,7 @@
 //!   type for symmetry.
 //! - `str.isdigit()` uses `char::is_ascii_digit` (documented divergence
 //!   §9.3: Python's isdigit accepts non-ASCII Nd digits); `str.isspace`
-//!   uses `crate::normalize_impl::is_py_whitespace`; `.lower()` over the
+//!   uses `crate::char_class_impl::is_py_whitespace`; `.lower()` over the
 //!   inner-text tail is per-char `to_lowercase`.
 //! - The classifiers are read-only scans (`&self`); no context pushes live
 //!   here (the array context comes from the `parse_array` the parse entry
@@ -33,13 +33,13 @@
 //! through `Parser::parse`: what `repair_json(..., skip_json_loads=True,
 //! return_objects=True)` runs), plus the two direct classifier batteries.
 //! The assertions that intentionally live only in the pytest corpus
-//! (`tests/test_json_repair.py`, agent C's): the serialized-string forms of
+//! (`tests/test_json_repair_*.py`): the serialized-string forms of
 //! these inputs and every case whose behavior belongs to
 //! `string.rs`/`parser.rs`/`object.rs`/`array.rs`'s own batteries.
 
 use super::parser::Parser;
 use super::{STRING_DELIMITERS, Value};
-use crate::normalize_impl::is_py_whitespace;
+use crate::char_class_impl::is_py_whitespace;
 
 impl Parser<'_> {
     /// parser_parenthesized.py's `parenthesized_is_explicit_tuple`: does the

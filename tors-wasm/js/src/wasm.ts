@@ -72,6 +72,18 @@ export interface WasmKeyMatcherHandle {
   free(): void;
 }
 
+/**
+ * The module's folded result handle: the folded text and its UTF-16 origin
+ * maps as typed arrays, released with `free()` once the wrapper has taken them.
+ */
+export interface WasmFoldedTextHandle {
+  take_text(): string;
+  utf16_length(): number;
+  take_origins(): Uint32Array | undefined;
+  take_origin_ends(): Uint32Array | undefined;
+  free(): void;
+}
+
 /** The crate exports this package calls. */
 interface WasmModule {
   // The two handles: a `wasm-bindgen` class is a constructor plus a `from_json`
@@ -79,7 +91,6 @@ interface WasmModule {
   readonly WasmRedactor: { from_json(specJson: string): WasmRedactorHandle };
   readonly WasmKeyMatcher: { from_json(specJson: string): WasmKeyMatcherHandle };
   version(): string;
-  scrub_log_text(text: string, rulesJson?: string | null): string;
   scrub_log_text_with_limit(
     text: string,
     rulesJson: string | null,
@@ -87,7 +98,6 @@ interface WasmModule {
     onLimitExceeded: string | null,
     overflowReplacement: string | null,
   ): string;
-  scrub_secrets(text: string, rulesJson?: string | null, salt?: string | null): string;
   scrub_secrets_with_limit(
     text: string,
     rulesJson: string | null,
@@ -96,18 +106,11 @@ interface WasmModule {
     onLimitExceeded: string | null,
     overflowReplacement: string | null,
   ): string;
-  scrub_secrets_report_json(text: string, rulesJson?: string | null, salt?: string | null): string;
   scrub_secrets_report_with_limit(
     text: string,
     rulesJson: string | null,
     salt: string | null,
     maxInputChars: number | null,
-  ): string;
-  scrub_pii(
-    text: string,
-    rulesJson?: string | null,
-    salt?: string | null,
-    familiesJson?: string | null,
   ): string;
   scrub_pii_with_limit(
     text: string,
@@ -117,12 +120,6 @@ interface WasmModule {
     maxInputChars: number | null,
     onLimitExceeded: string | null,
     overflowReplacement: string | null,
-  ): string;
-  scrub_pii_report_json(
-    text: string,
-    rulesJson?: string | null,
-    salt?: string | null,
-    familiesJson?: string | null,
   ): string;
   scrub_pii_report_with_limit(
     text: string,
@@ -135,7 +132,7 @@ interface WasmModule {
   strip_invisible(text: string, mode?: string | null, mask?: Uint32Array): string;
   strip_controls(text: string, mode?: string | null, stripAnsi?: boolean, replacement?: string | null, mask?: Uint32Array): string;
   strip_unstorable(text: string, mask?: Uint32Array): string;
-  fold_with_offsets_json(
+  fold_with_offsets(
     text: string,
     mode: string | null | undefined,
     maxChars: number | null | undefined,
@@ -144,8 +141,7 @@ interface WasmModule {
     collapseWhitespace: boolean,
     foldTypographic: boolean,
     mask?: Uint32Array,
-  ): string;
-  unfold_spans_json(foldedJson: string, spansJson: string): string;
+  ): WasmFoldedTextHandle;
   validate_fold_options(
     mode: string | null,
     maxChars: number | null,
@@ -158,22 +154,16 @@ const EXPORTS = [
   "WasmRedactor",
   "WasmKeyMatcher",
   "version",
-  "scrub_log_text",
   "scrub_log_text_with_limit",
-  "scrub_secrets",
   "scrub_secrets_with_limit",
-  "scrub_secrets_report_json",
   "scrub_secrets_report_with_limit",
-  "scrub_pii",
   "scrub_pii_with_limit",
-  "scrub_pii_report_json",
   "scrub_pii_report_with_limit",
   "has_visible_ink",
   "strip_invisible",
   "strip_controls",
   "strip_unstorable",
-  "fold_with_offsets_json",
-  "unfold_spans_json",
+  "fold_with_offsets",
   "validate_fold_options",
 ] as const satisfies readonly (keyof WasmModule)[];
 

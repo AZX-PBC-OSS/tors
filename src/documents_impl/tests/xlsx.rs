@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use super::super::xlsx::{structure_xlsx, xlsx_profile_passes, xlsx_workbook_clones};
 use super::*;
 
 #[test]
@@ -24,6 +25,18 @@ fn the_xlsx_structure_payload_is_pinned() {
         ["Visible", "Hidden", "VeryHidden"]
     );
     assert_eq!(xlsx.chartsheets, ["ChartTab"]);
+    assert_eq!(
+        xlsx.tabs
+            .iter()
+            .map(|tab| (tab.name.as_str(), tab.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("Visible", "worksheet"),
+            ("Hidden", "worksheet"),
+            ("VeryHidden", "worksheet"),
+            ("ChartTab", "chart"),
+        ]
+    );
     assert_eq!(
         xlsx.sheets.iter().map(|s| s.state).collect::<Vec<_>>(),
         ["visible", "hidden", "veryHidden"]
@@ -990,10 +1003,10 @@ fn the_xlsx_text_budget_stops_emission_and_keeps_metadata() {
     };
     let sheet = &xlsx.sheets[0];
     // Phase 1 charges the `"Fan"` defined name (14 bytes), `"Sheet0"`
-    // header (6 bytes), and `"A1:A2"` merge ref (5 bytes) — 25 bytes
-    // total — before cells (and any per-cell `number_format` bytes also
-    // charge the budget), leaving 64 MiB - 25 bytes so 63 complete 1 MiB
-    // cells fit.
+    // header (6 bytes), `"A1:A2"` merge ref (5 bytes), and the `"Sheet0"`
+    // tab (6 bytes), 31 bytes total, before cells (and any per-cell
+    // `number_format` bytes also charge the budget), leaving 64 MiB - 31
+    // bytes so 63 complete 1 MiB cells fit.
     assert_eq!(sheet.cells.len(), 63);
     assert!(xlsx.entries_truncated);
     assert!(xlsx.text_truncated);
@@ -1013,9 +1026,9 @@ fn the_xlsx_text_budget_stops_emission_and_keeps_metadata() {
 #[test]
 fn the_xlsx_text_budget_is_shared_across_sheets() {
     // Two sheets, 33 cells each, 1 MiB per cell: the 64 MiB budget is
-    // the whole payload's (with Phase 1 metadata — defined name, two
-    // sheet names, and two merge refs, 36 bytes total — charged first),
-    // so the first sheet emits all 33 and the second stops after 30. The
+    // the whole payload's (with Phase 1 metadata: defined name, two sheet
+    // names, two merge refs, and two tab names, 48 bytes total, charged
+    // first), so the first sheet emits all 33 and the second stops after 30. The
     // second sheet still exists with its complete metadata — the budget
     // halts emission, not the sheet walk.
     let shared = "a".repeat(1024 * 1024);
@@ -1186,6 +1199,17 @@ fn xlsx_non_value_text_fields_are_capped_and_flagged() {
     );
 }
 
+fn raw_xlsx_with_sheet_name(sheet_name: &str) -> office_oxide::xlsx::XlsxDocument {
+    const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let sheet_xml = format!(
+        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
+    );
+    let zip = structure_xlsx_with_extras(&sheet_xml, None, None, "", sheet_name);
+    office_oxide::xlsx::XlsxDocument::from_reader(Cursor::new(&zip))
+        .expect("fixture parses cleanly")
+}
+
 #[test]
 fn xlsx_cumulative_text_budget_bounds_comments_and_formulas() {
     // 65 comments of 1 MiB each under a 2 MiB per-field cap: the sheet
@@ -1193,80 +1217,49 @@ fn xlsx_cumulative_text_budget_bounds_comments_and_formulas() {
     // also charge the 64 MiB cumulative budget, so 63 complete 1 MiB
     // comments fit and the 64th exceeds 64 MiB — tripping
     // `entries_truncated`, `text_truncated`, and `sheet.comments_truncated`.
-    const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    // The raw document is built directly instead of parsing a 65 MiB XML
+    // fixture: the budget walk under test is the builder's, and the parser
+    // round-trip is already covered by the small comment/formula fixtures.
     let one_mib = "c".repeat(1024 * 1024);
-    let mut comment_entries = String::new();
-    for idx in 1..=65 {
-        comment_entries.push_str(&format!(
-            "<comment ref=\"A{idx}\"><text><t>{one_mib}</t></text></comment>"
-        ));
-    }
-    let comments_xml = format!(
-        "<?xml version=\"1.0\"?><comments xmlns=\"{M}\"><commentList>{comment_entries}</commentList></comments>"
-    );
-    let sheet_xml = format!(
-        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
-             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
-    );
-    let sheet_rels = format!(
-        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
-             <Relationship Id=\"rId1\" Type=\"{R}/comments\" Target=\"../comments1.xml\"/>\
-             </Relationships>"
-    );
-    let zip = structure_xlsx_with_extras(
-        &sheet_xml,
-        Some(&comments_xml),
-        Some(&sheet_rels),
-        "",
-        "Comments",
-    );
-    let options = StructureOptions::default()
-        .with_max_bytes(128 * 1024 * 1024)
-        .with_max_cell_chars(2 * 1024 * 1024);
-    let report = document_structure(
-        zip,
-        Some("many-comments.xlsx"),
-        None,
-        Backend::Auto,
-        &options,
-    )
-    .unwrap();
-    let StructurePayload::Xlsx(xlsx) = report.payload else {
-        panic!("xlsx payload expected");
-    };
+    let mut raw = raw_xlsx_with_sheet_name("Comments");
+    raw.worksheets[0].comments = (1..=65)
+        .map(|idx| office_oxide::xlsx::worksheet::SheetComment {
+            cell_ref: format!("A{idx}"),
+            author: None,
+            text: one_mib.clone(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let xlsx = structure_xlsx(&raw, Some(2 * 1024 * 1024));
     assert!(xlsx.entries_truncated);
     assert!(xlsx.text_truncated);
     let sheet = &xlsx.sheets[0];
     assert!(sheet.comments_truncated);
     assert_eq!(sheet.comments.len(), 63);
 
-    // 65 formula cells of 1 MiB each: the sheet name ("Formulas", 8 bytes)
-    // is charged in Phase 1, leaving 64 MiB - 8 bytes -> 63 complete 1 MiB
-    // formula cells fit and the 64th trips the cumulative budget.
+    // 65 formula cells of 1 MiB each: the sheet and tab names ("Formulas",
+    // 8 bytes each) are charged in Phase 1, leaving 64 MiB - 16 bytes -> 63
+    // complete 1 MiB formula cells fit and the 64th trips the cumulative budget.
     let one_mib_formula = "a".repeat(1024 * 1024);
-    let mut rows = String::new();
-    for idx in 1..=65 {
-        rows.push_str(&format!(
-            "<row r=\"{idx}\"><c r=\"A{idx}\"><f>{one_mib_formula}</f><v>1</v></c></row>"
-        ));
-    }
-    let formula_sheet = format!(
-        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{rows}</sheetData></worksheet>"
-    );
-    let formula_zip = structure_xlsx_with_extras(&formula_sheet, None, None, "", "Formulas");
-    let formula_report = document_structure(
-        formula_zip,
-        Some("many-formulas.xlsx"),
-        None,
-        Backend::Auto,
-        &options,
-    )
-    .unwrap();
-    let StructurePayload::Xlsx(formula_xlsx) = formula_report.payload else {
-        panic!("xlsx payload expected");
-    };
+    let mut formula_raw = raw_xlsx_with_sheet_name("Formulas");
+    formula_raw.worksheets[0].rows = (1..=65u32)
+        .map(|idx| {
+            let mut cell = office_oxide::xlsx::Cell::new(
+                office_oxide::xlsx::CellRef {
+                    col: 0,
+                    row: idx - 1,
+                },
+                office_oxide::xlsx::CellValue::Number(1.0),
+                None,
+            );
+            cell.set_formula(Some(one_mib_formula.clone()));
+            office_oxide::xlsx::worksheet::Row {
+                index: idx,
+                cells: vec![cell],
+            }
+        })
+        .collect();
+    let formula_xlsx = structure_xlsx(&formula_raw, Some(2 * 1024 * 1024));
     assert!(formula_xlsx.entries_truncated);
     assert!(formula_xlsx.text_truncated);
     assert_eq!(formula_xlsx.sheets[0].cells.len(), 63);
@@ -1421,7 +1414,8 @@ fn xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole() {
     // 65 worksheets each carrying a 1 MiB name and one cell under a 2 MiB
     // per-field cap: 64 sheets fill the 64 MiB cumulative text budget
     // exactly, and the 65th sheet is omitted whole (never emitted with an
-    // empty placeholder name and never marshalling its cells).
+    // empty placeholder name and never marshalling its cells). Tabs are
+    // charged after the worksheet metadata, so no budget is left for them.
     const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -1484,6 +1478,7 @@ fn xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole() {
         panic!("xlsx payload expected");
     };
     assert_eq!(xlsx.sheets.len(), 64);
+    assert!(xlsx.tabs.is_empty());
     assert!(xlsx.entries_truncated);
     assert!(xlsx.text_truncated);
     assert!(xlsx.sheets.iter().all(|s| s.name.len() == 1024 * 1024));
@@ -1537,8 +1532,9 @@ fn xlsx_per_cell_number_format_charges_cumulative_text_budget() {
     assert!(xlsx.text_truncated);
     let sheet = &xlsx.sheets[0];
     // Phase 1 charged defined_name "Fan" (3) + "Sheet0!$A$1" (11) +
-    // sheet.name "Sheet0" (6) = 20 bytes (no mergeCells in this sheet).
-    let expected_cells = (MAX_XLSX_STRUCTURE_TEXT_BYTES - 20) / fmt_bytes;
+    // sheet.name "Sheet0" (6) + tab.name "Sheet0" (6) = 26 bytes (no
+    // mergeCells in this sheet).
+    let expected_cells = (MAX_XLSX_STRUCTURE_TEXT_BYTES - 26) / fmt_bytes;
     assert_eq!(sheet.cells.len(), expected_cells);
     let first_fmt = sheet.cells[0]
         .number_format
@@ -1560,7 +1556,8 @@ fn xlsx_cell_text_budget_latch_stops_zero_text_cells_on_later_sheets() {
     // later sheets rather than letting zero-byte cells repopulate Sheet1.
     const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let chunk = DEFAULT_XLSX_CELL_CHARS; // 32,768 ASCII bytes (no per-cell truncation)
-    let phase1_bytes = "Fan".len() + "Sheet0!$A$1".len() + "Sheet0".len() + "Sheet1".len();
+    // Each sheet name is charged once for its header and once for its tab.
+    let phase1_bytes = "Fan".len() + "Sheet0!$A$1".len() + 2 * ("Sheet0".len() + "Sheet1".len());
     let remaining_after_phase1 = MAX_XLSX_STRUCTURE_TEXT_BYTES - phase1_bytes;
     let admitted_on_sheet0 = remaining_after_phase1 / chunk;
     let leftover_bytes = remaining_after_phase1 % chunk;
@@ -1611,7 +1608,8 @@ fn xlsx_cell_text_budget_exact_fit_and_one_byte_over_boundary() {
     // - bytes == remaining_text_bytes + 1 -> refused, both truncation flags set
     const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let chunk = DEFAULT_XLSX_CELL_CHARS; // 32,768 ASCII bytes
-    let phase1_bytes = "Fan".len() + "Sheet0!$A$1".len() + "Sheet0".len();
+    // The defined name, its value, the sheet header, and the tab name.
+    let phase1_bytes = "Fan".len() + "Sheet0!$A$1".len() + "Sheet0".len() + "Sheet0".len();
     let remaining_after_phase1 = MAX_XLSX_STRUCTURE_TEXT_BYTES - phase1_bytes;
     let full_cells = remaining_after_phase1 / chunk;
     let exact_tail = remaining_after_phase1 % chunk;
@@ -1669,10 +1667,10 @@ fn xlsx_cell_text_budget_exact_fit_and_one_byte_over_boundary() {
 #[test]
 fn the_entry_cap_truncates_with_a_marker() {
     // The unified 200,000-entry boundary across metadata and cells,
-    // measured through the real reader: 1 sheet + 199,998 cells and
-    // 1 sheet + 199,999 cells (= 200,000) fit; 1 sheet + 200,000 cells
-    // truncates to 199,999 cells with `entries_truncated == true` and
-    // `text_truncated == false`, while Phase 1 sheet metadata stays intact.
+    // measured through the real reader: 1 sheet + 1 tab + 199,998 cells
+    // (= 200,000) fits; 199,999 or 200,000 cells truncate to 199,998 cells
+    // with `entries_truncated == true` and `text_truncated == false`, while
+    // Phase 1 sheet metadata stays intact.
     let cells = |count: usize| {
         let mut rows = String::with_capacity(count * 44);
         for row in 1..=count {
@@ -1689,14 +1687,22 @@ fn the_entry_cap_truncates_with_a_marker() {
     };
     for (count, expected, truncated) in [
         (199_998, 199_998, false),
-        (199_999, 199_999, false),
-        (200_000, 199_999, true),
+        (199_999, 199_998, true),
+        (200_000, 199_998, true),
     ] {
         let report = structure_of("big.xlsx", &cells(count));
         let StructurePayload::Xlsx(xlsx) = report.payload else {
             panic!("xlsx payload expected");
         };
         assert_eq!(xlsx.sheets.len(), 1, "{count}");
+        assert_eq!(
+            xlsx.tabs
+                .iter()
+                .map(|tab| (tab.name.as_str(), tab.kind))
+                .collect::<Vec<_>>(),
+            [("Big", "worksheet")],
+            "{count}"
+        );
         assert_eq!(xlsx.sheets[0].cells.len(), expected, "{count}");
         assert_eq!(xlsx.entries_truncated, truncated, "{count}");
         // the entry cap is not a text bound: numeric cells carry no text
@@ -1751,8 +1757,10 @@ fn xlsx_metadata_entry_cap_bounds_comments_and_phase2_cells() {
     let sheet = &xlsx.sheets[0];
     assert_eq!(sheet.comments.len(), MAX_STRUCTURE_ENTRIES - 1);
     assert!(sheet.cells.is_empty());
+    assert!(xlsx.tabs.is_empty());
     let total_entries = xlsx.sheets.len()
         + xlsx.chartsheets.len()
+        + xlsx.tabs.len()
         + xlsx.unreadable_sheets.len()
         + xlsx.unreadable_parts.len()
         + xlsx.defined_names.len()
@@ -1866,41 +1874,92 @@ fn xlsx_truncated_worksheet_salvaged_rows_surface_damage_and_respect_cap() {
     assert!(!capped.entries_truncated);
 }
 
+/// A minimal oxide-lane workbook: one worksheet part per `sheets` entry, its
+/// `<sheetData>` rows the given XML verbatim.
+fn oxide_xlsx_workbook(sheets: &[(&str, &str)]) -> Vec<u8> {
+    let main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let overrides: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!(
+            "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>",
+            i + 1
+        ))
+        .collect();
+    let ct = format!(
+        "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{overrides}</Types>"
+    );
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    );
+    let declared: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            format!(
+                "<sheet name=\"{name}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+                i + 1,
+                i + 1
+            )
+        })
+        .collect();
+    let wb = format!(
+        "<?xml version=\"1.0\"?><workbook xmlns=\"{main_ns}\" xmlns:r=\"{rel_ns}\"><sheets>{declared}</sheets></workbook>"
+    );
+    let sheet_rels: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!(
+            "<Relationship Id=\"rId{}\" Type=\"{rel_ns}/worksheet\" Target=\"worksheets/sheet{}.xml\"/>",
+            i + 1,
+            i + 1
+        ))
+        .collect();
+    let mut parts: Vec<(String, Vec<u8>)> = vec![
+        ("[Content_Types].xml".into(), ct.into_bytes()),
+        ("_rels/.rels".into(), root_rels.into_bytes()),
+        ("xl/workbook.xml".into(), wb.into_bytes()),
+        (
+            "xl/_rels/workbook.xml.rels".into(),
+            format!(
+                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{sheet_rels}</Relationships>"
+            )
+            .into_bytes(),
+        ),
+    ];
+    for (i, (_, rows)) in sheets.iter().enumerate() {
+        parts.push((
+            format!("xl/worksheets/sheet{}.xml", i + 1),
+            format!(
+                "<?xml version=\"1.0\"?><worksheet xmlns=\"{main_ns}\"><sheetData>{rows}</sheetData></worksheet>"
+            )
+            .into_bytes(),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_of(&refs)
+}
+
+/// One inline-string cell at `column`/`row`.
+fn inline_str_cell(column: &str, row: u32, text: &str) -> String {
+    format!("<c r=\"{column}{row}\" t=\"inlineStr\"><is><t>{text}</t></is></c>")
+}
+
 #[test]
 fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
-    let build_xlsx = |sheet_rows: &str| -> Vec<u8> {
-        let main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-        let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-        let ct = "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
-        let root_rels = format!(
-            "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
-        );
-        let wb = format!(
-            "<?xml version=\"1.0\"?><workbook xmlns=\"{main_ns}\" xmlns:r=\"{rel_ns}\"><sheets><sheet name=\"Sparse\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
-        );
-        let wb_rels = format!(
-            "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
-        );
-        let sheet = format!(
-            "<?xml version=\"1.0\"?><worksheet xmlns=\"{main_ns}\"><sheetData>{sheet_rows}</sheetData></worksheet>"
-        );
-        zip_of(&[
-            ("[Content_Types].xml", ct.as_bytes()),
-            ("_rels/.rels", root_rels.as_bytes()),
-            ("xl/workbook.xml", wb.as_bytes()),
-            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
-            ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-        ])
-    };
-
     // 800 rows whose only populated cell sits in column XFD (column 16,384).
     let mut xfd_only_rows = String::new();
     for r in 1..=800 {
         xfd_only_rows.push_str(&format!(
-            "<row r=\"{r}\"><c r=\"XFD{r}\" t=\"inlineStr\"><is><t>v{r}</t></is></c></row>"
+            "<row r=\"{r}\">{}</row>",
+            inline_str_cell("XFD", r, &format!("v{r}"))
         ));
     }
-    let xfd_only = build_xlsx(&xfd_only_rows);
+    let xfd_only = oxide_xlsx_workbook(&[("Sparse", &xfd_only_rows)]);
     let md = to_markdown(xfd_only, None, Some("xlsx"), Backend::Oxide, None)
         .unwrap()
         .output;
@@ -1915,11 +1974,14 @@ fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
     // Sparse interior gap: column A and column XFD populated across 800 rows.
     let mut gap_rows = String::new();
     for r in 1..=800 {
-        gap_rows.push_str(&format!(
-                "<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t>left{r}</t></is></c><c r=\"XFD{r}\" t=\"inlineStr\"><is><t>right{r}</t></is></c></row>"
-            ));
+        let cells = format!(
+            "{}{}",
+            inline_str_cell("A", r, &format!("left{r}")),
+            inline_str_cell("XFD", r, &format!("right{r}"))
+        );
+        gap_rows.push_str(&format!("<row r=\"{r}\">{cells}</row>"));
     }
-    let gap_xlsx = build_xlsx(&gap_rows);
+    let gap_xlsx = oxide_xlsx_workbook(&[("Sparse", &gap_rows)]);
     let gap_md = to_markdown(gap_xlsx, None, Some("xlsx"), Backend::Oxide, None)
         .unwrap()
         .output;
@@ -1932,13 +1994,707 @@ fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
     assert!(gap_md.contains("| left800 | right800 |"));
 
     // Normal dense sheet with a single empty spacer column B stays intact.
-    let dense_xlsx = build_xlsx(
+    let dense_xlsx = oxide_xlsx_workbook(&[(
+        "Sparse",
         "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>\
              <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>c</t></is></c></row>",
-    );
+    )]);
     let dense_md = to_markdown(dense_xlsx, None, Some("xlsx"), Backend::Oxide, None)
         .unwrap()
         .output;
     assert!(dense_md.contains("| H1 |  | H3 |"), "{dense_md:?}");
     assert!(dense_md.contains("| a |  | c |"), "{dense_md:?}");
+}
+
+#[test]
+fn sparse_xlsx_compacts_to_exact_dense_markdown_with_one_profile_and_one_clone() {
+    // Two rows whose only populated cells sit in column XFD: the span is
+    // 16,384 columns wide with one populated column, so compaction pays.
+    let rows = format!(
+        "<row r=\"1\">{}</row><row r=\"2\">{}</row>",
+        inline_str_cell("XFD", 1, "v1"),
+        inline_str_cell("XFD", 2, "v2")
+    );
+    let xlsx = oxide_xlsx_workbook(&[("Sparse", &rows)]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(
+        md, "## Sparse\n\n| v1 |\n| --- |\n| v2 |",
+        "the compacted table must be dense: {md:?}"
+    );
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        1,
+        "one worksheet must be profiled exactly once"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        1,
+        "the sparse workbook pays exactly one compaction clone"
+    );
+}
+
+#[test]
+fn dense_xlsx_renders_exactly_with_one_profile_and_no_clone() {
+    // Columns A and C populated around one empty spacer column B: within
+    // the compaction threshold, so the layout is rendered untouched.
+    let rows = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>\
+        <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>c</t></is></c></row>";
+    let xlsx = oxide_xlsx_workbook(&[("Dense", rows)]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(
+        md, "## Dense\n\n| H1 |  | H3 |\n| --- | --- | --- |\n| a |  | c |",
+        "the dense layout must keep its spacer column: {md:?}"
+    );
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        1,
+        "one worksheet must be profiled exactly once"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        0,
+        "a dense workbook must not pay the compaction clone"
+    );
+}
+
+#[test]
+fn all_empty_sparse_xlsx_drops_the_sheet() {
+    // The only cell is styled-empty at column XFD: nothing is populated, so
+    // compaction clears the rows and the sheet renders as nothing at all.
+    let xlsx = oxide_xlsx_workbook(&[("Blank", "<row r=\"1\"><c r=\"XFD1\"/></row>")]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(md, "", "an all-empty sheet must render nothing: {md:?}");
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        1,
+        "one worksheet must be profiled exactly once"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        1,
+        "the all-empty sparse workbook pays exactly one compaction clone"
+    );
+}
+
+#[test]
+fn mixed_sparse_and_dense_sheets_compact_only_the_sparse_ones() {
+    // Three sheets in one workbook: a dense sheet with a spacer column, a
+    // sparse XFD-only sheet, and a sheet whose only cell is styled-empty at
+    // XFD. The sparse sheet compacts, the dense sheet keeps its layout, and
+    // the all-empty sheet renders nothing; the workbook pays one clone and
+    // profiles each sheet once.
+    let dense = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>";
+    let sparse = format!(
+        "<row r=\"1\">{}</row><row r=\"2\">{}</row>",
+        inline_str_cell("XFD", 1, "v1"),
+        inline_str_cell("XFD", 2, "v2")
+    );
+    let blank = "<row r=\"1\"><c r=\"XFD1\"/></row>";
+    let xlsx = oxide_xlsx_workbook(&[("Dense", dense), ("Sparse", &sparse), ("Blank", blank)]);
+
+    let (passes, clones) = (xlsx_profile_passes(), xlsx_workbook_clones());
+    let md = to_markdown(xlsx, None, Some("xlsx"), Backend::Oxide, None)
+        .unwrap()
+        .output;
+    assert_eq!(
+        md,
+        "## Dense\n\n| H1 |  | H3 |\n| --- | --- | --- |\n\n## Sparse\n\n| v1 |\n| --- |\n| v2 |",
+        "each sheet must keep its own layout: {md:?}"
+    );
+    assert_eq!(
+        xlsx_profile_passes() - passes,
+        3,
+        "three worksheets must be profiled exactly once each"
+    );
+    assert_eq!(
+        xlsx_workbook_clones() - clones,
+        1,
+        "the workbook pays exactly one compaction clone for its sparse sheet"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabFixtureKind {
+    Worksheet,
+    Macro,
+    Chart,
+    Dialog,
+    Unreadable,
+    MissingPart,
+    Partless,
+    NonSheetRel,
+}
+
+struct TabFixtureDecl<'a> {
+    name: &'a str,
+    kind: TabFixtureKind,
+    state: &'a str,
+}
+
+fn tab_decl<'a>(name: &'a str, kind: TabFixtureKind) -> TabFixtureDecl<'a> {
+    TabFixtureDecl {
+        name,
+        kind,
+        state: "visible",
+    }
+}
+
+/// A workbook whose `<sheets>` declarations take the fixture kinds in the
+/// caller's order: parsed worksheet/macro/chart/dialog parts, malformed,
+/// missing and non-sheet relationship outcomes, and partless declarations.
+fn xlsx_tab_package(decls: &[TabFixtureDecl<'_>]) -> Vec<u8> {
+    const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const XNE: &str = "http://schemas.microsoft.com/office/excel/2006/main";
+    const MACROSHEET_REL: &str =
+        "http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet";
+
+    let mut sheet_tags = String::new();
+    let mut rel_entries = String::new();
+    let mut sheet_parts: Vec<(String, Vec<u8>)> = Vec::new();
+    for (index, decl) in decls.iter().enumerate() {
+        let sheet_id = index + 1;
+        let state = if decl.state == "visible" {
+            String::new()
+        } else {
+            format!(" state=\"{}\"", decl.state)
+        };
+        if decl.kind == TabFixtureKind::Partless {
+            sheet_tags.push_str(&format!(
+                "<sheet name=\"{}\" sheetId=\"{sheet_id}\"{state}/>",
+                decl.name
+            ));
+            continue;
+        }
+        let rid = format!("rId{sheet_id}");
+        sheet_tags.push_str(&format!(
+            "<sheet name=\"{}\" sheetId=\"{sheet_id}\"{state} r:id=\"{rid}\"/>",
+            decl.name
+        ));
+        let (rel_type, target, bytes): (String, String, Option<Vec<u8>>) = match decl.kind {
+            TabFixtureKind::Worksheet => (
+                format!("{R}/worksheet"),
+                format!("worksheets/sheet{sheet_id}.xml"),
+                Some(
+                    format!(
+                        "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+                         <row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>cell {sheet_id}</t></is></c></row>\
+                         </sheetData></worksheet>"
+                    )
+                    .into_bytes(),
+                ),
+            ),
+            TabFixtureKind::Macro => (
+                MACROSHEET_REL.to_string(),
+                format!("macrosheets/sheet{sheet_id}.xml"),
+                Some(
+                    format!(
+                        "<?xml version=\"1.0\"?><xne:macrosheet xmlns=\"{M}\" xmlns:xne=\"{XNE}\">\
+                         <sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>macro cell</t></is></c></row>\
+                         </sheetData></xne:macrosheet>"
+                    )
+                    .into_bytes(),
+                ),
+            ),
+            TabFixtureKind::Chart => (
+                format!("{R}/chartsheet"),
+                format!("chartsheets/chart{sheet_id}.xml"),
+                Some(format!("<?xml version=\"1.0\"?><chartsheet xmlns=\"{M}\"/>\n").into_bytes()),
+            ),
+            TabFixtureKind::Dialog => (
+                format!("{R}/dialogsheet"),
+                format!("dialogsheets/dialog{sheet_id}.xml"),
+                Some(format!("<?xml version=\"1.0\"?><dialogsheet xmlns=\"{M}\"/>\n").into_bytes()),
+            ),
+            TabFixtureKind::Unreadable => (
+                format!("{R}/worksheet"),
+                format!("worksheets/sheet{sheet_id}.xml"),
+                Some(b"<worksheet".to_vec()),
+            ),
+            TabFixtureKind::MissingPart => (
+                format!("{R}/worksheet"),
+                format!("worksheets/sheet{sheet_id}.xml"),
+                None,
+            ),
+            TabFixtureKind::NonSheetRel => (
+                format!("{R}/customXml"),
+                format!("customXml/item{sheet_id}.xml"),
+                None,
+            ),
+            TabFixtureKind::Partless => unreachable!(),
+        };
+        rel_entries.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"{rel_type}\" Target=\"{target}\"/>"
+        ));
+        if let Some(bytes) = bytes {
+            sheet_parts.push((format!("xl/{target}"), bytes));
+        }
+    }
+
+    let workbook = format!(
+        "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\"><sheets>{sheet_tags}</sheets></workbook>"
+    );
+    let workbook_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">{rel_entries}</Relationships>"
+    );
+    let content_types = format!(
+        "<?xml version=\"1.0\"?><Types xmlns=\"{CT}\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+         </Types>"
+    );
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+         <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"xl/workbook.xml\"/>\
+         </Relationships>"
+    );
+    let mut parts: Vec<(String, Vec<u8>)> = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            content_types.into_bytes(),
+        ),
+        ("_rels/.rels".to_string(), root_rels.into_bytes()),
+        ("xl/workbook.xml".to_string(), workbook.into_bytes()),
+        (
+            "xl/_rels/workbook.xml.rels".to_string(),
+            workbook_rels.into_bytes(),
+        ),
+    ];
+    parts.extend(sheet_parts);
+    let refs: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_of(&refs)
+}
+
+fn xlsx_structure_with(package: Vec<u8>, options: &StructureOptions) -> XlsxStructure {
+    let report = document_structure(package, Some("tabs.xlsx"), None, Backend::Auto, options)
+        .expect("the tab fixture workbook parses");
+    let StructurePayload::Xlsx(xlsx) = report.payload else {
+        panic!("xlsx payload expected");
+    };
+    xlsx
+}
+
+fn xlsx_structure(package: &[u8]) -> XlsxStructure {
+    xlsx_structure_with(package.to_vec(), &StructureOptions::default())
+}
+
+fn tab_names_and_kinds(xlsx: &XlsxStructure) -> Vec<(&str, &str)> {
+    xlsx.tabs
+        .iter()
+        .map(|tab| (tab.name.as_str(), tab.kind))
+        .collect()
+}
+
+#[test]
+fn xlsx_interleaved_tab_kinds_follow_declared_order() {
+    let package = xlsx_tab_package(&[
+        tab_decl("ChartTab", TabFixtureKind::Chart),
+        tab_decl("Broken", TabFixtureKind::Unreadable),
+        TabFixtureDecl {
+            name: "Data",
+            kind: TabFixtureKind::Worksheet,
+            state: "hidden",
+        },
+        TabFixtureDecl {
+            name: "Macro1",
+            kind: TabFixtureKind::Macro,
+            state: "veryHidden",
+        },
+        tab_decl("DialogTab", TabFixtureKind::Dialog),
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [
+            ("ChartTab", "chart"),
+            ("Broken", "unreadable"),
+            ("Data", "worksheet"),
+            ("Macro1", "macro"),
+            ("DialogTab", "dialog"),
+        ]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Data", "Macro1"]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.state)
+            .collect::<Vec<_>>(),
+        ["hidden", "veryHidden"]
+    );
+    assert_eq!(xlsx.chartsheets, ["ChartTab", "DialogTab"]);
+    assert_eq!(xlsx.unreadable_sheets, ["Broken"]);
+    assert_eq!(xlsx.tabs[0].name, xlsx.chartsheets[0]);
+    assert_eq!(xlsx.tabs[1].name, xlsx.unreadable_sheets[0]);
+    assert_eq!(xlsx.tabs[2].name, xlsx.sheets[0].name);
+    assert_eq!(xlsx.tabs[3].name, xlsx.sheets[1].name);
+    assert_eq!(xlsx.tabs[4].name, xlsx.chartsheets[1]);
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|s| s.cells.len())
+            .collect::<Vec<_>>(),
+        [1, 1]
+    );
+}
+
+#[test]
+fn xlsx_macro_workbook_tabs_are_worksheet_then_macro() {
+    let package = xlsx_tab_package(&[
+        tab_decl("Data", TabFixtureKind::Worksheet),
+        TabFixtureDecl {
+            name: "Macro1",
+            kind: TabFixtureKind::Macro,
+            state: "veryHidden",
+        },
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [("Data", "worksheet"), ("Macro1", "macro")]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Data", "Macro1"]
+    );
+}
+
+#[test]
+fn xlsx_tabs_keep_declared_order_when_unreadable_records_are_reordered() {
+    let package = xlsx_tab_package(&[
+        tab_decl("A", TabFixtureKind::Unreadable),
+        tab_decl("B", TabFixtureKind::MissingPart),
+        tab_decl("Z", TabFixtureKind::Worksheet),
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(
+        xlsx.unreadable_sheets,
+        ["B", "A"],
+        "the raw report order differs from declared order"
+    );
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [("A", "unreadable"), ("B", "unreadable"), ("Z", "worksheet"),]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Z"]
+    );
+}
+
+#[test]
+fn xlsx_tabs_align_around_an_unreadable_declaration() {
+    let package = xlsx_tab_package(&[
+        tab_decl("A", TabFixtureKind::Worksheet),
+        tab_decl("B", TabFixtureKind::Unreadable),
+        tab_decl("C", TabFixtureKind::Worksheet),
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [("A", "worksheet"), ("B", "unreadable"), ("C", "worksheet"),]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "C"]
+    );
+    assert_eq!(xlsx.tabs[0].name, xlsx.sheets[0].name);
+    assert_eq!(xlsx.tabs[2].name, xlsx.sheets[1].name);
+}
+
+#[test]
+fn xlsx_tabs_mark_partless_and_non_sheet_relationships_unknown() {
+    let package = xlsx_tab_package(&[
+        tab_decl("Data", TabFixtureKind::Worksheet),
+        tab_decl("NoRel", TabFixtureKind::Partless),
+        tab_decl("Foreign", TabFixtureKind::NonSheetRel),
+        tab_decl("After", TabFixtureKind::Worksheet),
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [
+            ("Data", "worksheet"),
+            ("NoRel", "unknown"),
+            ("Foreign", "unknown"),
+            ("After", "worksheet"),
+        ]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Data", "After"]
+    );
+    assert_eq!(xlsx.tabs[0].name, xlsx.sheets[0].name);
+    assert_eq!(xlsx.tabs[3].name, xlsx.sheets[1].name);
+}
+
+#[test]
+fn xlsx_tabs_resolve_all_parsed_duplicate_names_in_worksheets_order() {
+    let package = xlsx_tab_package(&[
+        tab_decl("Dup", TabFixtureKind::Worksheet),
+        tab_decl("Unique", TabFixtureKind::Worksheet),
+        tab_decl("Dup", TabFixtureKind::Chart),
+        tab_decl("Dup", TabFixtureKind::Macro),
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [
+            ("Dup", "worksheet"),
+            ("Unique", "worksheet"),
+            ("Dup", "chart"),
+            ("Dup", "macro"),
+        ]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Dup", "Unique", "Dup"]
+    );
+}
+
+#[test]
+fn xlsx_tabs_mark_mixed_outcome_duplicate_names_unknown() {
+    let with_unreadable = xlsx_structure(&xlsx_tab_package(&[
+        tab_decl("Dup", TabFixtureKind::Worksheet),
+        tab_decl("Dup", TabFixtureKind::Unreadable),
+    ]));
+    assert_eq!(
+        tab_names_and_kinds(&with_unreadable),
+        [("Dup", "unknown"), ("Dup", "unknown")]
+    );
+    assert_eq!(with_unreadable.sheets.len(), 1);
+    assert_eq!(with_unreadable.unreadable_sheets, ["Dup"]);
+
+    let with_unknown = xlsx_structure(&xlsx_tab_package(&[
+        tab_decl("Dup", TabFixtureKind::Worksheet),
+        tab_decl("Dup", TabFixtureKind::Partless),
+    ]));
+    assert_eq!(
+        tab_names_and_kinds(&with_unknown),
+        [("Dup", "unknown"), ("Dup", "unknown")]
+    );
+    assert_eq!(with_unknown.sheets.len(), 1);
+
+    let all_unreadable = xlsx_structure(&xlsx_tab_package(&[
+        tab_decl("Dup", TabFixtureKind::Unreadable),
+        tab_decl("Dup", TabFixtureKind::Unreadable),
+        tab_decl("Keep", TabFixtureKind::Worksheet),
+    ]));
+    assert_eq!(
+        tab_names_and_kinds(&all_unreadable),
+        [
+            ("Dup", "unreadable"),
+            ("Dup", "unreadable"),
+            ("Keep", "worksheet"),
+        ]
+    );
+
+    let unreadable_and_partless = xlsx_structure(&xlsx_tab_package(&[
+        tab_decl("Dup", TabFixtureKind::Unreadable),
+        tab_decl("Dup", TabFixtureKind::Partless),
+        tab_decl("Keep", TabFixtureKind::Worksheet),
+    ]));
+    assert_eq!(
+        tab_names_and_kinds(&unreadable_and_partless),
+        [
+            ("Dup", "unknown"),
+            ("Dup", "unknown"),
+            ("Keep", "worksheet"),
+        ]
+    );
+    assert_eq!(
+        unreadable_and_partless
+            .sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Keep"]
+    );
+    assert_eq!(unreadable_and_partless.unreadable_sheets, ["Dup"]);
+}
+
+#[test]
+fn xlsx_tabs_match_unreadable_names_cut_at_the_upstream_report_limit() {
+    let long_name = "N".repeat(300);
+    let package = xlsx_tab_package(&[
+        tab_decl(&long_name, TabFixtureKind::Unreadable),
+        tab_decl("Keep", TabFixtureKind::Worksheet),
+    ]);
+    let xlsx = xlsx_structure(&package);
+    assert_eq!(xlsx.tabs[0].name, long_name);
+    assert_eq!(xlsx.tabs[0].kind, "unreadable");
+    assert_eq!(xlsx.unreadable_sheets[0].chars().count(), 256);
+}
+
+#[test]
+fn xlsx_tabs_sharing_an_unreadable_report_prefix_stay_unknown() {
+    let prefix = "P".repeat(256);
+    let unreadable_name = format!("{prefix}Unreadable");
+    let partless_name = format!("{prefix}Partless");
+    let xlsx = xlsx_structure(&xlsx_tab_package(&[
+        tab_decl(&unreadable_name, TabFixtureKind::Unreadable),
+        tab_decl(&partless_name, TabFixtureKind::Partless),
+        tab_decl("Keep", TabFixtureKind::Worksheet),
+    ]));
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [
+            (unreadable_name.as_str(), "unknown"),
+            (partless_name.as_str(), "unknown"),
+            ("Keep", "worksheet"),
+        ]
+    );
+    assert_eq!(
+        xlsx.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Keep"]
+    );
+    assert_eq!(xlsx.unreadable_sheets, [prefix.as_str()]);
+}
+
+#[test]
+fn xlsx_tabs_keep_parsed_worksheet_sharing_an_unreadable_report_prefix() {
+    let prefix = "Q".repeat(256);
+    let parsed_name = format!("{prefix}Parsed");
+    let partless_name = format!("{prefix}Partless");
+    let xlsx = xlsx_structure(&xlsx_tab_package(&[
+        tab_decl(&parsed_name, TabFixtureKind::Worksheet),
+        tab_decl(&partless_name, TabFixtureKind::Partless),
+    ]));
+    assert_eq!(
+        tab_names_and_kinds(&xlsx),
+        [
+            (parsed_name.as_str(), "worksheet"),
+            (partless_name.as_str(), "unknown"),
+        ]
+    );
+    assert_eq!(xlsx.sheets.len(), 1);
+    assert_eq!(xlsx.sheets[0].name, parsed_name);
+}
+
+#[test]
+fn xlsx_tabs_mark_declarations_past_the_unreadable_report_cap_unknown() {
+    let names: Vec<String> = (0..102).map(|index| format!("Broken{index}")).collect();
+    let mut decls = vec![tab_decl("Intact", TabFixtureKind::Worksheet)];
+    decls.extend(
+        names
+            .iter()
+            .map(|name| tab_decl(name, TabFixtureKind::Unreadable)),
+    );
+    let xlsx = xlsx_structure(&xlsx_tab_package(&decls));
+    assert_eq!(xlsx.unreadable_sheets.len(), 100);
+    assert_eq!(xlsx.tabs.len(), 103);
+    assert_eq!(xlsx.tabs[0].kind, "worksheet");
+    assert!(
+        xlsx.tabs[1..=100]
+            .iter()
+            .all(|tab| tab.kind == "unreadable")
+    );
+    assert!(xlsx.tabs[101..].iter().all(|tab| tab.kind == "unknown"));
+    assert!(xlsx.entries_truncated);
+    assert!(!xlsx.text_truncated);
+}
+
+#[test]
+fn xlsx_tab_names_cap_at_max_cell_chars_and_mark_text_truncation() {
+    let name = "é".repeat(20);
+    let options = StructureOptions::default().with_max_cell_chars(8);
+    let xlsx = xlsx_structure_with(
+        xlsx_tab_package(&[tab_decl(&name, TabFixtureKind::Partless)]),
+        &options,
+    );
+    assert_eq!(xlsx.tabs[0].name, "é".repeat(8));
+    assert_eq!(xlsx.tabs[0].kind, "unknown");
+    assert!(xlsx.text_truncated);
+    assert!(!xlsx.entries_truncated);
+    assert!(xlsx.sheets.is_empty());
+}
+
+#[test]
+fn xlsx_tab_entry_cap_emits_a_prefix_and_sets_entries_truncated() {
+    let names: Vec<String> = (0..MAX_STRUCTURE_ENTRIES + 10)
+        .map(|index| format!("S{index}"))
+        .collect();
+    let decls: Vec<TabFixtureDecl<'_>> = names
+        .iter()
+        .map(|name| tab_decl(name, TabFixtureKind::Partless))
+        .collect();
+    let xlsx = xlsx_structure(&xlsx_tab_package(&decls));
+    assert!(xlsx.sheets.is_empty());
+    assert_eq!(xlsx.tabs.len(), MAX_STRUCTURE_ENTRIES);
+    assert_eq!(xlsx.tabs[0].name, "S0");
+    assert_eq!(
+        xlsx.tabs[MAX_STRUCTURE_ENTRIES - 1].name,
+        format!("S{}", MAX_STRUCTURE_ENTRIES - 1)
+    );
+    assert!(xlsx.tabs.iter().all(|tab| tab.kind == "unknown"));
+    assert!(xlsx.entries_truncated);
+    assert!(!xlsx.text_truncated);
+}
+
+#[test]
+fn xlsx_tab_text_budget_stops_tabs_with_both_flags() {
+    // Drive the builder directly with 65 1 MiB declared tab names (the
+    // budget walk is the builder's; factoring the 65 MiB workbook XML through
+    // the debug-profile parser cost ~16s on top of the same walk).
+    let name = "s".repeat(1024 * 1024);
+    let mut raw = raw_xlsx_with_sheet_name("Base");
+    raw.worksheets.clear();
+    raw.workbook.sheets = (0..65u32)
+        .map(|index| office_oxide::xlsx::workbook::SheetInfo {
+            name: name.clone(),
+            sheet_id: index + 1,
+            rel_id: format!("rId{}", index + 1),
+            state: office_oxide::xlsx::SheetState::Visible,
+        })
+        .collect();
+    let xlsx = structure_xlsx(&raw, Some(2 * 1024 * 1024));
+    assert_eq!(xlsx.tabs.len(), 64);
+    assert!(
+        xlsx.tabs
+            .iter()
+            .all(|tab| tab.name.len() == 1024 * 1024 && tab.kind == "unknown")
+    );
+    assert!(xlsx.entries_truncated);
+    assert!(xlsx.text_truncated);
 }

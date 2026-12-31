@@ -109,6 +109,7 @@ from tors_documents._tors_documents import (
     XlsxHyperlink,
     XlsxSheet,
     XlsxStructure,
+    XlsxTab,
 )
 from tors_documents._tors_documents import PdfClassification as _NativePdfClassification
 from tors_documents._tors_documents import PdfDocument as _NativePdfDocument
@@ -235,6 +236,7 @@ __all__ = [
     "XlsxHyperlink",
     "XlsxSheet",
     "XlsxStructure",
+    "XlsxTab",
     "__version__",
     "detect_page_furniture",
     "document_images",
@@ -1208,10 +1210,12 @@ def page_tables(
     (exposed directly, structural ``==``). The entry's
     ``tables_refused`` flag: TRUE iff this surface deliberately declined
     a page whose inputs indicate possible table content — the
-    frame-incoherent /Rotate classes (``geometry.rotation != 0`` names
-    them) or the table-primitive edge cap (rotation 0); FALSE for
-    no-tables pages, content failures (unknowable, indistinguishable
-    from no-tables), and office rows (tables are PDF-only in v1: an
+    frame-incoherent /Rotate classes, the table-primitive edge cap, or an
+    unreadable path walk. Rotation 0 excludes frame incoherence; the edge
+    cap and an unreadable path walk can occur at any rotation. FALSE for
+    no-tables pages, table-extraction failures after a
+    readable path walk (unknowable, indistinguishable from no-tables), and
+    office rows (tables are PDF-only in v1: an
     office row's ``tables: []`` is the per-format capability statement
     and the entry's ``format`` field is the marker). The table set is
     the public spatial detector's answer — ``to_markdown`` renders a
@@ -1270,9 +1274,16 @@ def page_images(
     ``needed_bytes``). Caps: 256 MiB per image (chain-aware pre-decode
     estimate), 512 MiB per call cumulative, the over-cap image a typed
     ``size_cap`` entry (``scope``/``limit_bytes``/``needed_bytes``) —
-    refused, never truncated; ``max_image_bytes=`` overrides the
-    per-image ceiling (raising it past the engine's env-read
-    ``PDF_OXIDE_MAX_DECOMPRESS_MB`` cannot make the ENGINE decode more).
+    refused, never truncated. The caps bind the served bytes, not the
+    decode's transient peak: the pinned engine serves a decode only by
+    borrow (no owned accessor), so serving a decoded image copies its
+    buffer into the payload and transiently peaks at twice the decoded
+    size - with the default per-image cap, up to ~768 MiB (256 MiB
+    already served plus the last image's 256 MiB decoded buffer and its
+    256 MiB copy). ``max_image_bytes=`` overrides the per-image ceiling,
+    and raising it can increase that peak; raising it past the engine's
+    env-read ``PDF_OXIDE_MAX_DECOMPRESS_MB`` cannot make the ENGINE
+    decode more.
     Honesty: an image with missing/non-positive /Width·/Height yields NO
     handle (this surface cannot see it); a missing/unparseable
     /ColorSpace reports ``DeviceRGB`` with ``color_space_declared``
@@ -1427,8 +1438,9 @@ def document_structure(
     with gridSpan/vMerge spans and ``tblCaption``, links, real pictures,
     the section partition, note counts, ``unreadable_parts``,
     ``has_macros``); xlsx: the
-    worksheets (hidden/macro served, chart/dialog tabs named), the used
-    range COMPUTED from the parsed cells, values as the file states them
+    worksheets (hidden/macro served, chart/dialog tabs named), the declared
+    workbook tab order in ``tabs``, the used range COMPUTED from the parsed
+    cells, values as the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at
     the per-field text cap, numeric date/datetime/time/duration number
     formats decoded to strict ISO-8601 with ``raw_serial`` and format
@@ -1495,8 +1507,9 @@ def document_structure(
     attachments at 2,048 each and ``unreadable_parts`` at 32. ``max_cell_chars=``
     bounds each emitted file-controlled variable-length xlsx text field
     (worksheet names, declared dimensions, worksheet damage notices,
-    merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part
-    names, defined names, hyperlinks, comments, cell values, and formulas),
+    merged-cell ranges, tab names, chartsheet names, unreadable-sheet names,
+    and unreadable-part names, defined names, hyperlinks, comments, cell
+    values, and formulas),
     and on ods each typed string cell value and formula, in
     Unicode scalar values (``None`` applies the 32,768 default), and all
     file-controlled variable-length text across docx/xlsx/pptx/odt/ods/odp (including

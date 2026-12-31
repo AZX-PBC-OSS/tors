@@ -38,7 +38,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean_ratio, min_wall_pair_ms
+from loop_harness import (
+    assert_linear_growth,
+    assert_loop_stays_responsive,
+    first_clean_ratio,
+    min_thread_cpu_pair_ms,
+)
 from tors import mrr, ndcg_at_k, precision_at_k, rank_fuse, recall_at_k
 
 # Ids: arbitrary hashable text, CJK/emoji included (the fusion and the
@@ -1390,53 +1395,38 @@ class TestAioTwins:
         # Attack the 0.80 GIL-ratio cell through its aio twin while the
         # loop heartbeats: the worst blocked share of the wall must stay
         # inside the pinned 0.80 band's own margin (pass-on-first-clean
-        # over 4 samples, the measurement loop's own retry discipline). The 800k
+        # over 4 samples, the shared verdict's own retry discipline). The 800k
         # workload keeps the call's wall well above the 10ms ping floor on
         # fast machines: at 200k its wall is close enough to the ping
         # cadence that a detached window can miss the heartbeat phase and
         # still read as a full hold even though the GIL was released.
+        #
+        # The advisory inputs (tests/loop_harness.py's shared verdict): the
+        # 800k walk's documented 123-162ms blocked band pins the gap band top
+        # (0.170s -- the score_fuse twin's own band) and the 0.400s ceiling
+        # (4x the shared 100ms, the by-design band's own wall pin); the
+        # advisory ratio bound stays pinned strictly at 0.85, the old bare
+        # final-sample allowance: ``band_ratio_top=0.85 / 1.15`` makes the
+        # shared gate compute max(0.80, 1.15 x (0.85 / 1.15)) == 0.85 exactly.
         import tors.aio
 
         lists = _fusion_lists(800_000)
 
-        async def measure() -> None:
-            for _ in range(4):
-                worst_gap, wall = await self._gap_and_wall(lambda: tors.aio.rank_fuse(lists))
-                if worst_gap / wall <= 0.80:
-                    return
-            worst_gap, wall = await self._gap_and_wall(lambda: tors.aio.rank_fuse(lists))
-            assert worst_gap / wall <= 0.85, (
-                f"the aio twin blocked {worst_gap * 1e3:.0f}ms of a "
-                f"{wall * 1e3:.0f}ms call ({worst_gap / wall:.0%}): past the "
-                "pinned 0.80 band the detach is not holding its documented share"
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: tors.aio.rank_fuse(lists),
+                ratio_budget=0.80,
+                samples=4,
+                band_top_s=0.170,
+                band_ratio_top=0.85 / 1.15,
+                abs_ceiling_s=0.400,
+                subject="the rank_fuse aio twin",
+                regression=(
+                    "the rank_fuse pass lost its detach (held under the GIL) "
+                    "or the dedup walk blew past its measured band"
+                ),
             )
-
-        asyncio.run(measure())
-
-    @staticmethod
-    async def _gap_and_wall(op) -> tuple[float, float]:
-        ticks: list[float] = []
-        stop = asyncio.Event()
-
-        async def heartbeat() -> None:
-            while True:
-                ticks.append(time.monotonic())
-                if stop.is_set():
-                    return
-                await asyncio.sleep(0.010)
-
-        task = asyncio.create_task(heartbeat())
-        await asyncio.sleep(0)
-        started = time.monotonic()
-        try:
-            await op()
-            end = time.monotonic()
-        finally:
-            stop.set()
-            await task
-        wall = end - started
-        worst = max((b - a for a, b in itertools.pairwise(ticks)), default=0.0)
-        return worst, wall
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1479,15 +1469,15 @@ def _assert_hostile_id_walk_within_bound(dict_ms: float, tors_ms: float) -> None
 
 def _hostile_id_pair(n: int) -> tuple[float, float]:
     """tors's walk and the interpreter's own dict over the same n hostile ids,
-    both measured over the SAME wall (the cheaper dict side repeated to
-    tors's span). A separately measured pair is duration-asymmetric: a
-    co-tenant stall on tors's longer draws read 8.35x (253.8ms vs the dict's
-    clean 30.4ms), against the steady ~2.0x band this shape holds when both
-    sides carry the same exposure (measured quiet: 7.0ms -> 14.0ms at n=600,
-    28.3ms -> 55.9ms at n=1200)."""
+    both measured over the same calling-thread CPU span (the cheaper dict
+    side repeated to tors's span). A separately measured pair is
+    duration-asymmetric: a co-tenant stall on tors's longer draws read 8.35x
+    (253.8ms vs the dict's clean 30.4ms), against the steady ~2.0x band this
+    shape holds when both sides carry the same exposure (measured quiet:
+    7.0ms -> 14.0ms at n=600, 28.3ms -> 55.9ms at n=1200)."""
     ids = [_Collide(i) for i in range(n)]
     rows = [[collide] for collide in ids]
-    return min_wall_pair_ms(
+    return min_thread_cpu_pair_ms(
         lambda: dict.fromkeys(ids),
         lambda: rank_fuse(rows),
     )
@@ -1510,9 +1500,9 @@ class TestPerfCliffs:
         # pressure) the 400k-list build read 121ms against its clean ~52ms
         # while the 100k build did not move -- a 12x "superlinear" reading
         # with no code change (the input-building seam
-        # ``tests/test_scaling_pins.py::_assert_linear_sweep`` documents). Load
-        # robustness (tests/loop_harness.py): equal-span sides plus
-        # ``first_clean_ratio`` over up to 3 windows.
+        # ``loop_harness.assert_linear_sweep`` documents). Load
+        # robustness (tests/loop_harness.py): equal-span thread-CPU sides
+        # plus ``first_clean_ratio`` over up to 3 windows.
         builders = (
             lambda n: [[f"d{i}"] for i in range(n)],
             lambda n: [[f"d{i}" for i in range(n)]],
@@ -1521,22 +1511,24 @@ class TestPerfCliffs:
         corpora = {n: [build(n) for build in builders] for n in (100_000, 400_000)}
 
         def measure() -> list[float]:
-            walls: list[float] = []
+            cpus: list[float] = []
             for small, large in zip(
                 corpora[100_000], corpora[400_000], strict=True
             ):
-                small_ms, large_ms = min_wall_pair_ms(
+                small_ms, large_ms = min_thread_cpu_pair_ms(
                     lambda small=small: rank_fuse(small),
                     lambda large=large: rank_fuse(large),
                 )
-                walls.extend([small_ms, large_ms])
-            return walls
+                cpus.extend([small_ms, large_ms])
+            return cpus
 
-        def check(walls: list[float]) -> None:
-            small, large = walls
-            assert large < 9.0 * small, (
-                f"{large:.2f}ms for 4x {small:.2f}ms ({large / small:.2f}x): "
-                "superlinear in the shape's axis"
+        def check(cpus: list[float]) -> None:
+            assert_linear_growth(
+                cpus[0],
+                cpus[1],
+                4,
+                3.0,
+                "the many-tiny-lists scaling pin",
             )
 
         first_clean_ratio(measure, check, samples=3, label="the many-tiny-lists scaling pin")
@@ -2009,6 +2001,9 @@ class TestAioContention:
 
             probe = asyncio.create_task(heartbeat())
             await asyncio.sleep(0)
+            # Loop responsiveness is a real-time concurrency property: the
+            # heartbeat runs while wall time passes, so this window stays on
+            # the wall clock rather than CPU time.
             started = time.monotonic()
             try:
                 results = await asyncio.gather(*[tors.aio.rank_fuse(lists) for _ in range(8)])

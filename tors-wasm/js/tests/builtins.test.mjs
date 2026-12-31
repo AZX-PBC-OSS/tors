@@ -13,6 +13,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 import {
@@ -20,10 +21,13 @@ import {
   CompiledRedactor,
   LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
+  PII_DEFAULT_SALT,
   PII_RULES_ALL,
   PII_RULES_DEFAULT,
   PII_RULES_STRUCTURED,
+  REDACTOR_DEFAULT_SALT,
   Rule,
+  SECRETS_DEFAULT_SALT,
   SECRET_RULES_ALL,
   SECRET_RULES_DEFAULT,
   foldWithOffsets,
@@ -38,6 +42,29 @@ import {
   stripUnstorable,
   unfoldSpans,
 } from "@azx-pbc/tors";
+import {
+  ANCHOR_NAMES,
+  BOUNDARY_NAMES,
+  CHARSET_NAMES,
+  CONTROL_MODE_NAMES,
+  CONTROL_REPLACEMENT_NAMES,
+  FOLD_MODE_NAMES,
+  FOLD_WITH_OFFSETS_MODE_NAMES,
+  KEY_CASE_FOLD_NAMES,
+  KEY_MATCH_NAMES,
+  KEY_MATCHER_LIMIT_POLICY_NAMES,
+  LIMIT_POLICY_NAMES,
+  LOG_RULE_PRESET_NAMES,
+  PII_RULE_PRESET_NAMES,
+  QUOTE_MODE_NAMES,
+  REDACT_TARGET_NAMES,
+  REPLACE_MODE_NAMES,
+  RULE_KIND_NAMES,
+  SECRET_RULE_PRESET_NAMES,
+  SEGMENT_KIND_NAMES,
+  STRIP_MODE_NAMES,
+  VALIDATOR_NAMES,
+} from "../dist/vocabulary.js";
 
 import { refused, test, withHandle } from "./support.mjs";
 
@@ -575,6 +602,51 @@ test("the log preset constants select what the module selects", () => {
   assert.doesNotMatch(scrubLogText(allSamples, LOG_RULES_DEFAULT), /sid=abc/);
 });
 
+test("published presets, salts, and closed vocabularies match the crate's authoritative tables", () => {
+  const rawModule = createRequire(import.meta.url)("../dist/pkg/tors_wasm.cjs");
+  const tables = JSON.parse(rawModule.parity_tables_json());
+
+  // The older single-table hooks remain exact views of the same tables.
+  assert.deepEqual(JSON.parse(rawModule.auth_header_schemes_json()), tables.auth_header_schemes);
+  assert.deepEqual(JSON.parse(rawModule.log_rules_all_json()), tables.log_rules_all);
+
+  assert.deepEqual(LOG_RULES_DEFAULT, tables.log_rules_default);
+  assert.deepEqual(LOG_RULES_ALL, tables.log_rules_all);
+  assert.deepEqual(AUTH_HEADER_SCHEMES, tables.auth_header_schemes);
+  assert.deepEqual(SECRET_RULES_DEFAULT, tables.secret_rules_default);
+  assert.deepEqual(SECRET_RULES_ALL, tables.secret_rules_all);
+  assert.deepEqual(PII_RULES_DEFAULT, tables.pii_rules_default);
+  assert.deepEqual(PII_RULES_STRUCTURED, tables.pii_rules_structured);
+  assert.deepEqual(PII_RULES_ALL, tables.pii_rules_all);
+  assert.equal(REDACTOR_DEFAULT_SALT, tables.redactor_default_salt);
+  assert.equal(SECRETS_DEFAULT_SALT, tables.secrets_default_salt);
+  assert.equal(PII_DEFAULT_SALT, tables.pii_default_salt);
+
+  // Every public TypeScript literal union derives from these tables, which the
+  // runtime checks here against Rust's authoritative exports.
+  assert.deepEqual(CHARSET_NAMES, tables.charset_names);
+  assert.deepEqual(BOUNDARY_NAMES, tables.boundary_names);
+  assert.deepEqual(VALIDATOR_NAMES, tables.validator_names);
+  assert.deepEqual(KEY_MATCH_NAMES, tables.key_match_names);
+  assert.deepEqual(ANCHOR_NAMES, tables.anchor_names);
+  assert.deepEqual(QUOTE_MODE_NAMES, tables.quote_mode_names);
+  assert.deepEqual(REDACT_TARGET_NAMES, tables.redact_target_names);
+  assert.deepEqual(KEY_CASE_FOLD_NAMES, tables.key_case_fold_names);
+  assert.deepEqual(LOG_RULE_PRESET_NAMES, tables.builtin_presets.log);
+  assert.deepEqual(SECRET_RULE_PRESET_NAMES, tables.builtin_presets.secret);
+  assert.deepEqual(PII_RULE_PRESET_NAMES, tables.builtin_presets.pii);
+  assert.deepEqual(RULE_KIND_NAMES, tables.rule_kind_names);
+  assert.deepEqual(SEGMENT_KIND_NAMES, tables.segment_kind_names);
+  assert.deepEqual(REPLACE_MODE_NAMES, tables.replace_mode_names);
+  assert.deepEqual(LIMIT_POLICY_NAMES, tables.limit_policy_names);
+  assert.deepEqual(KEY_MATCHER_LIMIT_POLICY_NAMES, tables.key_matcher_limit_policy_names);
+  assert.deepEqual(STRIP_MODE_NAMES, tables.strip_mode_names);
+  assert.deepEqual(CONTROL_MODE_NAMES, tables.control_mode_names);
+  assert.deepEqual(CONTROL_REPLACEMENT_NAMES, tables.control_replacement_names);
+  assert.deepEqual(FOLD_MODE_NAMES, tables.fold_mode_names);
+  assert.deepEqual(FOLD_WITH_OFFSETS_MODE_NAMES, tables.fold_with_offsets_mode_names);
+});
+
 test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", () => {
   // A bare api-key value masks bare list elements across RFC 9110 comma-OWS
   // separators until a terminator, while a trailing logfmt field, an outer
@@ -899,7 +971,7 @@ test("scrubLogText masks serialized header arrays with JSON.parse roundtrips", (
 });
 
 test("every published auth scheme masks in both header lanes", () => {
-  assert.equal(AUTH_HEADER_SCHEMES.length, 19, "the closed scheme table is 19 entries");
+  assert.equal(AUTH_HEADER_SCHEMES.length, 19, "the known scheme table is 19 entries");
   assert.equal(AUTH_HEADER_SCHEMES.at(-1), "Hawk", "Hawk is appended after NTLM");
   for (const scheme of AUTH_HEADER_SCHEMES) {
     const text = `Authorization: ${scheme} sekretvalue123`;
@@ -910,7 +982,7 @@ test("every published auth scheme masks in both header lanes", () => {
   }
 });
 
-test("the Hawk scheme masks its parameters and stays opt-in", () => {
+test("the Hawk scheme masks its parameters in every auth lane", () => {
   for (const text of [
     'Authorization: Hawk id="abc"',
     'Authorization: Hawk id="abc", mac="secret"',
@@ -920,12 +992,138 @@ test("the Hawk scheme masks its parameters and stays opt-in", () => {
   ]) {
     const schemeEnd = text.indexOf("Hawk") + "Hawk".length;
     const expected = `${text.slice(0, schemeEnd)} ***`;
-    for (const lane of ["auth_headers_extended", "auth_headers_strict"]) {
-      assert.equal(scrubLogText(text, [lane]), expected, `${text} in ${lane}`);
+    for (const rules of [
+      undefined,
+      ["auth_headers"],
+      ["auth_headers_extended"],
+      ["auth_headers_strict"],
+    ]) {
+      assert.equal(scrubLogText(text, rules), expected, `${text} in ${JSON.stringify(rules)}`);
     }
-    // The default header lane still recognizes only Bearer, Token, and Basic,
-    // so an operator opts in to Hawk explicitly.
-    assert.equal(scrubLogText(text), text, `${text} under the default rules`);
+  }
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok"),
+    "Authorization: opaque_tok",
+    "scheme-less opaque tokens stay opt-in",
+  );
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok_with_digit_123456", ["auth_headers_extended"]),
+    "Authorization: ***",
+  );
+});
+
+test("non-strict unknown schemes mask the credential and keep the scheme", () => {
+  for (const [text, expected] of [
+    ["Authorization: SSWS tok123", "Authorization: SSWS ***"],
+    [
+      "Proxy-Authorization: CustomScheme k1, k2",
+      "Proxy-Authorization: CustomScheme ***",
+    ],
+    ["Authorization: CustomSchemeSignature tok123", "Authorization: ***"],
+    ["Authorization: CustomSchemeSignature token=secret", "Authorization: ***"],
+    [
+      "Authorization: CustomSchemeSignature token=secret status=200",
+      "Authorization: *** status=200",
+    ],
+    ["Authorization: CustomSchemeSignature tok123 :: 401", "Authorization: *** :: 401"],
+    ["Authorization: AbcdefGhijKlmnop status=200", "Authorization: ***"],
+    ["Authorization: AbCdEfGhIjKlMnOp status=200", "Authorization: ***"],
+    [
+      "Authorization: F47AC10B-58CC-4372-A567-0E02B2C3D479 status=200",
+      "Authorization: ***",
+    ],
+    [
+      "Authorization: SharedAccessSignature sr=ns&sig=SECRET",
+      "Authorization: ***",
+    ],
+    ["Authorization: X-Custom-Auth-v2 tok123", "Authorization: ***"],
+    ["Authorization: CustomAuthSchemeV2 token=secret", "Authorization: ***"],
+    ["Authorization: AbcdefGhijKlmnop ***", "Authorization: *** ***"],
+    [
+      "Authorization: AbcdefGhijKlmnop Bearer~2cfeea2142b1",
+      "Authorization: *** Bearer~2cfeea2142b1",
+    ],
+    [
+      "?authorization=AbcdefGhijKlmnop status=200&next=1",
+      "?authorization=***&next=1",
+    ],
+    [
+      '{"Authorization": "AbcdefGhijKlmnop status=200"}',
+      '{"Authorization": "***"}',
+    ],
+    [
+      '{"authorization": ["SSWS tok123", "CustomScheme k1, k2"]}',
+      '{"authorization": ["SSWS ***", "CustomScheme ***"]}',
+    ],
+    [
+      '{"authorization": ["AbcdefGhijKlmnop status=200"]}',
+      '{"authorization": ["***"]}',
+    ],
+    [
+      '{"authorization": ["AbcdefGhijKlmnop ***"]}',
+      '{"authorization": ["*** ***"]}',
+    ],
+    [
+      "Authorization: AWS4-HMAC-SHA256 tok123",
+      "Authorization: AWS4-HMAC-SHA256 ***",
+    ],
+    [
+      "Authorization: aws4-hmac-sha256 Credential=a, Signature=b",
+      "Authorization: aws4-hmac-sha256 ***",
+    ],
+    ["Authorization: OAuth2 tok123", "Authorization: OAuth2 ***"],
+    ["Authorization: oauth2 tok123", "Authorization: oauth2 ***"],
+    ["Authorization: X-Auth2 tok123", "Authorization: X-Auth2 ***"],
+    ["Authorization: x-auth2 tok123", "Authorization: x-auth2 ***"],
+    ["Authorization: custom_scheme tok123", "Authorization: custom_scheme ***"],
+    ["Authorization: custom.scheme tok123", "Authorization: custom.scheme ***"],
+    ["Authorization: custom+scheme tok123", "Authorization: custom+scheme ***"],
+    ["Authorization: custom~scheme tok123", "Authorization: custom~scheme ***"],
+    ["Authorization: opaque_tok_with_digit_123456 tok123", "Authorization: ***"],
+    ["Authorization: TOKEN_ABC_12345678 tok123", "Authorization: ***"],
+  ]) {
+    for (const rules of [
+      undefined,
+      ["auth_headers"],
+      ["auth_headers_extended"],
+    ]) {
+      const out = scrubLogText(text, rules);
+      assert.equal(out, expected, `${text} in ${JSON.stringify(rules)}`);
+      assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
+    }
+  }
+  for (const [rules, text, expected] of [
+    [
+      ["auth_headers"],
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: opaque_tok_with_digit_123456 :: 401",
+      "Authorization: *** :: 401",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: TOKEN_ABC_12345678 status=200",
+      "Authorization: ***",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: AbcdefGhijKlmnop :: 401",
+      "Authorization: *** :: 401",
+    ],
+    [
+      ["auth_headers_strict"],
+      "Authorization: CustomSchemeSignature token=secret",
+      "Authorization: ***",
+    ],
+    ["all", "Authorization: CustomSchemeSignature token=secret", "Authorization: ***"],
+    ["all", "Authorization: CustomSchemeSignature tok123 :: 401", "Authorization: ***"],
+  ]) {
+    const out = scrubLogText(text, rules);
+    assert.equal(out, expected, `${text} in ${JSON.stringify(rules)}`);
+    assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
   }
 });
 
@@ -3200,6 +3398,8 @@ test("unfoldSpans accepts a hand-built BMP origin map without an end map", () =>
   // `origins[k] + 1` is the exact source end.
   const handBuilt = { text: "ab", utf16Length: 2, origins: [0, 2] };
   assert.deepEqual(unfoldSpans(handBuilt, [[0, 2], [1, 2]]), [[0, 3], [2, 3]]);
+  const withEnds = { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [1, 4] };
+  assert.deepEqual(unfoldSpans(withEnds, [[0, 2]]), [[0, 4]]);
 });
 
 test("an identity fold reports no origins and maps spans unchanged", () => {
@@ -3258,8 +3458,37 @@ test("unfoldSpans accepts span objects without a type and preserves their metada
 
 test("unfoldSpans translates span metadata that has no JSON spelling", () => {
   const folded = foldWithOffsets("plain text");
+  for (const span of [
+    { start: 0, end: 1, id: 1n },
+    { start: 0, end: 1, context: { id: 1n } },
+  ]) {
+    const error = refused("invalid_json", () => unfoldSpans(folded, [span]));
+    assert.ok(error.cause instanceof TypeError, "the serialization failure remains the cause");
+  }
+});
+
+test("unfoldSpans maps accessor-based spans from one coordinate snapshot", () => {
+  const folded = foldWithOffsets("plain text");
+  let startReads = 0;
+  const span = {
+    get start() {
+      startReads += 1;
+      return startReads === 1 ? 0 : 10;
+    },
+    end: 1,
+    label: "secret",
+  };
+
+  assert.deepEqual(unfoldSpans(folded, [span]), [{ start: 0, end: 1, label: "secret" }]);
+});
+
+test("unfoldSpans refuses cyclic span metadata with the legacy invalid_json error", () => {
+  const folded = foldWithOffsets("plain text");
+  const metadata = { label: "secret" };
+  metadata.self = metadata;
+
   const error = refused("invalid_json", () =>
-    unfoldSpans(folded, [{ start: 0, end: 1, id: 1n }]),
+    unfoldSpans(folded, [{ start: 0, end: 1, metadata }]),
   );
   assert.ok(error.cause instanceof TypeError, "the serialization failure remains the cause");
 });
@@ -3274,6 +3503,100 @@ test("caller-controlled JSON serialization failures are invalid_json, not runtim
 
   const rulesError = refused("invalid_json", () => scrubLogText("text", [1n]));
   assert.ok(rulesError.cause instanceof TypeError, "the rule selection keeps its cause");
+});
+
+test("unfoldSpans translates span accessor failures with their original cause", () => {
+  const folded = foldWithOffsets("plain text");
+  const cause = new Error("span metadata read failed");
+  const span = {
+    start: 0,
+    end: 1,
+    get metadata() {
+      throw cause;
+    },
+  };
+
+  const error = refused("invalid_json", () => unfoldSpans(folded, [span]));
+  assert.equal(error.cause, cause);
+});
+
+test("unfoldSpans translates folded-field accessor failures with their original cause", () => {
+  for (const [field, trusted] of [
+    ["utf16Length", false],
+    ["origins", false],
+    ["utf16Length", true],
+  ]) {
+    const cause = new Error(`${field} read failed`);
+    const folded = trusted
+      ? foldWithOffsets("a\u200Bb", "minimal")
+      : { text: "ab", origins: null };
+    Object.defineProperty(folded, field, {
+      get() {
+        throw cause;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+    assert.equal(error.cause, cause);
+  }
+});
+
+test("unfoldSpans translates origin-map accessor failures with their original cause", () => {
+  const cause = new Error("origin entry read failed");
+  const origins = [0, 2];
+  Object.defineProperty(origins, "1", {
+    get() {
+      throw cause;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  const folded = { text: "ab", utf16Length: 2, origins };
+
+  const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+  assert.equal(error.cause, cause);
+});
+
+test("unfoldSpans translates BigInt origin-map entries with their original cause", () => {
+  for (const folded of [
+    { text: "ab", utf16Length: 2, origins: [0, 1n] },
+    { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [1, 3n] },
+  ]) {
+    const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+    assert.ok(error.cause instanceof TypeError, "the origin entry keeps its serialization cause");
+  }
+});
+
+test("unfoldSpans translates cyclic folded data with its original cause", () => {
+  const origins = [0];
+  origins.push(origins);
+  const cyclicEntry = { text: "ab", utf16Length: 2, origins };
+  const cyclicMap = { text: "ab", utf16Length: 2 };
+  cyclicMap.origins = cyclicMap;
+  const cyclicLength = { text: "ab", origins: null };
+  cyclicLength.utf16Length = cyclicLength;
+
+  for (const folded of [cyclicEntry, cyclicMap, cyclicLength]) {
+    const error = refused("invalid_json", () => unfoldSpans(folded, [[0, 1]]));
+    assert.ok(error.cause instanceof TypeError, "the origin cycle keeps its serialization cause");
+  }
+});
+
+test("unfoldSpans keeps invalid_json for a non-array span collection", () => {
+  const folded = foldWithOffsets("plain text");
+  for (const spans of [undefined, null, {}, "not spans"]) {
+    refused("invalid_json", () => unfoldSpans(folded, spans));
+  }
+});
+
+test("unfoldSpans canonicalizes negative zero coordinates", () => {
+  const identity = foldWithOffsets("ab");
+  assert.deepEqual(unfoldSpans(identity, [[-0, 1]]), [[0, 1]]);
+
+  const mapped = { text: "ab", utf16Length: 2, origins: [-0, 2] };
+  assert.deepEqual(unfoldSpans(mapped, [[0, 1]]), [[0, 1]]);
 });
 
 test("unfoldSpans refuses malformed numeric spans on both fold kinds", () => {
@@ -3300,6 +3623,128 @@ test("unfoldSpans refuses malformed numeric spans on both fold kinds", () => {
 test("unfoldSpans refuses a folded document whose length disagrees with its text", () => {
   const folded = foldWithOffsets("plain text");
   refused("invalid_argument", () => unfoldSpans({ ...folded, utf16Length: 99 }, [[0, 5]]));
+});
+
+test("unfoldSpans validates caller-built and tampered folded objects", () => {
+  const cases = [
+    { text: "ab", utf16Length: 3, origins: [0, 2] }, // length disagrees with text
+    { text: "ab", utf16Length: 2, origins: [0] }, // origins length disagrees
+    { text: "ab", utf16Length: 2, origins: [2, 0] }, // non-monotonic
+    { text: "ab", utf16Length: 2, origins: [0, -1] }, // negative
+    { text: "ab", utf16Length: 2, origins: [0, 1.5] }, // fractional
+    { text: "ab", utf16Length: 2, origins: [0, 2 ** 32] }, // past the u32 grid
+    { text: "ab", utf16Length: 2, origins: null, originEnds: [1, 3] }, // ends without origins
+    { text: "ab", utf16Length: 2 }, // missing origins
+    { text: "ab", utf16Length: -1, origins: [0, 2] }, // negative length
+    { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [1] }, // end-map length
+    { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [3, 2] }, // non-monotonic ends
+    { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [0, 3] }, // end not after start
+    { text: "ab", utf16Length: 2, origins: [0, 2], originEnds: [1, 2 ** 32] }, // past the u32 grid
+  ];
+  for (const folded of cases) {
+    refused("invalid_argument", () => unfoldSpans(folded, [[0, 2]]));
+  }
+
+  // A trusted result whose fields or properties were replaced falls back to the
+  // same validation instead of reading stale module maps.
+  const tamperedLength = foldWithOffsets("a\u200Bb", "minimal");
+  tamperedLength.utf16Length = 99;
+  refused("invalid_argument", () => unfoldSpans(tamperedLength, [[0, 2]]));
+
+  const tamperedOrigins = foldWithOffsets("a\u200Bb", "minimal");
+  Object.defineProperty(tamperedOrigins, "origins", {
+    value: [2, 0],
+    enumerable: true,
+    configurable: true,
+  });
+  refused("invalid_argument", () => unfoldSpans(tamperedOrigins, [[0, 2]]));
+});
+
+test("foldWithOffsets and unfoldSpans do not JSON-encode or parse the fold payload", () => {
+  const source = `🔐\u200Bkey ${AWS_KEY} end`;
+  const originalStringify = JSON.stringify;
+  const originalParse = JSON.parse;
+  let stringifyCalls = 0;
+  let parseCalls = 0;
+  JSON.stringify = (...args) => {
+    stringifyCalls += 1;
+    return originalStringify(...args);
+  };
+  JSON.parse = (...args) => {
+    parseCalls += 1;
+    return originalParse(...args);
+  };
+  try {
+    const folded = foldWithOffsets(source, "renderless");
+    const mapped = unfoldSpans(folded, [
+      [0, 2],
+      [folded.utf16Length - 3, folded.utf16Length],
+    ]);
+    assert.equal(folded.text, `🔐key ${AWS_KEY} end`);
+    assert.deepEqual(mapped, [
+      [0, 2],
+      [source.length - 3, source.length],
+    ]);
+  } finally {
+    JSON.stringify = originalStringify;
+    JSON.parse = originalParse;
+  }
+  assert.equal(stringifyCalls, 0, "the fold payload is never JSON-stringified");
+  assert.equal(parseCalls, 0, "the fold payload is never JSON-parsed");
+});
+
+test("unfoldSpans maps a large trusted fold in span count without materializing its map", () => {
+  const half = 64 * 1024;
+  const source = `${"a".repeat(half)}\u200B${"b".repeat(half)}`;
+  const folded = foldWithOffsets(source, "minimal");
+  assert.equal(folded.utf16Length, half * 2);
+  const originsBefore = Object.getOwnPropertyDescriptor(folded, "origins");
+  const endsBefore = Object.getOwnPropertyDescriptor(folded, "originEnds");
+  assert.equal(typeof originsBefore?.get, "function", "origins stays lazy until inspected");
+  assert.equal(typeof endsBefore?.get, "function", "originEnds stays lazy until inspected");
+
+  const spans = [
+    [0, 1],
+    [half - 1, half],
+    [half, half + 1],
+    [folded.utf16Length - 1, folded.utf16Length],
+  ];
+  const expected = [
+    [0, 1],
+    [half - 1, half],
+    [half + 1, half + 2],
+    [source.length - 1, source.length],
+  ];
+  for (let call = 0; call < 100; call += 1) {
+    assert.deepEqual(unfoldSpans(folded, spans), expected, `call ${call}`);
+  }
+  assert.equal(
+    Object.getOwnPropertyDescriptor(folded, "origins")?.get,
+    originsBefore?.get,
+    "trusted mapping never materialized the origin array",
+  );
+  assert.equal(
+    Object.getOwnPropertyDescriptor(folded, "originEnds")?.get,
+    endsBefore?.get,
+    "trusted mapping never materialized the origin-end array",
+  );
+
+  // Inspection returns plain arrays and caches the same values for later reads.
+  const origins = folded.origins;
+  assert.equal(Array.isArray(origins), true);
+  assert.equal(origins?.length, folded.utf16Length);
+  assert.equal(origins?.[half], half + 1);
+  assert.equal(folded.originEnds, null);
+  assert.equal(folded.origins, origins, "the materialized array is cached");
+});
+
+test("folded origin maps remain readable after the result is frozen", () => {
+  const folded = foldWithOffsets("a\u200Bb", "minimal");
+  Object.freeze(folded);
+  assert.deepEqual(folded.origins, [0, 2]);
+  assert.equal(folded.originEnds, null);
+  assert.equal(folded.origins, folded.origins, "the materialized array is still cached");
+  assert.deepEqual(unfoldSpans(folded, [[1, 2]]), [[2, 3]]);
 });
 
 test("foldWithOffsets refuses a limit it cannot represent, keeping char_limit_exceeded for a valid cap", () => {
@@ -3338,15 +3783,22 @@ test("scrubLogText bounds URI-query header parameters at whitespace and record b
     }
   }
   for (const name of ["proxy-authorization", "proxy_authorization", "authorization"]) {
-    const text = `GET https://x/v1?${name}=tok_secret rejected`;
-    const expected = `GET https://x/v1?${name}=*** rejected`;
-    for (const rules of [["auth_headers_strict"], "all"]) {
-      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
-      assert.equal(
-        scrubLogText(expected, rules),
-        expected,
-        `${name} in ${JSON.stringify(rules)} is a fixed point`,
-      );
+    for (const [text, expected] of [
+      [`GET https://x/v1?${name}=tok_secret rejected`, `GET https://x/v1?${name}=***`],
+      [`GET https://x/v1?${name}=CustomScheme SECRETVALUE`, `GET https://x/v1?${name}=***`],
+      [
+        `GET https://x/v1?${name}=Bearer tok123 rejected`,
+        `GET https://x/v1?${name}=Bearer *** rejected`,
+      ],
+    ]) {
+      for (const rules of [["auth_headers_strict"], "all"]) {
+        assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+        assert.equal(
+          scrubLogText(expected, rules),
+          expected,
+          `${name} in ${JSON.stringify(rules)} is a fixed point`,
+        );
+      }
     }
   }
   const cases = [
@@ -3363,7 +3815,7 @@ test("scrubLogText bounds URI-query header parameters at whitespace and record b
     [
       "GET https://x/v1?authorization=Bearer%20tok_secret rejected",
       ["auth_headers_strict"],
-      "GET https://x/v1?authorization=*** rejected",
+      "GET https://x/v1?authorization=***",
     ],
     [
       "GET https://x/v1?authorization=Bearer tok123 rejected",
@@ -4461,5 +4913,38 @@ test("standalone strict and API-key lanes mask the closer-pair shapes", () => {
     assert.equal(out, expected, text);
     assert.equal(scrubLogText(out, rules), out, `${text} fixed point`);
     assert.equal(out.includes("Zq9SecretMarker"), false, `${text} leaked`);
+  }
+});
+
+test("foldWithOffsets and unfoldSpans agree with the cross-surface parity fixture", () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("../../../tests/fold_parity.json", import.meta.url), "utf8"),
+  );
+  assert.ok(fixture.cases.length > 0, "the fixture has fold cases");
+  for (const entry of fixture.cases) {
+    const options = { mode: entry.mode };
+    if (entry.casefold) {
+      options.casefold = true;
+    }
+    if (entry.collapse_whitespace) {
+      options.collapseWhitespace = true;
+    }
+    if (entry.fold_typographic) {
+      options.foldTypographic = true;
+    }
+    const folded = foldWithOffsets(entry.text, options);
+    assert.equal(folded.text, entry.folded, entry.name);
+    assert.equal(folded.utf16Length, entry.utf16_length, entry.name);
+    assert.deepEqual(folded.origins, entry.utf16_origins, entry.name);
+    assert.deepEqual(folded.originEnds ?? null, entry.utf16_origin_ends, entry.name);
+    for (const [index, span] of entry.unfold.entries()) {
+      const [mapped] = unfoldSpans(folded, [span.folded_utf16]);
+      assert.deepEqual(mapped, span.source_utf16, `${entry.name}[${index}]`);
+      assert.equal(
+        entry.text.slice(mapped[0], mapped[1]),
+        span.slice,
+        `${entry.name}[${index}] slice`,
+      );
+    }
   }
 });

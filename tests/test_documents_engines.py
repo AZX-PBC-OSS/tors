@@ -73,7 +73,7 @@ from documents import (
     materialize_engine,
     oracle_lines,
 )
-from loop_harness import assert_bounded
+from loop_harness import assert_bounded, assert_loop_stays_responsive
 
 try:  # the payload wheel (tors[documents])
     import tors_documents  # noqa: F401 -- availability probe for the skip guard below
@@ -1152,7 +1152,6 @@ def test_to_markdown_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     keeps a 10ms heartbeat alive through a ~470KB document conversion (the
     official pdf_oxide wheel measures GIL-held per call instead: the
     hazard this payload exists to remove)."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     path = tmp_path / "big.pdf"
     path.write_bytes(generate_pdf_big(6000))
@@ -1160,7 +1159,7 @@ def test_to_markdown_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     def op() -> None:
         to_markdown(str(path))
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 def test_concurrent_conversions_are_identical(tmp_path: Path) -> None:
@@ -1203,7 +1202,6 @@ def test_to_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     document, against to_markdown's ~140ms: the strip rides inside the
     released band), so a to_thread wrap keeps the 10ms heartbeat alive in
     both modes."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     path = tmp_path / "big.pdf"
     path.write_bytes(generate_pdf_big(6000))
@@ -1211,7 +1209,7 @@ def test_to_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     def op() -> None:
         to_text(str(path))
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing
@@ -1225,7 +1223,6 @@ def test_page_geometry_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     document — the multi-hundred-page fixture the item asks for, since
     per-entry marshalling is the residue class this surface adds (one
     native pyobject per Some entry)."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     path = tmp_path / "geometry_500.pdf"
     path.write_bytes(generate_pdf_pages(500))
@@ -1248,7 +1245,7 @@ def test_page_geometry_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
         for _ in range(30):
             page_geometry(str(path))
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing
@@ -1259,7 +1256,6 @@ def test_document_structures_probe_sniffs_a_prefix_not_the_whole_blob() -> None:
     for hundreds of milliseconds. Detaching the bounded 64 KiB probe keeps
     the worst event-loop heartbeat gap at the ping floor while the call
     refuses unknown content in the authoritative read."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     blob = b"\xff" * (128 * 1024 * 1024)  # invalid UTF-8, every byte
 
@@ -1269,7 +1265,7 @@ def test_document_structures_probe_sniffs_a_prefix_not_the_whole_blob() -> None:
         except ValueError:
             pass  # the unknown-format refusal IS the expected answer
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing
@@ -1286,7 +1282,6 @@ def test_to_text_on_a_big_csv_keeps_the_event_loop_at_heartbeat_granularity(
     measurement cell). The pdf-lane cells above hold the read+convert
     shape; this one holds the lane whose engine materializes row
     structures per cell."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     header = ",".join(f"h{column}" for column in range(16)) + "\n"
     row = ",".join(f"c{column}" for column in range(16)) + "\n"
@@ -1297,7 +1292,7 @@ def test_to_text_on_a_big_csv_keeps_the_event_loop_at_heartbeat_granularity(
     def op() -> None:
         to_text(str(path))
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 def _calibrate_gil_batch_reps(call: Callable[[], object], target_s: float = 0.25) -> int:
@@ -1323,7 +1318,6 @@ def test_sniff_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     gate, bounded central-directory region read, and metadata part reads run
     under py.detach, so a batch of path sniffs over a multi-megabyte central
     directory keeps the 10ms heartbeat alive."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     path = tmp_path / "many_entries.docx"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -1345,7 +1339,7 @@ def test_sniff_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
         for _ in range(reps):
             sniff(path=path)
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing
@@ -1355,7 +1349,6 @@ def test_has_macros_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     """The path-lane GIL-release claim for has_macros(path=...): the regular-file
     gate, bounded directory walk, and metadata XML inspection run under
     py.detach, so a batch of path inspections keeps the 10ms heartbeat alive."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     path = tmp_path / "many_entries_clean.docx"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -1377,14 +1370,13 @@ def test_has_macros_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
         for _ in range(reps):
             has_macros(path)
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.timing
 def test_html_links_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
     """The link scan and post-scan URL resolution run in the detached native
     pass, with only the small result payload crossing back onto the GIL."""
-    from test_gil_release import _assert_loop_stays_responsive
 
     page = b'<a href="/report">Report</a>' + b" " * (16 * 1024 * 1024)
     sample = html_links(data=page, base_url="https://example.com/docs/")
@@ -1398,7 +1390,7 @@ def test_html_links_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() 
         for _ in range(reps):
             html_links(data=page, base_url="https://example.com/docs/")
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 @pytest.mark.parametrize("kind", ("pdf_two_page", "docx_rich", "html_rich"), ids=lambda kind: kind)

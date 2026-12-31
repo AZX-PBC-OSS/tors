@@ -872,14 +872,15 @@ def generate_pptx_rich() -> bytes:
 
 def generate_pptx_structure() -> bytes:
     """A deck carrying every ``PptxStructure`` pin: a named first slide with
-    a title placeholder (alt text), a body with a bulleted, an auto-numbered,
-    and a hyperlinked paragraph, a group holding a picture (rid + format),
-    and a 3x2 table with a horizontal merge continuation and a rowSpan/vMerge
-    pair; a hidden second slide; speaker notes and a comment (with its
-    author); and a referenced third slide whose part is malformed (the
+    a title placeholder (alt text and a shape link), a body with a bulleted,
+    an auto-numbered, and a hyperlinked paragraph, a group holding a picture
+    (rid + format), and a 3x2 table with a cell link, a horizontal merge
+    continuation, and a rowSpan/vMerge pair; a hidden second slide; speaker
+    notes and an authored comment; and a referenced third slide whose part is malformed (the
     damage and unreadable-part shape)."""
     title = (
-        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1" descr="title alt"/>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1" descr="title alt">'
+        '<a:hlinkClick r:id="" action="ppaction://hlinksldjump"/></p:cNvPr>'
         '<p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/>'
         '<p:txBody><a:bodyPr/><a:p><a:r><a:t>Program Review</a:t></a:r></a:p></p:txBody></p:sp>'
     )
@@ -916,7 +917,8 @@ def generate_pptx_structure() -> bytes:
         '<a:tblGrid><a:gridCol w="100"/><a:gridCol w="100"/>'
         '<a:gridCol w="100"/></a:tblGrid>'
         '<a:tr><a:tc gridSpan="2"><a:txBody><a:bodyPr/>'
-        '<a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc>'
+        '<a:p><a:r><a:rPr><a:hlinkClick r:id="rId1" tooltip="the guide"/></a:rPr>'
+        '<a:t>wide</a:t></a:r></a:p></a:txBody></a:tc>'
         '<a:tc hMerge="1"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc>'
         '<a:tc rowSpan="2"><a:txBody><a:bodyPr/>'
         '<a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
@@ -1852,6 +1854,115 @@ def generate_html_fragment() -> bytes:
     content-resolvable (the pinned `looks_like_html` policy) — served
     only through `format="html"` or an .html-family extension."""
     return HTML_FRAGMENT_DOCUMENT.encode("utf-8")
+
+
+def _xlsx_tabbed_package(declarations: list[tuple[str, str, str]]) -> bytes:
+    """A deterministic workbook whose declared ``<sheets>`` entries take the
+    ``(name, kind, state)`` declarations in order. Kinds: ``worksheet``,
+    ``macro``, ``chart``, ``dialog`` (parsed parts); ``unreadable`` (malformed
+    worksheet part); ``missing`` (worksheet relationship with no part);
+    ``partless`` (no relationship id); ``non_sheet`` (a non-sheet relationship
+    type)."""
+    main = _MAIN_NS
+    r = _DOC_NS
+    xne = "http://schemas.microsoft.com/office/excel/2006/main"
+    sheet_entries: list[str] = []
+    rel_entries: list[str] = []
+    parts: list[tuple[str, bytes]] = []
+    for index, (name, kind, state) in enumerate(declarations, start=1):
+        state_attr = "" if state == "visible" else f' state="{_xml_attr(state)}"'
+        if kind == "partless":
+            sheet_entries.append(
+                f'<sheet name="{_xml_attr(name)}" sheetId="{index}"{state_attr}/>'
+            )
+            continue
+        rid = f"rId{index}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{index}"{state_attr} r:id="{rid}"/>'
+        )
+        if kind == "worksheet":
+            rel_type = f"{r}/worksheet"
+            target = f"worksheets/sheet{index}.xml"
+            payload: bytes | None = (
+                _XML_DECL
+                + f'<worksheet xmlns="{main}"><sheetData><row r="1">'
+                f'<c r="A1" t="inlineStr"><is><t>cell {index}</t></is></c>'
+                "</row></sheetData></worksheet>"
+            ).encode("utf-8")
+        elif kind == "macro":
+            rel_type = _MACROSHEET_REL_TYPE
+            target = f"macrosheets/sheet{index}.xml"
+            payload = (
+                _XML_DECL
+                + f'<xne:macrosheet xmlns="{main}" xmlns:xne="{xne}"><sheetData>'
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>macro cell</t></is></c></row>'
+                "</sheetData></xne:macrosheet>"
+            ).encode("utf-8")
+        elif kind == "chart":
+            rel_type = f"{r}/chartsheet"
+            target = f"chartsheets/chart{index}.xml"
+            payload = (_XML_DECL + f'<chartsheet xmlns="{main}"/>').encode("utf-8")
+        elif kind == "dialog":
+            rel_type = f"{r}/dialogsheet"
+            target = f"dialogsheets/dialog{index}.xml"
+            payload = (_XML_DECL + f'<dialogsheet xmlns="{main}"/>').encode("utf-8")
+        elif kind == "unreadable":
+            rel_type = f"{r}/worksheet"
+            target = f"worksheets/sheet{index}.xml"
+            payload = b"<worksheet"
+        elif kind == "missing":
+            rel_type = f"{r}/worksheet"
+            target = f"worksheets/sheet{index}.xml"
+            payload = None
+        elif kind == "non_sheet":
+            rel_type = f"{r}/customXml"
+            target = f"customXml/item{index}.xml"
+            payload = None
+        else:
+            raise ValueError(f"unknown tab fixture kind: {kind}")
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{rel_type}" Target="{target}"/>'
+        )
+        if payload is not None:
+            parts.append((f"xl/{target}", payload))
+    workbook = _XML_DECL + (
+        f'<workbook xmlns="{main}" xmlns:r="{r}"><sheets>'
+        f"{''.join(sheet_entries)}</sheets></workbook>"
+    )
+    workbook_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">{''.join(rel_entries)}</Relationships>'
+    )
+    content_types = (
+        _XML_DECL
+        + f'<Types xmlns="{_CT_NS}">'
+        + _CT_RELS
+        + _CT_XML
+        + _CT_XLSX_MAIN
+        + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
+            ("xl/workbook.xml", workbook.encode("utf-8")),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
+            *parts,
+        ]
+    )
+
+
+def generate_xlsx_tab_order() -> bytes:
+    """A workbook whose declared tab order interleaves every tab kind:
+    chart, unreadable, worksheet (hidden), macro (veryHidden), dialog."""
+    return _xlsx_tabbed_package(
+        [
+            ("ChartTab", "chart", "visible"),
+            ("Broken", "unreadable", "visible"),
+            ("Data", "worksheet", "hidden"),
+            ("Macro1", "macro", "veryHidden"),
+            ("DialogTab", "dialog", "visible"),
+        ]
+    )
 
 
 def generate_xlsx_damaged() -> bytes:
@@ -4226,6 +4337,37 @@ def generate_pdf_layout_gradient_images(size: int, count: int) -> bytes:
     )
     return generate_pdf_layout(
         content, images=[_gradient_image_xobject(size) for _ in range(count)]
+    )
+
+
+def generate_pdf_layout_shared_leaves(entries: int, text: str) -> bytes:
+    """One page carrying `entries` separate 5pt text lines, each drawing
+    `text`: the shared-view layout fixture (every span owns one ~32 KiB text
+    string, so a getter that copies the payload costs `entries x len(text)`
+    per access)."""
+    escaped = _pdf_literal(text)
+    ops = [
+        f"BT /F1 5 Tf 50 {780 - 6 * index} Td ({escaped}) Tj ET"
+        for index in range(entries)
+    ]
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
+
+
+def generate_pdf_tables_shared_leaves(marker: str) -> bytes:
+    """A 2x2 ruled grid at (100, 500), each cell carrying a marker-prefixed
+    text: the shared-view tables fixture."""
+    texts = [_pdf_literal(f"{marker}cell {index}") for index in range(4)]
+    return generate_pdf_layout(
+        "\n".join(_ruled_grid_ops(100, 500, 2, 2, 290, 60, texts, font_size=4)).encode(
+            "ascii"
+        )
+    )
+
+
+def generate_pdf_text_chars_shared_leaves(text: str) -> bytes:
+    """One 4pt text run drawing `text`: the shared-view page-chars fixture."""
+    return generate_pdf_layout(
+        f"BT /F1 4 Tf 50 700 Td ({_pdf_literal(text)}) Tj ET".encode("ascii")
     )
 
 

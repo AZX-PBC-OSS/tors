@@ -57,7 +57,9 @@ What this gate pins:
 
 from __future__ import annotations
 
+import json
 import unicodedata
+from pathlib import Path
 
 import pytest
 from hypothesis import given, settings
@@ -1195,6 +1197,14 @@ class TestArgumentContracts:
         with pytest.raises(TypeError):
             tors.fold_with_offsets("abc", max_chars=True)  # type: ignore[arg-type]
 
+    def test_max_chars_uses_the_portable_binding_ceiling(self) -> None:
+        ceiling = 2**32 - 1
+        assert tors.fold_with_offsets("abc", max_chars=ceiling).text == "abc"
+        with pytest.raises(ValueError) as exc_info:
+            tors.fold_with_offsets("abc", max_chars=ceiling + 1)
+        assert "max_chars must be an integer in 0..=4294967295" in str(exc_info.value)
+        assert exc_info.value.kind == "refused"
+
     def test_index_only_int_likes_work_for_fold_and_redactor_budgets(self) -> None:
         class IndexOnly:
             def __init__(self, value: int) -> None:
@@ -1631,3 +1641,29 @@ class TestFoldConsistency:
         if folded.text:
             (whole,) = tors.unfold_spans(folded, [(0, len(folded.text))])
             assert whole == (expected_origins[0], expected_origins[-1] + 1)
+
+
+# --- cross-surface fold/unfold parity -------------------------------
+
+FOLD_PARITY = json.loads(
+    (Path(__file__).parent / "fold_parity.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", FOLD_PARITY["cases"], ids=lambda case: case["name"])
+def test_fold_unfold_matches_the_cross_surface_parity_fixture(case: dict) -> None:
+    text = case["text"]
+    kwargs = {
+        key: True
+        for key in ("casefold", "collapse_whitespace", "fold_typographic")
+        if case.get(key)
+    }
+    folded = tors.fold_with_offsets(text, mode=case["mode"], **kwargs)
+    assert folded.text == case["folded"], case["name"]
+    assert folded.original == text, case["name"]
+    assert folded.origins == case["origins"], case["name"]
+    assert folded.origin_ends == case["origin_ends"], case["name"]
+    for index, span in enumerate(case["unfold"]):
+        (mapped,) = tors.unfold_spans(folded, [tuple(span["folded_codepoints"])])
+        assert list(mapped) == span["source_codepoints"], (case["name"], index)
+        assert text[mapped[0] : mapped[1]] == span["slice"], (case["name"], index)

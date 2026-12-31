@@ -18,9 +18,9 @@ against exact ``fractions.Fraction`` arithmetic at sample points;
 monotonicity in ``s``; pair determinism under input permutation (the
 same pair SET, relabeled).
 
-The scaling pins (linear in n·b) live in ``tests/test_scaling_pins.py``,
-the GIL-release cell in ``tests/test_gil_release.py``, the peak-memory
-guard here.
+The signature-count and band-count scaling pins live in
+``tests/test_scaling_pins.py``, the GIL-release cell in
+``tests/test_gil_release.py``, the peak-memory guard here.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from hypothesis import strategies as st
 
 import tors
 import tors.aio
+from loop_harness import run_in_fresh_interpreter
 
 # The independent oracle's band-key hash: the INDEPENDENT xxhash package
 # over the length-prefixed little-endian frame (LE64 row count, then LE64
@@ -253,6 +254,22 @@ class TestLshCandidates:
         with pytest.raises(TypeError, match="rows must be an int"):
             tors.lsh_candidates(sigs, bands=16, rows=8.0)  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize(
+        ("value", "exception", "message"),
+        [
+            pytest.param(-(2**130), ValueError, "non-negative", id="below-i128"),
+            pytest.param(2**130, OverflowError, "too large", id="above-i128"),
+            pytest.param(2**20_000, OverflowError, "too large", id="above-int-string-limit"),
+        ],
+    )
+    def test_arbitrary_precision_rows_keep_numeric_error_classification(
+        self, value: int, exception: type[Exception], message: str
+    ) -> None:
+        # Python ints are unbounded: falling out of the classifier's i128
+        # narrowing must not reclassify a numeric row as a non-int.
+        with pytest.raises(exception, match=message):
+            tors.lsh_candidates([[value, 1]], bands=1, rows=2)
+
     def test_bands_and_rows_ride_the_index_protocol(self) -> None:
         class Indexable:
             def __init__(self, value: int) -> None:
@@ -435,10 +452,11 @@ class TestLshThreshold:
 
 class TestMemoryGuard:
     """The peak-memory class the API doc promises: the banding pass
-    retains one band's bucket table (O(n), freed per band) plus the pair
-    set (O(output)) — never an n² structure. The disposable-child /proc
-    VmHWM discipline (tests/test_near_dup.py's harness shape): the guard
-    runs in a child so a regression balloons the child, never pytest."""
+    retains one band's flat posting scratch (O(n), reused across bands)
+    plus the pair set (O(output)), never an n² structure. The
+    disposable-child /proc VmHWM discipline (tests/test_near_dup.py's
+    harness shape): the guard runs in a child so a regression balloons
+    the child, never pytest."""
 
     def test_band_peak_is_tied_to_input_and_output_not_the_pair_space(self) -> None:
         child = subprocess.run(
@@ -477,6 +495,94 @@ assert out == tors.lsh_candidates(sigs, bands=32, rows=4)
 _kib, _src = _peak_kib()
 print(f"PEAK|{_kib}|{_src}")
 """
+
+
+class TestBoundaryWalks:
+    """The ``signatures`` walk is bounded and never sized from
+    ``__len__``: an endless outer ``signatures`` or an endless inner
+    ``signatures[i]`` (a custom ``Sequence`` whose ``__iter__`` never
+    ends) used to hold the GIL growing the extracted batch until the
+    process died; now the walk aborts past the shared batch bound with a
+    catchable ``ValueError``. A ``Sequence`` whose ``__len__`` lies huge
+    (``2**62``, the capacity-overrun class) answers exactly as the
+    honest list. The hostile cases run in a fresh interpreter (the
+    ``tests/test_weighted_minhash.py`` pattern), so a regression fails
+    this cell instead of taking the runner down."""
+
+    def test_an_endless_outer_signatures_walk_is_a_catchable_value_error(self) -> None:
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class EndlessSigs(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield [1, 2]\n"
+            "try:\n"
+            "    tors.lsh_candidates(EndlessSigs(), bands=1, rows=2)\n"
+            "except ValueError as exc:\n"
+            "    assert 'too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_an_endless_inner_signature_walk_is_a_catchable_value_error(self) -> None:
+        # The endless sequence sits INSIDE the outer list: the inner row
+        # walk is bounded on its own, and the refusal names the signature
+        # whose rows never ended.
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 1\n"
+            "try:\n"
+            "    tors.lsh_candidates([Endless()], bands=1, rows=2)\n"
+            "except ValueError as exc:\n"
+            "    assert 'signatures[0] yielded too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_a_finite_signature_just_above_one_million_rows_is_accepted(self) -> None:
+        # The inner row walk is bounded by the signature's declared shape
+        # length and the aggregate 2^26-row budget -- not the generic
+        # 1,000,000-item cap -- so a finite validator-approved shape just
+        # above one million rows bands instead of being refused as
+        # "unbounded".
+        rows = 1_000_001
+        assert tors.lsh_candidates([[1] * rows], bands=1, rows=rows) == {"pairs": []}
+
+    def test_a_len_that_lies_huge_answers_exactly_as_the_honest_list(self) -> None:
+        # The walk never reads `__len__` to reserve or to abort: outer
+        # and inner lying sequences (exact-list subclass and
+        # `__getitem__`-driven `Sequence`) band exactly like the honest
+        # lists they mirror.
+        out = run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class LyingList(list):\n"
+            "    def __len__(self): return 2**62\n"
+            "class LyingSeq(Sequence):\n"
+            "    def __init__(self, items): self._items = items\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i):\n"
+            "        if i >= len(self._items): raise IndexError\n"
+            "        return self._items[i]\n"
+            "sigs = [[1, 2], [3, 4]]\n"
+            "expected = tors.lsh_candidates(sigs, bands=1, rows=2)\n"
+            "assert tors.lsh_candidates(LyingList(sigs), bands=1, rows=2) == expected\n"
+            "assert tors.lsh_candidates(LyingSeq(sigs), bands=1, rows=2) == expected\n"
+            "assert tors.lsh_candidates(\n"
+            "    [LyingSeq([1, 2]), [3, 4]], bands=1, rows=2) == expected\n"
+            "print('OK')\n"
+        )
+        assert out.strip() == "OK"
 
 
 class TestAdversarialPins:
@@ -556,8 +662,8 @@ class TestAdversarialPins:
         # are XXH64 seed 0 in native code, so the pair list cannot drift
         # with Python's hash randomization. Three child interpreters at
         # different PYTHONHASHSEED values must emit identical pair lists
-        # (the std HashMap iteration order never escapes the core: only
-        # the sorted accumulator crosses out).
+        # (the sorted posting pass leaves no iteration order to escape:
+        # only the sorted accumulator crosses out).
         import os
 
         script = (

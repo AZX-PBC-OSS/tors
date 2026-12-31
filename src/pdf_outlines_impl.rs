@@ -17,8 +17,8 @@ use pdf_oxide::object::{Object, ObjectRef};
 
 use crate::pdf_impl::PdfError;
 use crate::pdf_object_graph::{
-    GraphCache, PageIndex, TraversalBudget, decode_pdf_text_string, decode_pdfdoc_string,
-    resolve_indirect, resolve_indirect_owned, resolve_unique_ref_owned_and_chain,
+    GraphCache, PageIndex, TraversalBudget, TraversalContext, decode_pdf_text_string,
+    decode_pdfdoc_string, resolve_indirect, resolve_indirect_owned, resolve_unique_ref_owned,
 };
 
 /// One PDF bookmark in the flat preorder list `pdf_outlines` returns.
@@ -129,29 +129,19 @@ pub(crate) fn extract_outlines(
     }];
 
     while let Some(pending) = stack.pop() {
-        if pending.level > crate::pdf_object_graph::MAX_GRAPH_DEPTH {
-            return Err(PdfError::InvalidPdf(format!(
-                "malformed PDF outline tree: nesting depth exceeds {} levels",
-                crate::pdf_object_graph::MAX_GRAPH_DEPTH
-            )));
-        }
+        TraversalContext::OUTLINE_ITEMS.check_depth(pending.level)?;
         budget.charge_node()?;
         let item_obj = match pending.node {
             PendingNode::Ref(reference) => {
-                if visited.contains(&reference) {
-                    return Err(PdfError::InvalidPdf(format!(
-                        "malformed PDF outline tree: cyclic or duplicate item reference {} {} R",
-                        reference.id, reference.r#gen
-                    )));
-                }
-                match resolve_unique_ref_owned_and_chain(
+                match resolve_unique_ref_owned(
                     doc,
                     reference,
                     &mut budget,
                     &mut cache,
                     &mut visited,
+                    TraversalContext::OUTLINE_ITEMS,
                 )? {
-                    Some((obj, _)) => obj,
+                    Some(obj) => obj,
                     None => continue,
                 }
             }
@@ -516,18 +506,16 @@ fn walk_name_tree(
     stack.push((PendingNode::from_ref(root), 0));
 
     while let Some((node_entry, depth)) = stack.pop() {
-        TraversalBudget::check_depth(depth)?;
+        TraversalContext::NAME_TREE.check_depth(depth)?;
         let resolved = match node_entry {
-            PendingNode::Ref(reference) => {
-                if visited.contains(&reference) {
-                    return Err(PdfError::InvalidPdf(format!(
-                        "malformed PDF name tree: cyclic or duplicate node reference {} {} R",
-                        reference.id, reference.r#gen
-                    )));
-                }
-                resolve_unique_ref_owned_and_chain(doc, reference, budget, cache, &mut visited)?
-                    .map(|(obj, _)| obj)
-            }
+            PendingNode::Ref(reference) => resolve_unique_ref_owned(
+                doc,
+                reference,
+                budget,
+                cache,
+                &mut visited,
+                TraversalContext::NAME_TREE,
+            )?,
             PendingNode::Null => Some(Object::Null),
             PendingNode::Inline(obj) => Some(obj),
         };
@@ -566,48 +554,55 @@ fn walk_name_tree(
         if let Some(kids_entry) = node_dict.remove("Kids") {
             match kids_entry {
                 Object::Array(kids) => {
-                    if kids.len() > budget.remaining_nodes() {
-                        return Err(PdfError::InvalidPdf(format!(
-                            "malformed PDF name tree: children exceed the {}-node traversal budget",
-                            crate::pdf_object_graph::MAX_GRAPH_NODES
-                        )));
-                    }
-                    for kid in kids.into_iter().rev() {
-                        // Charge on enqueue so queued siblings cannot
-                        // multiply the pending stack beyond the work cap.
-                        budget.charge_node()?;
-                        stack.push((PendingNode::from_owned(kid), depth.saturating_add(1)));
-                    }
+                    enqueue_name_tree_kids(
+                        kids.len(),
+                        kids.into_iter().rev().map(PendingNode::from_owned),
+                        budget,
+                        &mut stack,
+                        depth,
+                    )?;
                 }
                 Object::Null => {}
                 other => {
                     if let Some(resolved_kids) = resolve_indirect(doc, &other, budget, cache)? {
-                        match &*resolved_kids {
-                            Object::Array(kids) => {
-                                if kids.len() > budget.remaining_nodes() {
-                                    return Err(PdfError::InvalidPdf(format!(
-                                        "malformed PDF name tree: children exceed the {}-node traversal budget",
-                                        crate::pdf_object_graph::MAX_GRAPH_NODES
-                                    )));
-                                }
-                                for kid in kids.iter().rev() {
-                                    budget.charge_node()?;
-                                    stack.push((
-                                        PendingNode::from_ref(kid),
-                                        depth.saturating_add(1),
-                                    ));
-                                }
-                            }
-                            _ => {
-                                return Err(PdfError::InvalidPdf(
-                                    "malformed PDF name tree: /Kids is not an array".into(),
-                                ));
-                            }
-                        }
+                        let Object::Array(kids) = &*resolved_kids else {
+                            return Err(PdfError::InvalidPdf(
+                                "malformed PDF name tree: /Kids is not an array".into(),
+                            ));
+                        };
+                        enqueue_name_tree_kids(
+                            kids.len(),
+                            kids.iter().rev().map(PendingNode::from_ref),
+                            budget,
+                            &mut stack,
+                            depth,
+                        )?;
                     }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn enqueue_name_tree_kids(
+    count: usize,
+    kids: impl Iterator<Item = PendingNode>,
+    budget: &mut TraversalBudget,
+    stack: &mut Vec<(PendingNode, usize)>,
+    depth: usize,
+) -> Result<(), PdfError> {
+    if count > budget.remaining_nodes() {
+        return Err(PdfError::InvalidPdf(format!(
+            "malformed PDF name tree: children exceed the {}-node traversal budget",
+            crate::pdf_object_graph::MAX_GRAPH_NODES
+        )));
+    }
+    for kid in kids {
+        // Charge on enqueue so queued siblings cannot multiply the pending
+        // stack beyond the work cap.
+        budget.charge_node()?;
+        stack.push((kid, depth.saturating_add(1)));
     }
     Ok(())
 }
@@ -697,7 +692,13 @@ mod tests {
             b"<< /Title (A) /Next 6 0 R >>".to_vec(),
         ]);
         let refs: Vec<&[u8]> = cycle.iter().map(Vec::as_slice).collect();
-        assert!(extract(test_objects_pdf(&refs)).is_err());
+        let err = extract(test_objects_pdf(&refs)).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("malformed PDF outline tree: cyclic or duplicate item reference 6 0 R"),
+            "{err}"
+        );
 
         // DAG: two top-level entries both point at item 8.
         let dag = base_objects(vec![
@@ -830,6 +831,127 @@ mod tests {
         // Self-referential name-tree node.
         objects.push(b"<< /Kids [7 0 R 7 0 R] >>".to_vec());
         let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
-        assert!(extract(test_objects_pdf(&refs)).is_err());
+        let err = extract(test_objects_pdf(&refs)).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("malformed PDF name tree: cyclic or duplicate node reference 7 0 R"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn indirect_alias_cycles_preserve_generic_refusal_messages() {
+        let outline_cycle = base_objects(vec![
+            b"<< /Type /Outlines /First 6 0 R >>".to_vec(),
+            b"7 0 R".to_vec(),
+            b"6 0 R".to_vec(),
+        ]);
+        let refs: Vec<&[u8]> = outline_cycle.iter().map(Vec::as_slice).collect();
+        let err = extract(test_objects_pdf(&refs)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PdfError::InvalidPdf(ref message)
+                    if message == "malformed PDF: circular or duplicate indirect reference 6 0 R"
+            ),
+            "{err}"
+        );
+
+        let mut name_tree_cycle = base_objects(vec![
+            b"<< /Type /Outlines /First 6 0 R >>".to_vec(),
+            b"<< /Title (A) /Dest (target) >>".to_vec(),
+            b"8 0 R".to_vec(),
+            b"7 0 R".to_vec(),
+        ]);
+        name_tree_cycle[0] =
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests 7 0 R >> >>".to_vec();
+        let refs: Vec<&[u8]> = name_tree_cycle.iter().map(Vec::as_slice).collect();
+        let err = extract(test_objects_pdf(&refs)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PdfError::InvalidPdf(ref message)
+                    if message == "malformed PDF: circular or duplicate indirect reference 7 0 R"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn outline_nesting_depth_enforces_cap_and_preserves_refusal_message() {
+        fn nested_outline_pdf(levels: usize) -> Vec<u8> {
+            let mut objects = base_objects(Vec::new());
+            objects.push(b"<< /Type /Outlines /First 6 0 R >>".to_vec());
+            for level in 0..levels {
+                let object_number = 6 + level;
+                if level + 1 < levels {
+                    objects.push(
+                        format!("<< /Title (n{level}) /First {} 0 R >>", object_number + 1)
+                            .into_bytes(),
+                    );
+                } else {
+                    objects.push(format!("<< /Title (n{level}) >>").into_bytes());
+                }
+            }
+            let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+            test_objects_pdf(&refs)
+        }
+
+        let cap_items = extract(nested_outline_pdf(
+            crate::pdf_object_graph::MAX_GRAPH_DEPTH + 1,
+        ))
+        .unwrap();
+        assert_eq!(
+            cap_items.len(),
+            crate::pdf_object_graph::MAX_GRAPH_DEPTH + 1
+        );
+        assert_eq!(
+            cap_items.last().map(|item| item.level),
+            Some(crate::pdf_object_graph::MAX_GRAPH_DEPTH)
+        );
+
+        let err = extract(nested_outline_pdf(
+            crate::pdf_object_graph::MAX_GRAPH_DEPTH + 2,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("malformed PDF outline tree: nesting depth exceeds 100 levels"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn name_tree_walks_indirect_kids_arrays_and_rejects_non_arrays() {
+        let mut objects = base_objects(vec![
+            b"<< /Type /Outlines /First 6 0 R >>".to_vec(),
+            b"<< /Title (A) /Dest (indirect) >>".to_vec(),
+        ]);
+        objects[0] =
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests 7 0 R >> >>".to_vec();
+        objects.push(b"<< /Kids 8 0 R >>".to_vec());
+        objects.push(b"[<< /Names [(indirect) [3 0 R /Fit]] >>]".to_vec());
+        let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+        let items = extract(test_objects_pdf(&refs)).unwrap();
+        assert_eq!(items[0].page_index, Some(0));
+
+        let mut broken = base_objects(vec![
+            b"<< /Type /Outlines /First 6 0 R >>".to_vec(),
+            b"<< /Title (A) /Dest (indirect) >>".to_vec(),
+        ]);
+        broken[0] =
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests 7 0 R >> >>".to_vec();
+        broken.push(b"<< /Kids 8 0 R >>".to_vec());
+        broken.push(b"42".to_vec());
+        let refs: Vec<&[u8]> = broken.iter().map(Vec::as_slice).collect();
+        let err = extract(test_objects_pdf(&refs)).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("malformed PDF name tree: /Kids is not an array"),
+            "{err}"
+        );
     }
 }

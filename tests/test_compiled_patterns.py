@@ -49,16 +49,15 @@ to the raw outer word boundaries when the option is on): an exhaustive
 tiny-alphabet sweep, the boundary section's deterministic sweep, and two
 hypothesis properties.
 
-The amortization story is pinned as a measured wall cell: construction
+The amortization story is pinned as a measured CPU cell: construction
 plus N calls vs N free calls over a document-scale corpus with a fixed
-large vocabulary, min-of-8 (the suite's shared methodology), load
-disclosed on assertion failure, asserted with a generous margin.
+large vocabulary, min-of-8 calling-thread CPU (the suite's shared
+methodology), asserted with a generous margin.
 """
 
 from __future__ import annotations
 
 import itertools
-import os
 import sys
 from collections.abc import Callable
 from typing import TypedDict
@@ -72,12 +71,12 @@ from test_find_patterns import (
     _MULTIBYTE_MAPPING_CASES,
     _MULTIBYTE_MAPPING_IDS,
     _ascii_text_patterns_and_text,
-    _min_wall_ms,
     _patterns_and_text,
     _substring_patterns_and_text,
 )
 from test_replace_many import _replacements_and_text, _substring_key_replacements_and_text
 
+from loop_harness import min_thread_cpu_ms
 from reference import SEARCH_DENSE_PATTERNS, prose, reference_find_patterns
 from tors import (
     CompiledPatterns,
@@ -1995,22 +1994,15 @@ def test_boundary_overlaps_match_the_raw_boundary_oracle(
     assert folded.contains(text) == bool(folded_expected)
 
 
-# --- The amortization wall cell -------------------------------------------------------
+# --- The amortization CPU cell --------------------------------------------------------
 #
 # The story being pinned: a fixed large vocabulary over a document-scale
 # corpus, where the free spellings' per-call automaton build is a fixed
 # cost re-paid N times and the compiled fixture pays it once. Min-of-8
-# (the suite's shared methodology), ambient load included on assertion
-# failure, asserted with a generous margin (the measured ratio sits far
-# below the ceiling, so only a real per-call build regression or a lost
-# shared scan can blow through it).
-
-
-def _ambient_load_note() -> str:
-    if hasattr(os, "getloadavg"):
-        load = tuple(round(x, 2) for x in os.getloadavg())
-        return f", ambient load {load}"
-    return ""
+# calling-thread CPU (the suite's shared methodology), asserted with a
+# generous margin (the measured ratio sits far below the ceiling, so only
+# a real per-call build regression or a lost shared scan can blow through
+# it).
 
 
 def _fixed_vocabulary(size: int) -> list[str]:
@@ -2046,22 +2038,18 @@ _AMORTIZATION_CALLS = 25
 def test_compiled_amortizes_the_build_over_a_fixed_vocabulary() -> None:
     """Construction + N calls vs N free calls, the amortization story:
     over a 256 KiB document corpus with a fixed 10,000-pattern vocabulary,
-    N=25 ``find`` calls. Measured on the dev box (WSL2, 28 logical cores,
-    CPython 3.12; ambient load 2.2 at measurement): free total 178.7 ms
-    min-of-8 after warm-up (25 automaton builds + 25 scans + 25
-    match-marshalling passes; the build is the dominant share, ~4 ms of
-    each ~7 ms call), compiled total (construction included) 86.2 ms,
-    ratio 0.48. The 0.75 ceiling is the generous margin (~1.5x headroom
-    over the measured ratio): only a real regression, a per-call rebuild
-    sneaking back into the compiled route (ratio ~1.0) or the free route
-    losing its shared scan, can blow through it.
+    N=25 ``find`` calls. Measured on the dev box in calling-thread CPU
+    (min-of-8 after warm-up): free total 178.7 ms (25 automaton builds +
+    25 scans + 25 match-marshalling passes; the build is the dominant
+    share, ~4 ms of each ~7 ms call), compiled total (construction
+    included) 86.2 ms, ratio 0.48. The 0.75 ceiling is the generous margin
+    (~1.5x headroom over the measured ratio): only a real regression, a
+    per-call rebuild sneaking back into the compiled route (ratio ~1.0) or
+    the free route losing its shared scan, can blow through it.
 
-    Timing lane + 8-draw min (was 3, unmarked): the fleet-oversubscription
-    precedent (tests/test_grounding_performance.py) — a min-of-3 at these
-    millisecond walls can miss every quiet window on a loaded runner and
-    the measured ratio dips into the ceiling's headroom; the wider draw
-    spans several scheduler eras, and the lane keeps the load-sensitive
-    draws off the fast matrix legs. The ceiling is unchanged."""
+    Timing lane + 8-draw min (was 3, unmarked): the wider draw keeps these
+    millisecond-scale CPU readings on their measured band and the lane
+    keeps the load-sensitive draws off the fast matrix legs."""
     text = prose(_AMORTIZATION_TEXT_BYTES)
     patterns = _fixed_vocabulary(_AMORTIZATION_VOCAB_SIZE)
 
@@ -2074,12 +2062,12 @@ def test_compiled_amortizes_the_build_over_a_fixed_vocabulary() -> None:
         for _ in range(_AMORTIZATION_CALLS):
             cp.find(text)
 
-    free_ms = _min_wall_ms(free_run, samples=8)
-    compiled_ms = _min_wall_ms(compiled_run, samples=8)
+    free_ms = min_thread_cpu_ms(free_run, samples=8)
+    compiled_ms = min_thread_cpu_ms(compiled_run, samples=8)
     assert compiled_ms < free_ms * 0.75, (
         f"amortization regression: construction + {_AMORTIZATION_CALLS} compiled "
-        f"calls took {compiled_ms:.1f}ms against {_AMORTIZATION_CALLS} free calls' "
-        f"{free_ms:.1f}ms (measured ratio 0.48, ceiling 0.75{_ambient_load_note()}); "
+        f"calls took {compiled_ms:.1f}ms of CPU against {_AMORTIZATION_CALLS} free "
+        f"calls' {free_ms:.1f}ms (measured ratio 0.48, ceiling 0.75); "
         "the compiled route is rebuilding per call or the scans diverged"
     )
 
@@ -2089,15 +2077,14 @@ def test_compiled_amortizes_the_build_on_the_replace_side() -> None:
     """The same story, replace side (the h5 canonical consumer: a fixed
     rewrite table over a document pipeline): the same 10,000-pattern
     vocabulary as a ``dict[str, str]`` rewrite table over the same 256 KiB
-    corpus, N=25 ``replace_many`` calls. Measured on the dev box
-    (same environment, ambient load 2.2): free total 127.7 ms min-of-8
-    (25 dict walks and 25 automaton rebuilds), compiled total
-    (construction + 25 dict walks + 25 validations + 25 scans) 42.6 ms,
-    ratio 0.33. Same generous 0.75 ceiling (~2.3x headroom).
+    corpus, N=25 ``replace_many`` calls. Measured on the dev box in
+    calling-thread CPU (min-of-8): free total 127.7 ms (25 dict walks and
+    25 automaton rebuilds), compiled total (construction + 25 dict walks +
+    25 validations + 25 scans) 42.6 ms, ratio 0.33. Same generous 0.75
+    ceiling (~2.3x headroom).
 
     Timing lane + 8-draw min (was 3, unmarked): the find-side cell's
-    rationale, verbatim — the fleet-oversubscription precedent
-    (tests/test_grounding_performance.py), the ceiling unchanged."""
+    rationale, verbatim, with the ceiling unchanged."""
     text = prose(_AMORTIZATION_TEXT_BYTES)
     vocabulary = _fixed_vocabulary(_AMORTIZATION_VOCAB_SIZE)
     replacements = {pattern: pattern.upper() for pattern in vocabulary}
@@ -2111,11 +2098,11 @@ def test_compiled_amortizes_the_build_on_the_replace_side() -> None:
         for _ in range(_AMORTIZATION_CALLS):
             cp.replace_many(text, replacements)
 
-    free_ms = _min_wall_ms(free_run, samples=8)
-    compiled_ms = _min_wall_ms(compiled_run, samples=8)
+    free_ms = min_thread_cpu_ms(free_run, samples=8)
+    compiled_ms = min_thread_cpu_ms(compiled_run, samples=8)
     assert compiled_ms < free_ms * 0.75, (
         f"amortization regression (replace): construction + "
-        f"{_AMORTIZATION_CALLS} compiled calls took {compiled_ms:.1f}ms against "
-        f"{_AMORTIZATION_CALLS} free calls' {free_ms:.1f}ms (measured ratio "
-        f"0.33, ceiling 0.75{_ambient_load_note()})"
+        f"{_AMORTIZATION_CALLS} compiled calls took {compiled_ms:.1f}ms of CPU "
+        f"against {_AMORTIZATION_CALLS} free calls' {free_ms:.1f}ms (measured "
+        "ratio 0.33, ceiling 0.75)"
     )

@@ -279,11 +279,11 @@ fuzz_target!(|s: &str| {
     // ordered multi-rule pipeline (DETAIL deletions eat later passes'
     // anchors; a masked value's tail can arm a later occurrence), so an
     // exact-shape twin is a second full implementation of the chain — the
-    // thing that breaks as the fuzzer explores. The shape contract is the
-    // pytest battery's differential against tests/reference.py's chain
-    // model; THIS lane asserts what needs no model: a plain credential
-    // value never survives, under every template spelling, whatever the
-    // passes do to the surrounding text.
+    // thing that breaks as the fuzzer explores. The exact masked shapes are
+    // pinned by the shared contract corpus (tests/contracts/redaction) and
+    // the independent scrub suites; THIS lane asserts what needs no model: a
+    // plain credential value never survives, under every template spelling,
+    // whatever the passes do to the surrounding text.
     let secret = format!(
         "{}{}",
         "s3cret",
@@ -538,7 +538,7 @@ fuzz_target!(|s: &str| {
     // The strict auth-header lane must never let an opaque value survive:
     // an unknown scheme word and a scheme-less value both mask whole, so a
     // planted alnum secret cannot ride after `***`.
-    // The Hawk scheme rides the same closed table, while a nested known scheme,
+    // The Hawk scheme rides the same known table, while a nested known scheme,
     // an unclosed quote, and a closer-led value fail the whole value closed.
     assert_secret_absent(
         &secret,
@@ -786,7 +786,6 @@ fuzz_target!(|s: &str| {
         format!("Authorization: CustomScheme \"{secret}\""),
         format!("Authorization: CustomScheme ){secret}"),
         format!("Authorization: CustomScheme \"a\"{secret}"),
-        format!("Authorization: *** {secret}=="),
         format!("Proxy-Authorization: CustomScheme {secret}=="),
     ];
     assert_secret_absent(
@@ -795,6 +794,13 @@ fuzz_target!(|s: &str| {
         &strict_unknown_scheme_shapes,
     );
     assert_secret_absent(&secret, RuleSet::ALL, &strict_unknown_scheme_shapes);
+    for rules in [
+        RuleSet::AUTH_HEADERS,
+        RuleSet::AUTH_HEADERS_EXTENDED,
+        RuleSet::DEFAULT,
+    ] {
+        assert_secret_absent(&secret, rules, &strict_unknown_scheme_shapes);
+    }
 
     // The class-wide padded `token68` siblings: an empty or padding-shaped
     // glued `name=` no longer terminates a preceding value, so the credential
@@ -845,7 +851,6 @@ fuzz_target!(|s: &str| {
         format!("Authorization: CustomScheme \"{secret}\" request_id=abc"),
         format!("Authorization: CustomScheme ){secret} request_id=abc"),
         format!("Authorization: CustomScheme \"a\"{secret} request_id=abc"),
-        format!("Authorization: ***, , {secret} request_id=abc"),
     ];
     assert_secret_absent(
         &secret,
@@ -855,6 +860,45 @@ fuzz_target!(|s: &str| {
     assert_secret_absent(&secret, RuleSet::ALL, &strict_auth_shapes_with_field);
     assert_trailing_field_kept(RuleSet::AUTH_HEADERS_STRICT, &strict_auth_shapes_with_field);
     assert_trailing_field_kept(RuleSet::ALL, &strict_auth_shapes_with_field);
+    for rules in [
+        RuleSet::AUTH_HEADERS,
+        RuleSet::AUTH_HEADERS_EXTENDED,
+        RuleSet::DEFAULT,
+    ] {
+        assert_secret_absent(&secret, rules, &strict_auth_shapes_with_field);
+        assert_trailing_field_kept(rules, &strict_auth_shapes_with_field);
+    }
+
+    // The preserved leading-`***` shapes stay outside the non-strict
+    // unknown-scheme grammar by design: pin their unchanged output and fixed
+    // point in non-strict lanes, while strict lanes still mask the credential.
+    let preserved_prefix_shapes = [
+        format!("Authorization: *** {secret}=="),
+        format!("Authorization: ***, , {secret} request_id=abc"),
+    ];
+    assert_secret_absent(
+        &secret,
+        RuleSet::AUTH_HEADERS_STRICT,
+        &preserved_prefix_shapes,
+    );
+    assert_secret_absent(&secret, RuleSet::ALL, &preserved_prefix_shapes);
+    assert_trailing_field_kept(RuleSet::AUTH_HEADERS_STRICT, &preserved_prefix_shapes[1..]);
+    assert_trailing_field_kept(RuleSet::ALL, &preserved_prefix_shapes[1..]);
+    for rules in [
+        RuleSet::AUTH_HEADERS,
+        RuleSet::AUTH_HEADERS_EXTENDED,
+        RuleSet::DEFAULT,
+    ] {
+        for shape in &preserved_prefix_shapes {
+            let out = scrub_log_text(shape, rules);
+            assert_eq!(
+                out.as_ref(),
+                shape.as_str(),
+                "a preserved-prefix shape changed in a non-strict lane: rules={rules:?} shape={shape:?} out={out:?}"
+            );
+            assert_one_call_fixed_point(rules, shape, out.as_ref());
+        }
+    }
 
     let api_key_padded_with_field = [
         format!("x-api-key: k1, {secret}== request_id=abc"),

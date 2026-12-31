@@ -99,6 +99,8 @@ call's full wall-clock duration.
 import tors
 import tors.aio
 
+corpus = ["the quick brown fox jumps over the lazy dog"]
+
 # Sync: fine for a script, or for a short call even inside a coroutine.
 scores = tors.tf_idf(corpus)
 

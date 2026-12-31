@@ -30,7 +30,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { TorsError, VERSION } from "@azx-pbc/tors";
+import { AUTH_HEADER_SCHEMES, LOG_RULES_ALL, TorsError, VERSION } from "@azx-pbc/tors";
 
 import { refused, test } from "./support.mjs";
 
@@ -70,7 +70,10 @@ async function withModule(source, check) {
   try {
     cpSync(DIST, join(root, "dist"), { recursive: true });
     writeFileSync(join(root, "dist", "pkg", "tors_wasm.cjs"), source);
-    return await check(await import(pathToFileURL(join(root, "dist", "index.js")).href));
+    return await check(
+      await import(pathToFileURL(join(root, "dist", "index.js")).href),
+      join(root, "dist"),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -316,6 +319,105 @@ test("constructor metadata failures free the handle instead of leaking it", asyn
   }
 });
 
+test("the folded result handle is freed on every success and take failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tors-fold-handle-"));
+  try {
+    const freed = join(root, "freed");
+    const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+    const source = `
+      const { appendFileSync } = require("node:fs");
+      const real = require(${JSON.stringify(realModule)});
+      class WasmFoldedText {
+        constructor(source) { this.source = source; }
+        take_text() { return "ab"; }
+        utf16_length() { return 2; }
+        take_origins() {
+          if (this.source === "fail") {
+            throw new Error("origin read failure");
+          }
+          return new Uint32Array([0, 2]);
+        }
+        take_origin_ends() { return undefined; }
+        free() { appendFileSync(${JSON.stringify(freed)}, "freed\\n"); }
+      }
+      module.exports = {
+        ...real,
+        fold_with_offsets(source) { return new WasmFoldedText(source); },
+      };
+    `;
+    await withModule(source, (pkg) => {
+      for (let call = 0; call < 3; call += 1) {
+        assert.deepEqual(pkg.foldWithOffsets("a\u200Bb", "minimal").origins, [0, 2]);
+      }
+      for (let call = 0; call < 2; call += 1) {
+        const raised = refused(
+          "wasm_error",
+          () => pkg.foldWithOffsets("fail", "minimal"),
+          pkg.TorsError,
+        );
+        assert.match(raised.message, /origin read failure/);
+      }
+      assert.equal(
+        readFileSync(freed, "utf8"),
+        "freed\n".repeat(5),
+        "each success and each take failure freed its handle exactly once",
+      );
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("trusted unfold reads only the requested origin endpoints", async () => {
+  // A full-map scan need not materialize the public origin array, so checking
+  // property descriptors alone would miss it. Count boundary reads instead of
+  // relying on wall-clock timing.
+  const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+  const source = `
+    const real = require(${JSON.stringify(realModule)});
+    const values = new Uint32Array(128 * 1024);
+    for (let index = 0; index < values.length; index += 1) values[index] = index;
+    let originReads = 0;
+    const origins = new Proxy(values, {
+      get(target, property, receiver) {
+        if (property === Symbol.iterator) {
+          throw new Error("trusted unfold iterated the full origin map");
+        }
+        if (typeof property === "string" && /^(0|[1-9][0-9]*)$/.test(property)) {
+          originReads += 1;
+        }
+        return Reflect.get(target, property, target);
+      },
+    });
+    class WasmFoldedText {
+      take_text() { return "a".repeat(values.length); }
+      utf16_length() { return values.length; }
+      take_origins() { return origins; }
+      take_origin_ends() { return undefined; }
+      free() {}
+    }
+    module.exports = {
+      ...real,
+      fold_with_offsets() { return new WasmFoldedText(); },
+      foldOriginReads() { return originReads; },
+    };
+  `;
+  await withModule(source, (pkg, dist) => {
+    const folded = pkg.foldWithOffsets("ignored", "minimal");
+    const spans = [
+      [0, 1],
+      [1, 2],
+      [4096, 4097],
+      [folded.utf16Length - 1, folded.utf16Length],
+    ];
+    for (let call = 0; call < 10; call += 1) {
+      assert.deepEqual(pkg.unfoldSpans(folded, spans), spans);
+    }
+    const raw = createRequire(import.meta.url)(join(dist, "pkg", "tors_wasm.cjs"));
+    assert.equal(raw.foldOriginReads(), spans.length * 2 * 10);
+  });
+});
+
 test("a key matcher from an older module surface is refused when it compiles", async () => {
   // A module built before the key matcher learned its input cap has no metadata
   // to read; the constructor must refuse with the package's own error contract
@@ -552,6 +654,29 @@ test("the package, public version(), manifest, and compiled module agree on one 
   assert.equal(VERSION, MANIFEST.version, "the constant matches the manifest");
   assert.equal(pkg.version(), VERSION, "version() answers the package version");
   assert.equal(rawModule.version(), MANIFEST.version, "the module matches the manifest");
+});
+
+test("the compiled module drops the retired no-limit scrubbers and keeps the parity hooks", () => {
+  const rawModule = createRequire(import.meta.url)("../dist/pkg/tors_wasm.cjs");
+
+  // The package calls only the `*_with_limit` scrubbers, so the no-limit
+  // wrappers stay out of the runtime load contract. (The exports the package
+  // does require are checked by name when the module loads, and the
+  // behavioural suites drive them against this same compiled module.)
+  for (const name of [
+    "scrub_log_text",
+    "scrub_secrets",
+    "scrub_secrets_report_json",
+    "scrub_pii",
+    "scrub_pii_report_json",
+  ]) {
+    assert.equal(rawModule[name], undefined, `${name} must not be exported`);
+  }
+
+  // The internal parity hooks still answer with the tables the package
+  // publishes, so the TypeScript mirrors cannot drift from Rust.
+  assert.deepEqual(JSON.parse(rawModule.auth_header_schemes_json()), AUTH_HEADER_SCHEMES);
+  assert.deepEqual(JSON.parse(rawModule.log_rules_all_json()), LOG_RULES_ALL);
 });
 
 test("the published module is the build output", () => {

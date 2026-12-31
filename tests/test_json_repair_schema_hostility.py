@@ -18,11 +18,9 @@ its own ordinary exception.
 
 A second gate lives here because it walks the same hostile boundary: a
 type-union schema whose string branch carries ``maxLength`` must validate
-each union branch with ITS OWN compiled validator. The per-branch schema
-is synthesized per iteration as a stack local, whose address the next
-iteration's branch reuses; an address-keyed validator cache served the
-first branch's validator to the second (a valid integer rejected with
-``42 is not of type "string"``). The correct behavior: valid data under a
+each union branch with ITS OWN compiled validator. Reusing one branch's
+validator for another would reject a valid integer with
+``42 is not of type "string"``. The correct behavior: valid data under a
 ``["string","integer"]`` union repairs through the integer branch, and
 invalid data still raises the ordinary ``ValueError``.
 
@@ -36,7 +34,13 @@ from typing import Any
 
 import pytest
 
-from loop_harness import assert_bounded, min_thread_cpu_ms
+from loop_harness import (
+    assert_bounded,
+    assert_grows_within,
+    assert_growth_within,
+    min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
+)
 from tors import repair_json, repair_json_diagnostics, repair_json_loads
 
 # The union schema the branch-aliasing gate is about: the string branch's
@@ -355,6 +359,120 @@ class TestWideSchemaPropertyLookups:
             "~2.1-2.7x): the schema preparation went quadratic"
         )
 
+    @staticmethod
+    def _defs_array_payload(n: int) -> tuple[dict[str, Any], str]:
+        nested = {
+            f"p{outer}": {
+                "type": "object",
+                "properties": {
+                    f"n{outer}_{inner}": {"type": "integer"}
+                    for inner in range(n)
+                },
+            }
+            for outer in range(4)
+        }
+        item_schema = {
+            "type": "object",
+            "properties": {"marker": {"type": "integer"}, **nested},
+        }
+        schema = {
+            "type": "array",
+            "$defs": {"Item": item_schema},
+            "items": {"$ref": "#/$defs/Item"},
+        }
+        raw = "[" + ",".join(['{"marker": 1}'] * n) + "]"
+        return schema, raw
+
+    @pytest.mark.timing
+    def test_wide_defs_schema_over_many_array_items_stays_load_fair(self) -> None:
+        """A large ``$defs`` item schema applied to many array items: the
+        per-item work must not clone the item schema subtree.
+
+        Each size's matching-array cost is normalized by the same schema's
+        empty-array cost (the shared schema preparation floor), then the
+        factor must stay flat as the nested property schema and item count
+        quadruple. Exact output is asserted before any timing measurement."""
+        sizes = (500, 2_000)
+        payloads = {n: self._defs_array_payload(n) for n in sizes}
+        for n, (schema, raw) in payloads.items():
+            assert repair_json_loads(raw, schema=schema, skip_json_loads=True) == [
+                {"marker": 1}
+            ] * n
+            assert repair_json_loads("[]", schema=schema, skip_json_loads=True) == []
+
+        def run(schema: dict[str, Any], raw: str) -> None:
+            repair_json_loads(raw, schema=schema, skip_json_loads=True)
+
+        cpu_ms = {
+            empty: {
+                n: min_thread_cpu_ms(
+                    lambda n=n, empty=empty: run(
+                        payloads[n][0], "[]" if empty else payloads[n][1]
+                    )
+                )
+                for n in sizes
+            }
+            for empty in (False, True)
+        }
+        factor_small = cpu_ms[False][500] / cpu_ms[True][500]
+        factor_big = cpu_ms[False][2_000] / cpu_ms[True][2_000]
+        assert factor_big < 3.0, (
+            f"matching-array factor {factor_big:.2f}x at 2k: "
+            "per-item schema work grew with the schema size"
+        )
+        assert factor_big < 1.5 * max(factor_small, 1.0), (
+            f"factor grew {factor_small:.2f}x -> {factor_big:.2f}x from 500 to 2k "
+            "(flat after sharing the schema config): per-item schema cloning is back"
+        )
+
+    @staticmethod
+    def _parse_object_payload(n: int) -> tuple[dict[str, Any], str]:
+        schema = {
+            "type": "object",
+            "properties": {f"k{i}": {"type": "integer"} for i in range(n)},
+        }
+        raw = json.dumps({f"k{i}": i for i in range(n)})[:-1]
+        return schema, raw
+
+    @pytest.mark.timing
+    def test_wide_schema_parse_object_lookups_stay_load_fair(self) -> None:
+        """``parse_object`` over a wide schema and a malformed object with
+        matching keys must use the property index instead of a linear scan
+        per key (which made the pair quadratic). Exact output is asserted
+        before the load-fair growth gate."""
+        sizes = (2_000, 8_000)
+        payloads = {n: self._parse_object_payload(n) for n in sizes}
+        for n, (schema, raw) in payloads.items():
+            assert repair_json_loads(raw, schema=schema, skip_json_loads=True) == {
+                f"k{i}": i for i in range(n)
+            }
+            assert repair_json_loads("{}", schema=schema, skip_json_loads=True) == {}
+
+        def run(schema: dict[str, Any], raw: str) -> None:
+            repair_json_loads(raw, schema=schema, skip_json_loads=True)
+
+        cpu_ms = {
+            empty: {
+                n: min_thread_cpu_ms(
+                    lambda n=n, empty=empty: run(
+                        payloads[n][0], "{}" if empty else payloads[n][1]
+                    )
+                )
+                for n in sizes
+            }
+            for empty in (False, True)
+        }
+        factor_small = cpu_ms[False][2_000] / cpu_ms[True][2_000]
+        factor_big = cpu_ms[False][8_000] / cpu_ms[True][8_000]
+        assert factor_big < 3.0, (
+            f"parse_object factor {factor_big:.2f}x at 8k: "
+            "the per-key property scan is back"
+        )
+        assert factor_big < 1.5 * max(factor_small, 1.0), (
+            f"factor grew {factor_small:.2f}x -> {factor_big:.2f}x from 2k to 8k "
+            "(flat through the property index): the linear property scan is back"
+        )
+
     def test_wide_schema_unknown_keys_and_remaps_work_without_deadline(self) -> None:
         """Wide schemas with many unknown keys stay bounded without
         ``deadline_ms`` while preserving exact lookups, mechanical fold
@@ -412,3 +530,168 @@ class TestWideSchemaPropertyLookups:
         assert repair_json_loads('{"is_actve": true}', schema=crowded_strict) == {
             "is_active": True
         }
+
+
+class TestNestedObjectSchemaScaling:
+    """Nested objects with large payload subtrees must scale linearly with
+    depth and payload size on both the valid fast path and the repair path."""
+
+    @staticmethod
+    def _nested_schema(
+        depth: int, leaf_schema: dict[str, Any], *, closed: bool = False
+    ) -> dict[str, Any]:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"payload": {"type": "string"}, "leaf": leaf_schema},
+        }
+        if closed:
+            schema["additionalProperties"] = False
+        for _ in range(depth):
+            schema = {
+                "type": "object",
+                "properties": {"child": schema, "payload": {"type": "string"}},
+            }
+            if closed:
+                schema["additionalProperties"] = False
+        return schema
+
+    @staticmethod
+    def _nested_value(
+        depth: int,
+        payload: str,
+        leaf_value: Any,
+        *,
+        payload_key: str = "payload",
+        child_key: str = "child",
+    ) -> dict[str, Any]:
+        node: dict[str, Any] = {payload_key: payload, "leaf": leaf_value}
+        for _ in range(depth):
+            node = {child_key: node, payload_key: payload}
+        return node
+
+    @pytest.mark.timing
+    def test_valid_nested_document_scales_linearly_with_depth(self) -> None:
+        schema = self._nested_schema(16, {"type": "string"})
+        schema_large = self._nested_schema(64, {"type": "string"})
+        payload = "x" * 32_768
+        small_expected = self._nested_value(16, payload, "ok")
+        large_expected = self._nested_value(64, payload, "ok")
+        small_raw = json.dumps(small_expected)
+        large_raw = json.dumps(large_expected)
+
+        assert repair_json_loads(small_raw, schema=schema) == small_expected
+        assert repair_json_loads(large_raw, schema=schema_large) == large_expected
+        assert_grows_within(
+            lambda: repair_json_loads(small_raw, schema=schema),
+            lambda: repair_json_loads(large_raw, schema=schema_large),
+            allowed=6.0,
+            samples=3,
+            label="nested valid document depth scaling (64 vs 16 levels)",
+            claim="the normalization walk grew superlinearly with nesting depth",
+        )
+
+    @pytest.mark.timing
+    def test_valid_nested_document_with_renamed_keys_scales_linearly_with_depth(self) -> None:
+        schema = self._nested_schema(16, {"type": "string"})
+        schema_large = self._nested_schema(64, {"type": "string"})
+        payload = "x" * 32_768
+        small_raw = json.dumps(self._nested_value(16, payload, "ok", payload_key="Payload"))
+        large_raw = json.dumps(self._nested_value(64, payload, "ok", payload_key="Payload"))
+        small_expected = self._nested_value(16, payload, "ok")
+        large_expected = self._nested_value(64, payload, "ok")
+
+        assert repair_json_loads(small_raw, schema=schema) == small_expected
+        assert repair_json_loads(large_raw, schema=schema_large) == large_expected
+        assert_grows_within(
+            lambda: repair_json_loads(small_raw, schema=schema),
+            lambda: repair_json_loads(large_raw, schema=schema_large),
+            allowed=6.0,
+            samples=3,
+            label="nested renamed-key document depth scaling (64 vs 16 levels)",
+            claim="the key rename walk grew superlinearly with nesting depth",
+        )
+
+    @pytest.mark.timing
+    def test_valid_nested_document_scales_linearly_with_payload_size(self) -> None:
+        schema = self._nested_schema(16, {"type": "string"})
+        small_payload = "x" * 65_536
+        large_payload = "x" * 262_144
+        small_expected = self._nested_value(16, small_payload, "ok")
+        large_expected = self._nested_value(16, large_payload, "ok")
+        small_raw = json.dumps(small_expected)
+        large_raw = json.dumps(large_expected)
+
+        assert repair_json_loads(small_raw, schema=schema) == small_expected
+        assert repair_json_loads(large_raw, schema=schema) == large_expected
+        assert_grows_within(
+            lambda: repair_json_loads(small_raw, schema=schema),
+            lambda: repair_json_loads(large_raw, schema=schema),
+            allowed=6.0,
+            samples=3,
+            label="nested valid document payload scaling (256K vs 64K per level)",
+            claim="the normalization walk grew superlinearly with payload size",
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("leaf_schema", "leaf_value", "expected_leaf"),
+        [
+            ({"type": "string"}, "ok", "ok"),
+            ({"type": "integer"}, "7", 7),
+        ],
+        ids=["valid-after-renames", "repair-after-renames"],
+    )
+    def test_nested_renamed_containers_scale_linearly_with_depth(
+        self,
+        leaf_schema: dict[str, Any],
+        leaf_value: Any,
+        expected_leaf: Any,
+    ) -> None:
+        schema = self._nested_schema(16, leaf_schema, closed=True)
+        schema_large = self._nested_schema(64, leaf_schema, closed=True)
+        payload = "x" * 32_768
+        small_raw = json.dumps(
+            self._nested_value(16, payload, leaf_value, child_key="Child")
+        )
+        large_raw = json.dumps(
+            self._nested_value(64, payload, leaf_value, child_key="Child")
+        )
+        small_expected = self._nested_value(16, payload, expected_leaf)
+        large_expected = self._nested_value(64, payload, expected_leaf)
+
+        assert repair_json_loads(small_raw, schema=schema) == small_expected
+        assert repair_json_loads(large_raw, schema=schema_large) == large_expected
+        small_ms, large_ms = min_thread_cpu_pair_ms(
+            lambda: repair_json_loads(small_raw, schema=schema),
+            lambda: repair_json_loads(large_raw, schema=schema_large),
+        )
+        assert_growth_within(
+            small_ms,
+            large_ms,
+            allowed=6.0,
+            label="nested renamed-container depth scaling (64 vs 16 levels)",
+            claim=(
+                "the nested container rename walk grew superlinearly with nesting depth"
+            ),
+        )
+
+    @pytest.mark.timing
+    def test_nested_repair_document_scales_linearly_with_depth(self) -> None:
+        schema = self._nested_schema(16, {"type": "integer"})
+        schema_large = self._nested_schema(64, {"type": "integer"})
+        payload = "x" * 32_768
+        small_expected = self._nested_value(16, payload, 7)
+        large_expected = self._nested_value(64, payload, 7)
+        small_raw = json.dumps(self._nested_value(16, payload, "7"))
+        large_raw = json.dumps(self._nested_value(64, payload, "7"))
+
+        assert repair_json_loads(small_raw, schema=schema) == small_expected
+        assert repair_json_loads(large_raw, schema=schema_large) == large_expected
+        assert_grows_within(
+            lambda: repair_json_loads(small_raw, schema=schema),
+            lambda: repair_json_loads(large_raw, schema=schema_large),
+            allowed=6.0,
+            samples=3,
+            label="nested repair document depth scaling (64 vs 16 levels)",
+            claim="the object repair walk grew superlinearly with nesting depth",
+        )

@@ -252,7 +252,6 @@ pub fn rank_fuse(
         rank_fusion_impl::rank_fuse(
             &lists_idx,
             k as u64,
-            ids.len(),
             if weights.is_empty() {
                 None
             } else {

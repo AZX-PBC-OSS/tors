@@ -37,6 +37,17 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import tors
+from scrub_support import (
+    API_KEY_HEADER_NAMES,
+    AUTH_HEADER_NAMES,
+    CRED_PARAM_NAMES,
+    CRED_PARAM_NAMES_EXTENDED,
+    OAUTH_KEY_NAMES,
+    assert_fixed_point,
+    assert_one_round_stable,
+    assert_span_splice,
+    one_round_redactor,
+)
 
 DEFAULT_SALT = "tors/compiled_redactor/v1"
 ESCAPED_JSON = json.dumps(json.dumps({"password": "secret"}))[1:-1]
@@ -1732,11 +1743,20 @@ def test_a_strict_auth_allowlist_leaves_a_quoted_value_and_param_list_whole(
     ]
 
     # A `#auth-param` list is one structured credential, so a prefix exemption
-    # that matches it covers the whole value and never takes it apart.
+    # that matches it covers the whole value and never takes it apart. Under
+    # `log:all`, an exempt strict candidate falls back to the non-strict
+    # credential-only span, whose subject excludes the scheme word.
     params = "Authorization: CustomScheme public-a=1, secret-b=2"
-    assert prefix.scrub(params) == params
-    assert prefix.contains(params) is False
-    assert prefix.find_spans(params) == []
+    if spec == "log:all":
+        assert prefix.scrub(params) == "Authorization: CustomScheme ***"
+        assert prefix.contains(params) is True
+        assert prefix.find_spans(params) == [
+            {"start": 28, "end": 50, "rule": "auth", "label": "auth"}
+        ]
+    else:
+        assert prefix.scrub(params) == params
+        assert prefix.contains(params) is False
+        assert prefix.find_spans(params) == []
 
     # A whole-credential exemption is atomic in both spellings, even when a
     # prefix entry also matches.
@@ -1752,9 +1772,36 @@ def test_a_strict_auth_allowlist_leaves_a_quoted_value_and_param_list_whole(
             ]
         )
         text = "Authorization: CustomScheme public-a, secret-b"
-        assert exact.scrub(text) == text
-        assert exact.contains(text) is False
-        assert exact.find_spans(text) == []
+        if spec == "log:all":
+            assert exact.scrub(text) == "Authorization: CustomScheme ***"
+            assert exact.contains(text) is True
+            assert exact.find_spans(text) == [
+                {"start": 28, "end": 46, "rule": "auth", "label": "auth"}
+            ]
+        else:
+            assert exact.scrub(text) == text
+            assert exact.contains(text) is False
+            assert exact.find_spans(text) == []
+
+
+@pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
+def test_a_strict_auth_query_allowlist_splits_list_elements(spec: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", spec, allow_prefixes=["safe_"])]
+    )
+    for text, expected in (
+        ("?Authorization=safe_1, SECRETVALUE", "?Authorization=safe_1, ***"),
+        (
+            "X-Api-Key=k1&Authorization=safe_1, SECRETVALUE",
+            (
+                "X-Api-Key=***&Authorization=safe_1, ***"
+                if spec == "log:all"
+                else "X-Api-Key=k1&Authorization=safe_1, ***"
+            ),
+        ),
+    ):
+        assert redactor.scrub(text) == expected
+        assert redactor.scrub(expected) == expected
 
 
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
@@ -2009,9 +2056,9 @@ def test_log_all_still_masks_a_nested_secret_token_inside_an_exact_exempt_strict
         ]
     )
     text = "Authorization: CustomScheme public-a, AKIAIOSFODNN7EXAMPLE request_id=abc"
-    assert redactor.scrub(text) == "Authorization: CustomScheme public-a, *** request_id=abc"
+    assert redactor.scrub(text) == "Authorization: CustomScheme *** request_id=abc"
     assert redactor.find_spans(text) == [
-        {"start": 38, "end": 58, "rule": "auth", "label": "auth"}
+        {"start": 28, "end": 58, "rule": "auth", "label": "auth"}
     ]
 
 
@@ -2400,6 +2447,69 @@ def test_builtin_auth_headers_extended_masks_the_structural_grammar() -> None:
     ]:
         assert redactor.scrub(untouched) is untouched, untouched
         assert redactor.find_spans(untouched) == [], untouched
+
+
+def test_builtin_ambiguous_unknown_scheme_spans_are_whole_and_atomic() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:auth_headers_extended")]
+    )
+    text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA"
+    assert redactor.scrub(text) == "Authorization: ***"
+    assert redactor.scrub(text) == tors.scrub_log_text(
+        text, ["auth_headers_extended"]
+    )
+    assert redactor.find_spans(text) == [
+        {"start": 15, "end": 49, "rule": "auth", "label": "auth"}
+    ]
+    assert redactor.scrub_report(text) == {
+        "text": "Authorization: ***",
+        "counts": {"auth": 1},
+        "spans": [{"start": 15, "end": 49, "rule": "auth", "label": "auth"}],
+    }
+    marker = "Authorization: AbcdefGhijKlmnop ***"
+    assert redactor.scrub(marker) == "Authorization: *** ***"
+    assert redactor.find_spans(marker) == [
+        {"start": 15, "end": 31, "rule": "auth", "label": "auth"}
+    ]
+    whole_exact = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "auth",
+                "log:auth_headers_extended",
+                allow_exact=["AbcdefGhijKlmnop token=SECRETALPHA"],
+            )
+        ]
+    )
+    assert whole_exact.scrub(text) == text
+    assert whole_exact.find_spans(text) == []
+    suffix_exact = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "auth",
+                "log:auth_headers_extended",
+                allow_exact=["token=SECRETALPHA"],
+            )
+        ]
+    )
+    assert suffix_exact.scrub(text) == "Authorization: ***"
+    assert suffix_exact.find_spans(text) == [
+        {"start": 15, "end": 49, "rule": "auth", "label": "auth"}
+    ]
+    default = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:default")])
+    folded_text = (
+        "Authorization: Bearer abc\n"
+        "X-Authorization: CustomSchemeSignature token=secret"
+    )
+    folded_want = "Authorization: Bearer ***\nX-Authorization: ***"
+    assert default.scrub(folded_text) == folded_want
+    assert default.scrub_folded(folded_text, mode="renderless") == folded_want
+    assert default.scrub_folded(folded_want, mode="renderless") == folded_want
+    nested = "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret"
+    assert default.scrub(nested) == "Authorization: Bearer X-Authorization: ***"
+    assert (
+        default.scrub_folded(nested, mode="renderless")
+        == "Authorization: Bearer X-Authorization: ***"
+    )
 
 
 def test_the_hawk_scheme_masks_through_every_compiled_auth_stage() -> None:
@@ -3291,23 +3401,25 @@ def test_composed_auth_builtins_preserve_owner_anchors_across_scan_surfaces(
 
 
 @pytest.mark.parametrize(
-    ("text", "expected", "masked"),
+    ("text", "expected", "masked", "extended_masked"),
     [
         (
             '{"msg": "Authorization: Bearer ""Zq9SecretMarker"}',
             '{"msg": "Authorization: Bearer ***"}',
             '""Zq9SecretMarker',
+            None,
         ),
         (
             'Authorization: CustomScheme "" TOPSECRET123',
             "Authorization: ***",
             'CustomScheme "" TOPSECRET123',
+            '"" TOPSECRET123',
         ),
     ],
     ids=["empty-wrapper-known-scheme", "empty-quote-unknown-scheme"],
 )
 def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
-    text: str, expected: str, masked: str
+    text: str, expected: str, masked: str, extended_masked: str | None
 ) -> None:
     strict = tors.CompiledRedactor(
         [tors.Rule.builtin("credential", "log:auth_headers_strict")]
@@ -3356,12 +3468,24 @@ def test_empty_quote_builtins_agree_across_compiled_scan_surfaces(
             "label": "strict",
         }
     ]
+    if extended_masked is not None:
+        extended_start = text.index(extended_masked)
+        staged_spans.append(
+            {
+                "start": extended_start,
+                "end": extended_start + len(extended_masked),
+                "rule": "extended",
+                "label": "extended",
+            }
+        )
     assert staged.scrub(text) == expected
     assert staged.scrub(expected) == expected
     assert staged.find_spans(text) == staged_spans
     assert staged.scrub_report(text) == {
         "text": expected,
-        "counts": {"strict": 1},
+        "counts": {
+            span["rule"]: 1 for span in staged_spans
+        },
         "spans": staged_spans,
     }
 
@@ -5996,6 +6120,151 @@ def test_max_rounds_is_validated_at_compile_time() -> None:
     for refused_value in (None, False, True, 1.5, "2"):
         with pytest.raises(TypeError):
             tors.CompiledRedactor([], max_rounds=refused_value)  # type: ignore[arg-type]
+
+
+def test_spec_integer_parser_ceiling_is_u32_max_with_narrow_semantic_caps() -> None:
+    ceiling = 2**32 - 1
+    over = ceiling + 1
+
+    def prefix(**fields: object) -> dict[str, object]:
+        return {
+            "kind": "prefix",
+            "name": "x",
+            "prefixes": ["sk-"],
+            "min_tail": 1,
+            **fields,
+        }
+
+    def segment(segment_field: dict[str, object]) -> dict[str, object]:
+        return {"kind": "segment", "name": "x", "segments": [segment_field]}
+
+    parser_bounded = [
+        ("min_tail", lambda value: prefix(min_tail=value)),
+        ("max_tail", lambda value: prefix(max_tail=value)),
+        (
+            "min",
+            lambda value: segment(
+                {"kind": "run", "charset": "digits", "min": value}
+            ),
+        ),
+        (
+            "max",
+            lambda value: segment(
+                {"kind": "run", "charset": "digits", "min": 1, "max": value}
+            ),
+        ),
+        (
+            "min_parts",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_parts": value,
+                }
+            ),
+        ),
+        (
+            "max_parts",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_parts": 1,
+                    "max_parts": value,
+                }
+            ),
+        ),
+        (
+            "min_part_len",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_part_len": value,
+                }
+            ),
+        ),
+        (
+            "max_part_len",
+            lambda value: segment(
+                {
+                    "kind": "delimited",
+                    "delim": "/",
+                    "charset": "digits",
+                    "min_part_len": 1,
+                    "max_part_len": value,
+                }
+            ),
+        ),
+    ]
+    for field, build in parser_bounded:
+        tors.CompiledRedactor([build(ceiling)])
+        with pytest.raises(ValueError, match=field) as refused:
+            tors.CompiledRedactor([build(over)])
+        assert getattr(refused.value, "kind", None) == "refused"
+        assert f"{field} must be an integer in 0..={ceiling}" in str(refused.value)
+
+    for field, build, semantic in [
+        (
+            "max_sep_bytes",
+            lambda value: {
+                "kind": "context",
+                "name": "x",
+                "phrases": ["id"],
+                "value_segments": [{"kind": "run", "charset": "digits", "min": 1}],
+                "max_sep_bytes": value,
+            },
+            "max_sep_bytes must be in 1..=32",
+        ),
+        (
+            "max",
+            lambda value: segment(
+                {
+                    "kind": "repeat",
+                    "item": {"kind": "literal", "value": "a"},
+                    "min": 1,
+                    "max": value,
+                }
+            ),
+            "repeat max must be in 1..=16",
+        ),
+        (
+            "min",
+            lambda value: segment(
+                {
+                    "kind": "repeat",
+                    "item": {"kind": "literal", "value": "a"},
+                    "min": value,
+                    "max": 1,
+                }
+            ),
+            "repeat min must be <= max",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=semantic) as semantic_refusal:
+            tors.CompiledRedactor([build(ceiling)])
+        assert getattr(semantic_refusal.value, "kind", None) == "refused"
+        with pytest.raises(ValueError, match=field) as parser_refusal:
+            tors.CompiledRedactor([build(over)])
+        assert getattr(parser_refusal.value, "kind", None) == "refused"
+        assert f"{field} must be an integer in 0..={ceiling}" in str(parser_refusal.value)
+
+    with pytest.raises(ValueError, match="max_rounds must be in 1..=32") as semantic_rounds:
+        tors.CompiledRedactor([], max_rounds=ceiling)
+    assert getattr(semantic_rounds.value, "kind", None) == "refused"
+    with pytest.raises(ValueError, match="max_rounds must be an integer in 0..=") as rounds:
+        tors.CompiledRedactor([], max_rounds=over)
+    assert getattr(rounds.value, "kind", None) == "refused"
+
+    for field in ("max_spans", "max_input_chars"):
+        tors.CompiledRedactor([], **{field: ceiling})
+        expected = f"{field} must be an integer in 0..={ceiling}"
+        with pytest.raises(ValueError, match=expected) as refused:
+            tors.CompiledRedactor([], **{field: over})
+        assert getattr(refused.value, "kind", None) == "refused"
 
 
 def test_one_round_is_the_single_pass_every_earlier_release_shipped() -> None:
@@ -8945,11 +9214,13 @@ _REDACTOR_PARITY_CASE_KEYS = frozenset(
         "scrub",
         "contains",
         "spans",
+        "span_slices",
         "labels",
         "report_counts",
         "scrub_folded",
         "contains_folded",
         "spans_folded",
+        "spans_folded_slices",
         "labels_folded",
         "runtime_error",
         "report_error",
@@ -8984,6 +9255,21 @@ def _validate_redactor_parity_matrix(matrix: dict[str, Any]) -> None:
         if "report_counts" in case:
             assert "spans" in case, (
                 f"parity case {name!r} has orphaned key 'report_counts' without 'spans'"
+            )
+        if "span_slices" in case:
+            assert "spans" in case, (
+                f"parity case {name!r} has orphaned key 'span_slices' without 'spans'"
+            )
+            assert len(case["span_slices"]) == len(case["spans"]), (
+                f"parity case {name!r} span_slices length differs from spans"
+            )
+        if "spans_folded_slices" in case:
+            assert "spans_folded" in case, (
+                f"parity case {name!r} has orphaned key 'spans_folded_slices' without "
+                "'spans_folded'"
+            )
+            assert len(case["spans_folded_slices"]) == len(case["spans_folded"]), (
+                f"parity case {name!r} spans_folded_slices length differs from spans_folded"
             )
 
     for refusal in matrix["refusals"]:
@@ -9138,7 +9424,12 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
     if "contains" in case:
         assert redactor.contains(text) is case["contains"], case["name"]
     if "spans" in case:
-        assert redactor.find_spans(text) == case["spans"], case["name"]
+        spans = redactor.find_spans(text)
+        assert spans == case["spans"], case["name"]
+        if "span_slices" in case:
+            assert [text[span["start"] : span["end"]] for span in spans] == case[
+                "span_slices"
+            ], case["name"]
     if "labels" in case:
         assert redactor.matched_labels(text) == case["labels"], case["name"]
     if "report_counts" in case:
@@ -9152,6 +9443,10 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
         assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
         folded_spans = redactor.find_spans_folded(text, mode=mode)
         assert folded_spans == case["spans_folded"], case["name"]
+        if "spans_folded_slices" in case:
+            assert [
+                text[span["start"] : span["end"]] for span in folded_spans
+            ] == case["spans_folded_slices"], case["name"]
         if "labels_folded" in case:
             assert (
                 redactor.matched_labels_folded(text, mode=mode) == case["labels_folded"]
@@ -9168,6 +9463,136 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
     # `TypeError`, every content refusal is its `ValueError`.
     with pytest.raises((TypeError, ValueError)):
         tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))
+
+
+def test_every_log_lane_and_preset_has_a_non_vacuous_one_round_parity_case() -> None:
+    one_round_cases = [
+        case
+        for case in REDACTOR_RULE_PARITY["cases"]
+        if case["name"].startswith("one-round-log-")
+    ]
+    by_name = {case["name"]: case for case in one_round_cases}
+    assert len(by_name) == len(one_round_cases), "duplicate one-round case names"
+    for lane in ("default", "all", *tors.LOG_RULES_ALL):
+        name = f"one-round-log-{lane}"
+        assert name in by_name, f"missing one-round parity case {name}"
+        case = by_name[name]
+        assert case.get("max_rounds") == 1, name
+        assert case.get("scrub") != case.get("text"), name
+        rules = case["rules"]
+        assert len(rules) == 1 and rules[0].get("builtin") == f"log:{lane}", name
+        redactor = tors.CompiledRedactor(
+            rules, **_redactor_parity_options(case)
+        )
+        spans = redactor.find_spans(case["text"])
+        assert spans, name
+        assert redactor.scrub(case["text"]) == case["scrub"], name
+    for case in one_round_cases:
+        assert case.get("max_rounds") == 1, case["name"]
+        assert case.get("scrub") != case.get("text"), case["name"]
+        redactor = tors.CompiledRedactor(
+            case["rules"], **_redactor_parity_options(case)
+        )
+        assert redactor.find_spans(case["text"]), case["name"]
+
+
+def test_scrub_support_one_round_redactor_guardrails() -> None:
+    for selection in ("uri_userinfo", "log:uri_userinfo"):
+        redactor = one_round_redactor(selection)
+        assert (
+            redactor.scrub("postgres://user:SECRETPW123@db/app")
+            == "postgres://user:***@db/app"
+        )
+
+    detail_text = "ok\nDETAIL:  Key (id)=(SECRETROW) exists.\nnext"
+    for selection in ("pg_detail_lines", "log:pg_detail_lines"):
+        redactor = one_round_redactor(selection)
+        assert redactor.scrub(detail_text) == "ok\n\nnext"
+        assert "SECRETROW" not in redactor.scrub(detail_text)
+
+    preset_text = "Authorization: Bearer Cookie: sid=SECRET123"
+    for selection in ("default", "log:default"):
+        assert (
+            one_round_redactor(selection).scrub(preset_text)
+            == "Authorization: Bearer Cookie: ***"
+        )
+    for selection in ("all", "log:all"):
+        assert (
+            one_round_redactor(selection).scrub(preset_text)
+            == "Authorization: Bearer Cookie: ***"
+        )
+
+    for selection in (
+        ["uri_userinfo", "pg_detail_lines"],
+        ("uri_userinfo",),
+        [],
+        None,
+        42,
+    ):
+        with pytest.raises(TypeError, match="single lane or preset"):
+            one_round_redactor(selection)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown lane or preset"):
+        one_round_redactor("log:none")
+
+
+def test_scrub_support_vocabulary_is_published_and_unique() -> None:
+    for names in (
+        API_KEY_HEADER_NAMES,
+        OAUTH_KEY_NAMES,
+        AUTH_HEADER_NAMES,
+        CRED_PARAM_NAMES,
+        CRED_PARAM_NAMES_EXTENDED,
+    ):
+        assert names
+        assert len(names) == len(set(names))
+    assert set(CRED_PARAM_NAMES) < set(CRED_PARAM_NAMES_EXTENDED)
+    assert {"authorization", "proxy-authorization", "proxy_authorization"} == set(
+        AUTH_HEADER_NAMES
+    )
+    assert {"x-api-key", "x-goog-api-key", "api_key", "x_goog_api_key"} <= set(
+        API_KEY_HEADER_NAMES
+    )
+    assert {"access_token", "refresh_token", "client_secret", "id_token"} <= set(
+        OAUTH_KEY_NAMES
+    )
+
+
+def test_scrub_support_assertion_helpers_observe_public_contracts() -> None:
+    assert (
+        assert_fixed_point(
+            "Authorization: Bearer TOPSECRET123",
+            ["auth_headers"],
+            "Authorization: Bearer ***",
+        )
+        == "Authorization: Bearer ***"
+    )
+    assert (
+        assert_one_round_stable(
+            "postgres://user:SECRETPW123@db/app",
+            "uri_userinfo",
+            expected="postgres://user:***@db/app",
+        )
+        == "postgres://user:***@db/app"
+    )
+    assert (
+        assert_one_round_stable(
+            "Authorization: Bearer Cookie: sid=SECRET123",
+            "default",
+            expected="Authorization: Bearer Cookie: ***",
+        )
+        == "Authorization: Bearer Cookie: ***"
+    )
+
+    text = "Authorization: Bearer TOPSECRET123"
+    spans = assert_span_splice(text, one_round_redactor("auth_headers"))
+    assert [text[span["start"] : span["end"]] for span in spans] == ["TOPSECRET123"]
+
+    detail_text = "ok\nDETAIL:  Key (id)=(SECRETROW) exists.\nnext"
+    assert assert_span_splice(
+        detail_text,
+        one_round_redactor("pg_detail_lines"),
+        replacement="",
+    )
 
 
 @pytest.mark.parametrize(
@@ -10156,6 +10581,13 @@ def test_redactor_budgets_and_error_kinds() -> None:
     with pytest.raises(ValueError, match="max_chars") as exc_huge_chars:
         redactor.scrub_folded("sk-aaaa", max_chars=2**100)
     assert getattr(exc_huge_chars.value, "kind", None) == "refused"
+
+    rule_free = tors.CompiledRedactor([])
+    assert rule_free.scrub_folded("sk-aaaa", max_chars=2**32 - 1) == "sk-aaaa"
+    with pytest.raises(ValueError) as exc_ceiling_chars:
+        rule_free.scrub_folded("sk-aaaa", max_chars=2**32)
+    assert "max_chars must be an integer in 0..=4294967295" in str(exc_ceiling_chars.value)
+    assert getattr(exc_ceiling_chars.value, "kind", None) == "refused"
 
     with pytest.raises(ValueError, match="max_chars") as exc_char_limit:
         redactor.scrub_folded("sk-aaaa", max_chars=2)

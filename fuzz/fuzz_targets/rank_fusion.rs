@@ -15,15 +15,16 @@ use std::collections::HashMap;
 #[derive(Arbitrary, Debug)]
 struct Input {
     /// The ranked lists, as RAW label values the target first remaps to
-    /// the dense dedup-index space the py layer materializes (one index
-    /// per distinct id, assigned on first sight), the core's contract
-    /// is a dense id table, so the hostile shapes a caller can actually
-    /// reach are duplicates within a list, overlaps across lists, and
-    /// empty lists, all of which the remap preserves.
+    /// dedup indices assigned on first sight, then spreads into a sparse
+    /// numbering. The hostile shapes a caller can actually reach are
+    /// duplicates within a list, overlaps across lists, and empty lists,
+    /// all of which the remap preserves.
     lists: Vec<Vec<u32>>,
-    /// A padding added to the document count (bounded: the core's
-    /// never-voted-index filter must drop the padding, never emit it).
-    doc_count_bias: u8,
+    /// Steers a sparse numbering's stride and leading offset, so the
+    /// core's data-derived table sizing sees unvoted gaps before and
+    /// between the voted ids (bounded: its never-voted-index filter
+    /// must drop the gaps, never emit them).
+    index_gaps: u8,
     /// k, steered across the small-k regime the damping constant lives
     /// in (validated to >= 1 here, the pyo3 layer's contract).
     k: u8,
@@ -44,8 +45,12 @@ fuzz_target!(|input: Input| {
     if input.lists.is_empty() {
         return; // the zero-list ValueError is the binding's, pinned py-side
     }
-    // The dense remap (the binding's dedup table, spelled in Rust):
-    // first-appearance indices over the raw labels.
+    // The remap (the binding's dedup table, spelled in Rust):
+    // first-appearance indices over the raw labels, then spread into a
+    // sparse numbering (a stride of 1..=3 and a leading offset of 0..=3)
+    // so the core's data-derived table carries unvoted gaps.
+    let stride = (input.index_gaps % 3) as u32 + 1;
+    let bias = (input.index_gaps as u32 / 3) % 4;
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let lists: Vec<Vec<u32>> = input
         .lists
@@ -54,17 +59,19 @@ fuzz_target!(|input: Input| {
             list.iter()
                 .map(|label| {
                     let next = remap.len() as u32;
-                    *remap.entry(*label).or_insert(next)
+                    *remap.entry(*label).or_insert(next) * stride + bias
                 })
                 .collect()
         })
         .collect();
     let k = (input.k % 64) as u64 + 1;
-    // The padded count: up to 255 never-voted indices past the real
-    // table (the fuzz-hostile version of a caller's loose dedup table;
-    // past this the padding is unbounded input amplification, which the
-    // binding cannot produce; its ids.len() IS the distinct count).
-    let n_docs = remap.len() + input.doc_count_bias as usize;
+    // The width the core derives from the largest voted index; every
+    // unvoted slot inside it is a gap the emission filter must drop.
+    let table = lists
+        .iter()
+        .flat_map(|list| list.iter().copied())
+        .max()
+        .map_or(0, |max| max as usize + 1);
 
     // The per-list weights: positive finite f64s assembled from raw
     // bits (an exponent in the normal range, mantissa bits from the
@@ -92,17 +99,17 @@ fuzz_target!(|input: Input| {
         None
     };
 
-    let fused = tors::rank_fusion_impl::rank_fuse(&lists, k, n_docs, weights.as_deref());
+    let fused = tors::rank_fusion_impl::rank_fuse(&lists, k, weights.as_deref());
 
     // Every emitted score is finite and non-negative (0.0 is the
     // documented underflow shape: a voted doc whose denormal-weight
-    // votes round away — this target's own weights stay in the normal
+    // votes round away; this target's own weights stay in the normal
     // range, so positive here in practice); the emitted indices
     // are in range and pairwise distinct (one entry per voted doc).
     let mut seen = std::collections::HashSet::new();
     for (idx, score) in &fused {
         assert!(score.is_finite() && *score >= 0.0, "bad score {score}");
-        assert!(*idx < n_docs as u32, "index out of range: {idx}");
+        assert!((*idx as usize) < table, "index out of range: {idx}");
         assert!(seen.insert(*idx), "duplicate fused index: {idx}");
     }
     // Exactly the voted documents are emitted.
@@ -111,8 +118,9 @@ fuzz_target!(|input: Input| {
     assert_eq!(seen, voted, "fused set != voted set");
     // Score-descending, ties by first appearance: scores are stored per
     // index, so re-derive them and check the order pairwise (the same
-    // weighted formula, the slice as-spelled, short tails at 1.0).
-    let mut scores = vec![0.0f64; n_docs];
+    // weighted formula, the slice as-spelled, short tails at 1.0). The
+    // stride/bias remap is monotone, so id order is first-appearance order.
+    let mut scores = vec![0.0f64; table];
     for (list_idx, list) in lists.iter().enumerate() {
         let weight = weights
             .as_deref()

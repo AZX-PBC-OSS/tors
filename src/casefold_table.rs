@@ -273,6 +273,7 @@ pub(crate) fn simple_fold_char(c: char) -> char {
 /// The Unicode 17.0.0 simple case fold of `c`: the `C+S` table plus
 /// CPython `re.IGNORECASE`'s U+0130/U+0131 tailoring, so a key matcher
 /// sees the same case equivalences a CPython literal match does.
+#[cfg(any(feature = "redaction", feature = "search"))]
 #[inline]
 pub(crate) fn fold_char(c: char) -> char {
     if matches!(c, '\u{0130}' | '\u{0131}') {
@@ -284,10 +285,12 @@ pub(crate) fn fold_char(c: char) -> char {
 }
 
 /// The highest code point with a full (`F`) row (U+FB17).
+#[cfg(any(feature = "fold", feature = "redaction"))]
 pub(crate) const MAX_FULL_CASEFOLD_CP: u32 = 0xFB17;
 
 /// One `F` row of the full case-folding table: a length-changing, and
 /// therefore exactly representable, target sequence.
+#[cfg(any(feature = "fold", feature = "redaction"))]
 const FULL_FOLD_ROWS: [(u32, &str); 104] = [
     (0x00DF, "ss"),
     (0x0130, "i\u{0307}"),
@@ -397,6 +400,7 @@ const FULL_FOLD_ROWS: [(u32, &str); 104] = [
 
 /// One scalar's Unicode default full case fold: the scalar itself, or
 /// the multi-scalar target an `F` row gives it.
+#[cfg(any(feature = "fold", feature = "redaction"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FullFold {
     /// A one-scalar fold (including every unmapped scalar).
@@ -409,6 +413,7 @@ pub(crate) enum FullFold {
 /// `c`: the `F` row when one exists, else the tailoring-free simple fold.
 /// Unlike [`fold_char`] this is not `re.IGNORECASE`'s equivalence: the
 /// dotless `U+0131` folds to itself and `U+0130` to `i` plus `U+0307`.
+#[cfg(any(feature = "fold", feature = "redaction"))]
 #[inline]
 pub(crate) fn full_fold(c: char) -> FullFold {
     if c.is_ascii() {
@@ -430,6 +435,7 @@ mod tests {
 
     /// The full-fold rows are sorted, unique, and hold valid multi-scalar
     /// targets that never repeat the source.
+    #[cfg(any(feature = "fold", feature = "redaction"))]
     #[test]
     fn full_fold_rows_are_sorted_and_valid() {
         let mut previous = None;
@@ -454,6 +460,7 @@ mod tests {
     }
 
     /// Full case folding is idempotent for every Unicode scalar value.
+    #[cfg(any(feature = "fold", feature = "redaction"))]
     #[test]
     fn full_fold_is_idempotent_across_every_scalar() {
         for c in char::MIN..=char::MAX {
@@ -475,6 +482,7 @@ mod tests {
     /// The default full fold the search option promises: length-changing
     /// only where Unicode says so, with no CPython `re.IGNORECASE` tailoring
     /// (the dotless `U+0131` stays itself).
+    #[cfg(any(feature = "fold", feature = "redaction"))]
     #[test]
     fn full_fold_matches_the_unicode_default_fold() {
         assert_eq!(full_fold('\u{00DF}'), FullFold::Multi("ss"));
@@ -523,6 +531,7 @@ mod tests {
     }
 
     /// The fold is idempotent for every Unicode scalar value.
+    #[cfg(any(feature = "redaction", feature = "search"))]
     #[test]
     fn fold_is_idempotent_across_every_scalar() {
         for c in char::MIN..=char::MAX {
@@ -532,6 +541,7 @@ mod tests {
     }
 
     /// Exactly four non-ASCII scalars fold into ASCII.
+    #[cfg(any(feature = "redaction", feature = "search"))]
     #[test]
     fn the_non_ascii_ascii_image_is_exactly_the_tailored_set() {
         let mut image = Vec::new();
@@ -553,6 +563,7 @@ mod tests {
 
     /// UTF-8 fold widths: the two growing scalars and representative
     /// shrinking ones, which the matcher's byte-offset mapping must undo.
+    #[cfg(any(feature = "redaction", feature = "search"))]
     #[test]
     fn fold_handles_byte_length_growth_and_shrinkage() {
         for (source, target) in [('\u{023A}', '\u{2C65}'), ('\u{023E}', '\u{2C66}')] {
@@ -575,6 +586,7 @@ mod tests {
     /// All 28 simple case-folding pairs added in UCD 17.0.0 (invisible to a
     /// UCD 16 interpreter): three Latin Extended-D pairs and the 25 Beria Erfe
     /// pairs (`U+16EA0..=U+16EB8` -> `U+16EBB..=U+16ED3`).
+    #[cfg(any(feature = "redaction", feature = "search"))]
     #[test]
     fn fold_pins_all_ucd_17_only_mappings() {
         const LATIN_EXTENDED_D: [(char, char); 3] = [
@@ -597,6 +609,7 @@ mod tests {
     }
 
     /// UCD 18.0.0's added pair must stay unmapped: the table is UCD 17.0.0.
+    #[cfg(any(feature = "redaction", feature = "search"))]
     #[test]
     fn fold_leaves_the_ucd_18_pair_unmapped() {
         assert_eq!(fold_char('\u{1DF40}'), '\u{1DF40}');

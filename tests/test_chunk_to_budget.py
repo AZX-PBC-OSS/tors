@@ -77,7 +77,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import itertools
 import sys
 import time
 import traceback
@@ -88,7 +87,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean, min_thread_cpu_ms
+from loop_harness import first_clean, gap_and_wall, min_thread_cpu_ms
 
 # ---- helpers ----------------------------------------------------------------
 
@@ -189,6 +188,13 @@ class TestValidation:
         with pytest.raises(ValueError, match="max_tokens must be >= 1"):
             tors.chunk_to_offsets(self.TEXT, word_offsets(self.TEXT), max_tokens=max_tokens)
 
+    def test_lone_surrogate_error_precedes_max_tokens_conversion(self) -> None:
+        # Argument extraction is left to right: text's UTF-8 conversion
+        # precedes max_tokens' i64 conversion, before either body's validation.
+        with pytest.raises(UnicodeEncodeError) as excinfo:
+            tors.chunk_to_offsets("bad \udcff text", [], max_tokens=2**70)
+        assert type(excinfo.value) is UnicodeEncodeError
+
     @pytest.mark.parametrize("overlap", [-1, -7, 2, 5])
     def test_int_overlap_outside_range_is_refused(self, overlap: int) -> None:
         # overlap must be in [0, max_tokens): 2 and 5 with max_tokens=2
@@ -272,6 +278,20 @@ class TestValidation:
             tors.chunk_to_offsets(text, ["ab"], max_tokens=2)  # not a pair
         with pytest.raises(TypeError, match="token_offsets must be a sequence"):
             tors.chunk_to_offsets(text, 42, max_tokens=2)  # type: ignore[arg-type]
+
+    def test_offset_bounds_are_codepoint_counts_never_byte_lengths(self) -> None:
+        # Mixed-script text where the byte length diverges from the
+        # codepoint count (2-byte ö, 3-byte CJK, 4-byte astral emoji plus
+        # its variation selector): the bound the span walk validates
+        # against is the CODEPOINT count, read O(1) from the str's own
+        # cached count, so the full-text span packs and a byte-length
+        # span overruns and refuses.
+        text = "Öl 午後 🛠️"
+        codepoints = len(text)
+        assert len(text.encode("utf-8")) > codepoints, "pin lost its byte/codepoint divergence"
+        assert tors.chunk_to_offsets(text, [(0, codepoints)], max_tokens=1) == [(0, codepoints)]
+        with pytest.raises(ValueError, match="out of bounds"):
+            tors.chunk_to_offsets(text, [(0, len(text.encode("utf-8")))], max_tokens=1)
 
     def test_the_callers_iterator_error_rides_the_canned_message(self) -> None:
         # The canned refusals normalize the TYPE (the existing arms') but
@@ -1180,16 +1200,6 @@ def test_growing_cost_counter_keeps_gil_held_time_tracking_the_callbacks() -> No
     while the counter runs (plus O(chunk) argument construction), so the
     worst heartbeat gap must track the (growing) callbacks, never the
     whole call: the heartbeat cells' ratio budget must hold."""
-    ticks: list[float] = []
-    stop = asyncio.Event()
-
-    async def heartbeat() -> None:
-        while True:
-            ticks.append(time.monotonic())
-            if stop.is_set():
-                return
-            await asyncio.sleep(0.01)
-
     state = {"n": 0}
 
     def growing(s: str) -> int:
@@ -1207,18 +1217,12 @@ def test_growing_cost_counter_keeps_gil_held_time_tracking_the_callbacks() -> No
         "Eight. Nine. Ten. Eleven. Twelve. Thirteen. Fourteen."
     )
 
-    async def run() -> tuple[float, float]:
-        hb = asyncio.create_task(heartbeat())
-        await asyncio.sleep(0)
-        started = time.monotonic()
-        try:
-            await asyncio.to_thread(tors.chunk_to_budget, text, growing, max_tokens=2, overlap=1)
-        finally:
-            stop.set()
-            await hb
-        wall = time.monotonic() - started
-        worst = max((b - a for a, b in itertools.pairwise(ticks)), default=0.0)
-        return worst, wall
+    def measure() -> tuple[float, float]:
+        return gap_and_wall(
+            lambda: asyncio.to_thread(
+                tors.chunk_to_budget, text, growing, max_tokens=2, overlap=1
+            )
+        )[:2]
 
     def check(measured: tuple[float, float]) -> None:
         worst, wall = measured
@@ -1229,7 +1233,7 @@ def test_growing_cost_counter_keeps_gil_held_time_tracking_the_callbacks() -> No
 
     # min-of-3 pass-on-first-clean (tests/loop_harness.py): one starved
     # sample retries, a lost detach dirties every sample.
-    first_clean(lambda: asyncio.run(run()), check, samples=3, label="the growing-counter heartbeat")
+    first_clean(measure, check, samples=3, label="the growing-counter heartbeat")
     assert state["n"] > 20, "the corpus must exercise many growing calls"
 
 
@@ -1495,30 +1499,6 @@ def test_unspanned_tail_rides_the_last_chunk_never_its_own() -> None:
 # ---- GIL claim audit (hostile heartbeat cells) -----------------------------------
 
 
-async def _gap_and_wall(op: object) -> tuple[float, float]:
-    ticks: list[float] = []
-    stop = asyncio.Event()
-
-    async def heartbeat() -> None:
-        while True:
-            ticks.append(time.monotonic())
-            if stop.is_set():
-                return
-            await asyncio.sleep(0.01)
-
-    hb = asyncio.create_task(heartbeat())
-    await asyncio.sleep(0)
-    started = time.monotonic()
-    try:
-        await op()
-    finally:
-        stop.set()
-        await hb
-    wall = time.monotonic() - started
-    worst = max((b - a for a, b in itertools.pairwise(ticks)), default=0.0)
-    return worst, wall
-
-
 def _busy_at_3x(s: str) -> int:
     """The heartbeat cell's counter shape: GIL-held CPU work budgeted at
     3 * sys.getswitchinterval() per call -- derived at RUNTIME, which is
@@ -1549,11 +1529,10 @@ def test_gil_heartbeat_survives_a_counter_that_releases_the_gil() -> None:
     text = "One. " * 200
 
     def measure() -> tuple[float, float]:
-        return asyncio.run(
-            _gap_and_wall(
-                lambda: asyncio.to_thread(tors.chunk_to_budget, text, sleepy, max_tokens=2)
-            )
+        worst, wall, *_ = gap_and_wall(
+            lambda: asyncio.to_thread(tors.chunk_to_budget, text, sleepy, max_tokens=2)
         )
+        return worst, wall
 
     def check(measured: tuple[float, float]) -> None:
         worst, wall = measured
@@ -1577,11 +1556,10 @@ def test_gil_heartbeat_survives_reentrant_tors_calls_in_the_counter() -> None:
         return max(len(s.split()), 1)
 
     def measure() -> tuple[float, float]:
-        return asyncio.run(
-            _gap_and_wall(
-                lambda: asyncio.to_thread(tors.chunk_to_budget, corpus, reentrant, max_tokens=100)
-            )
+        worst, wall, *_ = gap_and_wall(
+            lambda: asyncio.to_thread(tors.chunk_to_budget, corpus, reentrant, max_tokens=100)
         )
+        return worst, wall
 
     def check(measured: tuple[float, float]) -> None:
         worst, wall = measured
@@ -1603,11 +1581,10 @@ def test_gil_offsets_extraction_band_at_one_span_per_codepoint() -> None:
     spans = [(i, i + 1) for i in range(len(corpus)) if not corpus[i].isspace()]
 
     def measure() -> tuple[float, float]:
-        return asyncio.run(
-            _gap_and_wall(
-                lambda: asyncio.to_thread(tors.chunk_to_offsets, corpus, spans, max_tokens=200)
-            )
+        worst, wall, *_ = gap_and_wall(
+            lambda: asyncio.to_thread(tors.chunk_to_offsets, corpus, spans, max_tokens=200)
         )
+        return worst, wall
 
     def check(measured: tuple[float, float]) -> None:
         worst, wall = measured
@@ -1662,11 +1639,10 @@ def test_loop_schedulable_between_callbacks_above_the_switch_interval() -> None:
     text = "One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. Eleven. Twelve."
 
     def measure() -> tuple[float, float]:
-        return asyncio.run(
-            _gap_and_wall(
-                lambda: asyncio.to_thread(tors.chunk_to_budget, text, busy, max_tokens=2, overlap=1)
-            )
+        worst, wall, *_ = gap_and_wall(
+            lambda: asyncio.to_thread(tors.chunk_to_budget, text, busy, max_tokens=2, overlap=1)
         )
+        return worst, wall
 
     def check(measured: tuple[float, float]) -> None:
         worst, wall = measured
@@ -1695,13 +1671,11 @@ def test_heartbeat_cell_is_deterministic_across_20_runs() -> None:
     runs = 20
     for k in range(runs):
         first_clean(
-            lambda: asyncio.run(
-                _gap_and_wall(
-                    lambda: asyncio.to_thread(
-                        tors.chunk_to_budget, _TEXT, _busy_at_3x, max_tokens=2, overlap=1
-                    )
+            lambda: gap_and_wall(
+                lambda: asyncio.to_thread(
+                    tors.chunk_to_budget, _TEXT, _busy_at_3x, max_tokens=2, overlap=1
                 )
-            ),
+            )[:2],
             lambda measured, k=k: _assert_run_clean(measured, k, runs),
             samples=2,
             label=f"the determinism audit's run {k + 1}/{runs}",
@@ -1731,13 +1705,11 @@ def test_heartbeat_budget_is_derived_from_switchinterval_at_runtime(interval: fl
     sys.setswitchinterval(interval)
     try:
         first_clean(
-            lambda: asyncio.run(
-                _gap_and_wall(
-                    lambda: asyncio.to_thread(
-                        tors.chunk_to_budget, _TEXT, _busy_at_3x, max_tokens=2, overlap=1
-                    )
+            lambda: gap_and_wall(
+                lambda: asyncio.to_thread(
+                    tors.chunk_to_budget, _TEXT, _busy_at_3x, max_tokens=2, overlap=1
                 )
-            ),
+            )[:2],
             lambda measured: _assert_interval_budget_holds(measured, interval),
             samples=2,
             label=f"the runtime-derived budget audit at interval={interval}",

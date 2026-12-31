@@ -84,20 +84,20 @@
 //!
 //! # Cost and memory (output-sensitive by construction)
 //!
-//! The pass is one sweep: `O(n · b)` band hashes (each `O(r)`, so
-//! `O(n · num_perm)` total — linear in the signature data itself) plus
-//! pair emission ONLY inside buckets, which is `O(output)` by
-//! definition: the nested loop over a bucket's members emits exactly the
-//! candidate pairs that bucket contributes, and nothing pairwise
-//! compares signatures that share no bucket. There is no `n²` anywhere
-//! except through the output. Resident memory is one band's bucket table
-//! (`O(n)`, freed per band) plus the pair accumulator and its merge
-//! scratch (`O(pairs)` — see `lsh_candidates`' comment for why the
+//! Banding proceeds one band at a time: `O(n · b)` band hashes (each
+//! `O(r)`, so `O(n · num_perm)` total) plus `O(b · n log n)` comparisons
+//! to order the flat postings. Pair emission is ONLY inside buckets:
+//! the nested loop over a bucket's members emits exactly the candidate
+//! pairs that bucket contributes, and nothing pairwise compares
+//! signatures that share no bucket. Per-band pair sorting and merge-dedup
+//! work over the emitted pairs and ascending accumulator, never over
+//! non-candidates. There is no `n²` anywhere except through the output.
+//! Resident memory is one band's flat posting
+//! scratch (`O(n)`, reused across bands) plus the pair accumulator and its
+//! merge scratch (`O(pairs)`; see `lsh_candidates`' comment for why the
 //! per-band sort + linear merge spelling, not a collect-then-sort-once
 //! that would hold `bands × pairs`) — the VmHWM guard in
 //! `tests/test_lsh.py` pins the class.
-
-use std::collections::HashMap;
 
 use crate::minhash_impl::hash_u64_frame;
 
@@ -140,37 +140,39 @@ pub fn lsh_candidates(signatures: &[Vec<u64>], bands: usize, rows: usize) -> Can
     // ascending, deduplicated pair vector the BTreeSet produced before
     // it — same output, but the merge is linear over contiguous memory
     // instead of O(log k) tree inserts with a node hop per lookup.
-    // Measured (min-of-3 walls, bands=16 rows=8): 10k identical
-    // n=1000-identical 320.5ms -> 77.8ms (e2e); the 50M-pair flood 44.6s -> 9.0s; the criterion cells random-only, 10k/50-family corpus 753ms -> 320ms,
-    // 10k/2000-family 23.8ms -> 12.2ms; random (pair-free) signatures
-    // unchanged (the criterion bench pins both directions).
     // Memory stays the documented O(pairs) class — accumulator + merge
     // scratch + one band's emissions, never the bands x pairs a
     // collect-then-sort-once spelling would hold (12.8 GB at the
-    // 10k-identical shape) — and the two buffers swap roles per band, so
-    // neither re-allocates after the second band. Bucket iteration order
-    // (std RandomState, per-process seeded) never escapes: each band's
-    // list is sorted before the merge, and only the merged accumulator
-    // crosses out — the same order-independence argument `minhash_impl`'s
-    // distinct-set sweep makes.
+    // 10k-identical shape). The three pair buffers are reused and swapped
+    // across bands and grow only when the accumulator or a band's pair
+    // count exceeds the prior high-water mark, keeping resident memory in
+    // the O(pairs) class. The flat `(key, idx)`
+    // posting buffer is allocated once and reused across bands, so a band
+    // with thousands of singleton bucket keys costs no per-key heap
+    // vectors; its sort orders each equal-key run by ascending index.
     let mut acc: Vec<(usize, usize)> = Vec::new();
     let mut band_pairs: Vec<(usize, usize)> = Vec::new();
     let mut merged: Vec<(usize, usize)> = Vec::new();
+    let mut postings: Vec<(u64, usize)> = Vec::with_capacity(signatures.len());
     for band in 0..bands {
-        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (idx, sig) in signatures.iter().enumerate() {
-            let lo = band * rows;
-            let key = hash_u64_frame(&sig[lo..lo + rows]);
-            buckets.entry(key).or_default().push(idx);
-        }
+        postings.clear();
+        let lo = band * rows;
+        postings.extend(
+            signatures
+                .iter()
+                .enumerate()
+                .map(|(idx, sig)| (hash_u64_frame(&sig[lo..lo + rows]), idx)),
+        );
+        postings.sort_unstable();
         band_pairs.clear();
-        for members in buckets.values() {
-            // Members accumulated in ascending index order, so the inner
-            // loop emits exactly this bucket's candidate pairs, `i < j` —
-            // work proportional to the pairs this bucket CONTRIBUTES,
-            // never a pairwise scan over non-candidates.
-            for (pos, &i) in members.iter().enumerate() {
-                for &j in &members[pos + 1..] {
+        for members in postings.chunk_by(|a, b| a.0 == b.0) {
+            // The sort leaves each equal-key run in ascending index
+            // order, so the inner loop emits exactly this bucket's
+            // candidate pairs, `i < j`; work proportional to the pairs
+            // this bucket CONTRIBUTES, never a pairwise scan over
+            // non-candidates.
+            for (pos, &(_, i)) in members.iter().enumerate() {
+                for &(_, j) in &members[pos + 1..] {
                     band_pairs.push((i, j));
                 }
             }
@@ -423,6 +425,38 @@ mod tests {
         for (bands, rows) in [(1usize, 6usize), (2, 3), (3, 2), (6, 1)] {
             assert_eq!(
                 lsh_candidates(&sigs, bands, rows),
+                CandidatePairs {
+                    pairs: naive_candidates(&sigs, bands, rows)
+                },
+                "bands={bands} rows={rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn core_matches_the_naive_reference_on_dense_and_multiband_corpora() {
+        for (bands, rows) in [(16usize, 4usize), (8, 8), (4, 16), (2, 32)] {
+            let mut sigs: Vec<Vec<u64>> = Vec::new();
+            for family in 0..24u64 {
+                for member in 0..6u64 {
+                    let mut sig = Vec::with_capacity(bands * rows);
+                    for band in 0..bands as u64 {
+                        let cell = if member < 3 {
+                            family * 1_000 + band
+                        } else {
+                            100_000 + family * 1_000 + member * 10 + band
+                        };
+                        for row in 0..rows as u64 {
+                            sig.push(cell * 100 + row);
+                        }
+                    }
+                    sigs.push(sig);
+                }
+            }
+            let out = lsh_candidates(&sigs, bands, rows);
+            assert!(!out.pairs.is_empty());
+            assert_eq!(
+                out,
                 CandidatePairs {
                     pairs: naive_candidates(&sigs, bands, rows)
                 },

@@ -97,7 +97,7 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
 };
-use tors::documents_impl::{self, Backend, Converted, DocumentError};
+use tors::documents_impl::{self, Backend, Converted, DocumentError, render_size};
 
 mod furniture;
 mod images;
@@ -107,12 +107,14 @@ pub use images::{DocumentImage, DocumentImagesResult, document_images};
 
 use furniture::{FurnitureLine, FurniturePattern, PageFurniture};
 use shared_views::{
-    SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedFormField, SharedFormFieldValue,
-    SharedHtmlGrid, SharedHtmlNode, SharedHtmlStructure, SharedImageEntry, SharedMsgStructure,
-    SharedOdfBlock, SharedOdfTable, SharedOdpSlide, SharedOdpStructure, SharedOdsStructure,
-    SharedOdtStructure, SharedPageImages, SharedPptxCell, SharedPptxParagraph, SharedPptxShape,
-    SharedPptxSlide, SharedPptxStructure, SharedPptxTable, SharedStructurePayload, SharedVttCue,
-    SharedVttStructure, SharedXlsxSheet, SharedXlsxStructure,
+    SharedCell, SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedFormField,
+    SharedFormFieldValue, SharedHtmlGrid, SharedHtmlNode, SharedHtmlStructure, SharedImageEntry,
+    SharedLayoutLine, SharedLayoutSpan, SharedLayoutWord, SharedMsgStructure, SharedOdfBlock,
+    SharedOdfTable, SharedOdpSlide, SharedOdpStructure, SharedOdsStructure, SharedOdtStructure,
+    SharedPageCharsData, SharedPageImages, SharedPageLayout, SharedPageTables, SharedPptxCell,
+    SharedPptxParagraph, SharedPptxShape, SharedPptxSlide, SharedPptxStructure, SharedPptxTable,
+    SharedRow, SharedStructurePayload, SharedTable, SharedVttCue, SharedVttStructure,
+    SharedXlsxSheet, SharedXlsxStructure, SharedXlsxTab,
 };
 
 pyo3::create_exception!(
@@ -2200,7 +2202,7 @@ fn page_geometry_repr(geometry: &documents_impl::PageGeometry) -> String {
     )
 }
 
-fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
+fn text_span_repr(span: &SharedLayoutSpan) -> String {
     // the bools spell Python's `True`/`False`, not Rust's `false`
     let py_bool = |value: bool| if value { "True" } else { "False" };
     format!(
@@ -2217,7 +2219,7 @@ fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
     )
 }
 
-fn text_line_repr(line: &tors::pdf_impl::LayoutLine) -> String {
+fn text_line_repr(line: &SharedLayoutLine) -> String {
     // the words as (text, bbox) pairs — the Word getter's own element shape
     format!(
         "TextLine(text={}, bbox={:?}, words={})",
@@ -2575,14 +2577,19 @@ pub fn page_layout(
             },
             max_pages,
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|inner| Arc::new(SharedPageLayout::from(inner)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(pages) of pyclass construction here (one PageLayout per entry);
-    // the O(pages × boxes) nested construction is the getters', on
-    // access, post-detach — the residue class the GIL heartbeat cell
-    // exercises through every field.
+    // O(pages) of pyclass construction here; the shared views (and the
+    // O(pages × boxes) sharing inside them) were built in the detached pass
+    // above.
     Ok(entries
         .into_iter()
         .map(|inner| PageLayout { inner })
@@ -2598,7 +2605,7 @@ pub fn page_layout(
 /// re-type; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct TextSpan {
-    inner: tors::pdf_impl::LayoutSpan,
+    inner: Arc<SharedLayoutSpan>,
 }
 
 #[pymethods]
@@ -2690,7 +2697,7 @@ impl TextSpan {
 /// re-derived downstream.
 #[pyclass(module = "_tors_documents")]
 pub struct Word {
-    inner: tors::pdf_impl::LayoutWord,
+    inner: Arc<SharedLayoutWord>,
 }
 
 #[pymethods]
@@ -2732,7 +2739,7 @@ impl Word {
 /// inside this line's box (both pinned in the tests).
 #[pyclass(module = "_tors_documents")]
 pub struct TextLine {
-    inner: tors::pdf_impl::LayoutLine,
+    inner: Arc<SharedLayoutLine>,
 }
 
 #[pymethods]
@@ -2753,13 +2760,17 @@ impl TextLine {
         self.inner.bbox
     }
 
-    /// The line's words, in reading order.
+    /// The line's words, in reading order. Each access materializes a fresh
+    /// list of fresh native objects holding shared handles to the words the
+    /// call already built.
     #[getter]
     fn words(&self) -> Vec<Word> {
         self.inner
             .words
             .iter()
-            .map(|w| Word { inner: w.clone() })
+            .map(|w| Word {
+                inner: Arc::clone(w),
+            })
             .collect()
     }
 
@@ -2859,7 +2870,7 @@ impl ImageBox {
 /// states; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct PageLayout {
-    inner: tors::pdf_impl::AnalyzedPageLayout,
+    inner: Arc<SharedPageLayout>,
 }
 
 #[pymethods]
@@ -2869,7 +2880,7 @@ impl PageLayout {
     /// normalization reorders.
     #[getter]
     fn page_index(&self) -> usize {
-        self.inner.layout.page_index
+        self.inner.page_index
     }
 
     /// The resolved format's vocabulary name (``to_markdown``'s
@@ -2879,7 +2890,7 @@ impl PageLayout {
     /// surfaces; a blank or scanned PDF page looks identical.
     #[getter]
     fn format(&self) -> &str {
-        &self.inner.layout.format
+        &self.inner.format
     }
 
     /// The unit's declared render box (the `page_geometry` entry):
@@ -2890,7 +2901,7 @@ impl PageLayout {
     /// with `ValueError`.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
-        self.inner.layout.geometry.map(|box_| PageGeometry {
+        self.inner.geometry.map(|box_| PageGeometry {
             inner: documents_impl::PageGeometry::from_page_box(box_),
         })
     }
@@ -2905,10 +2916,11 @@ impl PageLayout {
     #[getter]
     fn spans(&self) -> Vec<TextSpan> {
         self.inner
-            .layout
             .spans
             .iter()
-            .map(|s| TextSpan { inner: s.clone() })
+            .map(|s| TextSpan {
+                inner: Arc::clone(s),
+            })
             .collect()
     }
 
@@ -2919,10 +2931,11 @@ impl PageLayout {
     #[getter]
     fn lines(&self) -> Vec<TextLine> {
         self.inner
-            .layout
             .lines
             .iter()
-            .map(|l| TextLine { inner: l.clone() })
+            .map(|l| TextLine {
+                inner: Arc::clone(l),
+            })
             .collect()
     }
 
@@ -2934,7 +2947,6 @@ impl PageLayout {
     #[getter]
     fn images(&self) -> Vec<ImageBox> {
         self.inner
-            .layout
             .images
             .iter()
             .map(|i| ImageBox { inner: i.clone() })
@@ -2955,7 +2967,7 @@ impl PageLayout {
     /// a consumer can iterate it without a membership check.
     #[getter]
     fn visual_order(&self) -> Option<Vec<usize>> {
-        self.inner.visual_order.clone()
+        self.inner.visual_order.as_deref().map(<[usize]>::to_vec)
     }
 
     /// Structural equality (all eight fields).
@@ -2981,16 +2993,16 @@ impl PageLayout {
         format!(
             "PageLayout(page_index={}, format={:?}, geometry={}, spans={}, lines={}, \
              images={}, columns={}, visual_order={})",
-            self.inner.layout.page_index,
-            self.inner.layout.format,
-            match &self.inner.layout.geometry {
+            self.inner.page_index,
+            self.inner.format,
+            match &self.inner.geometry {
                 Some(box_) =>
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            structure_list_repr(&self.inner.layout.spans, text_span_repr),
-            structure_list_repr(&self.inner.layout.lines, text_line_repr),
-            structure_list_repr(&self.inner.layout.images, image_box_repr),
+            structure_list_repr(&self.inner.spans, |span| text_span_repr(span)),
+            structure_list_repr(&self.inner.lines, |line| text_line_repr(line)),
+            structure_list_repr(&self.inner.images, image_box_repr),
             columns,
             visual_order,
         )
@@ -3023,16 +3035,17 @@ impl PageLayout {
 /// on the text inside it.
 ///
 /// `tables_refused`: true iff the surface deliberately declined to
-/// serve a page whose inputs indicate possible table content, either for
-/// frame-incoherent `/Rotate` classes or the table-primitive edge cap.
-/// Reading rule: `tables_refused: true` with `geometry.rotation != 0` means
-/// frame incoherence (`/Rotate` and the drawn content disagree, notably
-/// /Rotate 180 with ruled tables, where the detector compares text in one
-/// frame against rulings in another); `true` at rotation 0 means the edge
-/// cap (a page with more table primitives than the markdown lane's own
-/// 1500-edge bail-out; detection skipped). False for no-tables pages,
-/// for content-stream failures (unknowable: `tables: []` stays
-/// indistinguishable from a no-tables page by design), and on office
+/// serve a page whose inputs indicate possible table content: the
+/// frame-incoherent `/Rotate` classes, the table-primitive edge cap, or an
+/// unreadable path walk. Rotation 0 excludes frame incoherence. The edge cap
+/// (a page with more table primitives than the markdown lane's own 1500-edge
+/// bail-out; detection skipped) and an unreadable path walk can occur at any
+/// rotation; with a non-zero rotation, `true` means the edge cap, frame
+/// incoherence (`/Rotate` and the drawn content disagree, notably /Rotate 180
+/// with ruled tables, where the detector compares text in one frame against
+/// rulings in another), or an unreadable path walk. False for no-tables pages,
+/// for table-extraction failures after a readable path walk (unknowable:
+/// `tables: []` stays indistinguishable from a no-tables page by design), and on office
 /// rows (there `tables: []` is the per-format capability statement because
 /// tables are PDF-only in v1, and the entry's `format` field is the marker,
 /// with `tables_refused` false rather than a per-page content judgment).
@@ -3149,14 +3162,19 @@ pub fn page_tables(
                 exclude_tags: None,
             },
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|inner| Arc::new(SharedPageTables::from(inner)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(pages) of pyclass construction here (one PageTables per entry);
-    // the O(pages × tables × cells) nested construction is the getters',
-    // on access, post-detach — the residue class the GIL heartbeat cell
-    // exercises through every field.
+    // O(pages) of pyclass construction here; the shared views (and the
+    // O(pages × tables × cells) sharing inside them) were built in the
+    // detached pass above.
     Ok(entries
         .into_iter()
         .map(|inner| PageTables { inner })
@@ -3172,7 +3190,7 @@ fn tables_box_repr(bbox: Option<(f32, f32, f32, f32)>) -> String {
     }
 }
 
-fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
+fn tables_cell_repr(cell: &SharedCell) -> String {
     format!(
         "Cell(text={}, bbox={}, colspan={}, rowspan={})",
         text_preview_repr(&cell.text),
@@ -3182,19 +3200,19 @@ fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
     )
 }
 
-fn tables_row_repr(row: &tors::pdf_impl::Row) -> String {
+fn tables_row_repr(row: &SharedRow) -> String {
     // the cells as their own class's repr — the Row getter's element shape
     format!(
         "Row(cells={}, is_header={})",
-        structure_list_repr(&row.cells, tables_cell_repr),
+        structure_list_repr(&row.cells, |cell| tables_cell_repr(cell)),
         if row.is_header { "True" } else { "False" }
     )
 }
 
-fn tables_table_repr(table: &tors::pdf_impl::TableEntry) -> String {
+fn tables_table_repr(table: &SharedTable) -> String {
     format!(
         "Table(rows={}, has_header={}, col_count={}, bbox={})",
-        structure_list_repr(&table.rows, tables_row_repr),
+        structure_list_repr(&table.rows, |row| tables_row_repr(row)),
         if table.has_header { "True" } else { "False" },
         table.col_count,
         tables_box_repr(table.bbox)
@@ -3209,7 +3227,7 @@ fn tables_table_repr(table: &tors::pdf_impl::TableEntry) -> String {
 /// deviation note applies to all four tables classes; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct Cell {
-    inner: tors::pdf_impl::Cell,
+    inner: Arc<SharedCell>,
 }
 
 #[pymethods]
@@ -3265,7 +3283,7 @@ impl Cell {
 /// verdict.
 #[pyclass(module = "_tors_documents")]
 pub struct Row {
-    inner: tors::pdf_impl::Row,
+    inner: Arc<SharedRow>,
 }
 
 #[pymethods]
@@ -3279,7 +3297,9 @@ impl Row {
         self.inner
             .cells
             .iter()
-            .map(|c| Cell { inner: c.clone() })
+            .map(|c| Cell {
+                inner: Arc::clone(c),
+            })
             .collect()
     }
 
@@ -3304,7 +3324,7 @@ impl Row {
 /// One detected table in a [`PageTables`] entry: the engine's grid.
 #[pyclass(module = "_tors_documents")]
 pub struct Table {
-    inner: tors::pdf_impl::TableEntry,
+    inner: Arc<SharedTable>,
 }
 
 #[pymethods]
@@ -3317,7 +3337,9 @@ impl Table {
         self.inner
             .rows
             .iter()
-            .map(|r| Row { inner: r.clone() })
+            .map(|r| Row {
+                inner: Arc::clone(r),
+            })
             .collect()
     }
 
@@ -3371,15 +3393,16 @@ impl Table {
 /// office engines' tables carry no coordinates), so `format` marks
 /// "unsupported here", not "no tables", and `tables_refused` is FALSE
 /// there (not a per-page content judgment). On the pdf lane
-/// `tables: []` with `tables_refused: false` means "no tables / content
-/// unreadable" (deliberately indistinguishable); `tables_refused: true`
+/// `tables: []` with `tables_refused: false` means "no tables / table
+/// extraction failed after a readable path walk" (deliberately
+/// indistinguishable); `tables_refused: true`
 /// means THIS SURFACE declined the page — see the getter.
 ///
 /// Exposed DIRECTLY (the `PageGeometry` deviation note applies); `==` is
 /// structural (the five fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageTables {
-    inner: tors::pdf_impl::PageTablesData,
+    inner: Arc<SharedPageTables>,
 }
 
 #[pymethods]
@@ -3402,9 +3425,9 @@ impl PageTables {
     /// The page's declared render box (the `page_geometry` entry): `None`
     /// where the page's box cannot be read or declares no positive extent
     /// — then `tables` is empty too (no frame to map into). THE READING
-    /// RULE for refusals: `tables_refused` with `geometry.rotation != 0`
-    /// is frame incoherence (`/Rotate` vs the drawn content); `true` at
-    /// rotation 0 is the edge cap.
+    /// RULE for refusals: rotation 0 excludes frame incoherence (`/Rotate` vs
+    /// the drawn content); the edge cap and an unreadable path walk can occur
+    /// at any rotation.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
         self.inner.geometry.map(|box_| PageGeometry {
@@ -3414,28 +3437,32 @@ impl PageTables {
 
     /// The page's detected tables (PDF pages only; office units carry
     /// empty lists — tables are PDF-only in v1, the entry's `format`
-    /// field is the marker; a no-tables or content-failed PDF page is
-    /// the same empty shape with `tables_refused` false).
+    /// field is the marker; a no-tables page or a table-extraction failure
+    /// after a readable path walk is the same empty shape with
+    /// `tables_refused` false).
     #[getter]
     fn tables(&self) -> Vec<Table> {
         self.inner
             .tables
             .iter()
-            .map(|t| Table { inner: t.clone() })
+            .map(|t| Table {
+                inner: Arc::clone(t),
+            })
             .collect()
     }
 
     /// TRUE iff this surface deliberately declined to serve a page whose
     /// inputs indicate possible table content: the frame-incoherent
     /// `/Rotate` classes (the detector's text and ruling inputs disagree
-    /// about the frame there — notably /Rotate 180 with ruled tables) or
-    /// the table-primitive edge cap (a page with more than the markdown
-    /// lane's own 1500-primitive bail-out). FALSE for no-tables pages,
-    /// for content-stream failures (unknowable — `tables: []` stays
-    /// indistinguishable from a no-tables page by design), and on office
-    /// rows (their marker is `format`). Reading rule: `true` +
-    /// `geometry.rotation != 0` → frame incoherence; `true` at rotation
-    /// 0 → the edge cap.
+    /// about the frame there - notably /Rotate 180 with ruled tables), the
+    /// table-primitive edge cap (a page with more than the markdown lane's
+    /// own 1500-primitive bail-out), or an unreadable path walk. FALSE for
+    /// no-tables pages, for table-extraction failures after a readable path
+    /// walk (unknowable - `tables: []` stays indistinguishable from a no-tables
+    /// page by design), and on office
+    /// rows (their marker is `format`). Reading rule: rotation 0 excludes
+    /// frame incoherence; the edge cap and an unreadable path walk can occur
+    /// at any rotation.
     #[getter]
     fn tables_refused(&self) -> bool {
         self.inner.tables_refused
@@ -3459,7 +3486,7 @@ impl PageTables {
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            structure_list_repr(&self.inner.tables, tables_table_repr),
+            structure_list_repr(&self.inner.tables, |table| tables_table_repr(table)),
             if self.inner.tables_refused {
                 "True"
             } else {
@@ -3526,8 +3553,15 @@ impl PageTables {
 /// checked before each decode, actuals accumulated after), the over-cap
 /// image a typed `size_cap` entry (`scope: "image" | "call"`,
 /// `limit_bytes`, `needed_bytes`) — refused, never truncated.
-/// `max_image_bytes=` overrides the per-image ceiling; raising it past the
-/// engine's env-read `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/Indexed
+/// The caps bind the served bytes, not the decode's transient peak:
+/// the pinned pdf_oxide serves a decode only by borrow (no owned
+/// accessor), so serving a decoded image copies its buffer into the
+/// payload and transiently peaks at twice the decoded size - with the
+/// default per-image cap, up to ~768 MiB (256 MiB already served plus the
+/// last image's 256 MiB decoded buffer and its 256 MiB copy).
+/// `max_image_bytes=` overrides the per-image ceiling, and raising it can
+/// increase that peak; raising it past the engine's env-read
+/// `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/Indexed
 /// ceilings it governs) cannot make the engine decode more — the
 /// over-ceiling refusal moves into the engine's own error.
 ///
@@ -3699,32 +3733,16 @@ fn parse_image_decode(decode: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_i
 /// convention, `ZeroRefusal::Binding` (a zero cap could never serve an
 /// image; refused at the parse, naming the argument).
 fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
-    let Some(max_image_bytes) = max_image_bytes else {
-        return Ok(None);
-    };
-    if max_image_bytes.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "max_image_bytes must be an int (the per-image decode ceiling in bytes), not a bool",
-        ));
-    }
-    let Ok(limit) = max_image_bytes.extract::<i64>() else {
-        if max_image_bytes.cast::<PyInt>().is_ok() {
-            return Err(PyValueError::new_err(format!(
-                "max_image_bytes {} is too large",
-                py_repr(max_image_bytes)
-            )));
-        }
-        return Err(PyTypeError::new_err(format!(
-            "max_image_bytes must be an int (the per-image decode ceiling in bytes), not {}",
-            py_repr(max_image_bytes)
-        )));
-    };
-    if limit <= 0 {
-        return Err(PyValueError::new_err(format!(
-            "max_image_bytes must be positive (the per-image decode ceiling in bytes), not {limit}"
-        )));
-    }
-    Ok(Some(limit as u64))
+    // usize -> u64 is lossless on every supported (64-bit-only) wheel: the
+    // shared parse speaks `usize` (the core's count type), the decode cap
+    // is a byte ceiling the engine compares in `u64`.
+    Ok(parse_positive_count(
+        max_image_bytes,
+        "max_image_bytes",
+        "the per-image decode ceiling in bytes",
+        ZeroRefusal::Binding,
+    )?
+    .map(|limit| limit as u64))
 }
 
 /// `tors.documents.page_text_chars(path=None, data=None, format=None,
@@ -3841,10 +3859,17 @@ pub fn page_text_chars(
                 exclude_tags: None,
             },
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|inner| Arc::new(SharedPageCharsData::from(inner)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
+    // The shared views were built in the detached pass above.
     Ok(entries
         .into_iter()
         .map(|inner| PageCharsData { inner })
@@ -4410,8 +4435,10 @@ impl ImageBytes {
     /// the message is its Display), `"unsupported"` (a filter this build
     /// cannot decode — retrying cannot fix it; the message is the
     /// engine's feature-naming string verbatim on the shipped build), or
-    /// `"size_cap"` (this seam's ceiling refused BEFORE decoding — see
-    /// `scope`). None unless `kind == "error"`.
+    /// `"size_cap"` (this seam's ceiling - the chain-aware estimate
+    /// refuses before decoding, while an actual-byte ceiling refuses
+    /// after decode and before serving/cloning; see `scope`). None
+    /// unless `kind == "error"`.
     #[getter]
     fn error_kind(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -4453,10 +4480,10 @@ impl ImageBytes {
         }
     }
 
-    /// Which ceiling fired: `"image"` (the image's own estimate over the
-    /// per-image cap) or `"call"` (the cumulative budget the image would
-    /// push past) — None unless `kind == "error"` AND `error_kind ==
-    /// "size_cap"`.
+    /// Which ceiling fired: `"image"` (the image's own estimate or actual
+    /// size over the per-image cap) or `"call"` (the cumulative budget the
+    /// image would push past) - None unless `kind == "error"` AND
+    /// `error_kind == "size_cap"`.
     #[getter]
     fn scope(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -4519,7 +4546,7 @@ impl ImageBytes {
 /// Exposed DIRECTLY; `==` is structural (the four fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageCharsData {
-    inner: tors::pdf_impl::PageCharsData,
+    inner: Arc<SharedPageCharsData>,
 }
 
 #[pymethods]
@@ -4690,9 +4717,12 @@ impl TextChar {
 ///   and `unreadable_parts`.
 /// - **xlsx** (`XlsxStructure`): the worksheets (hidden and macro sheets
 ///   served, each carrying its own name and state), the workbook's
-///   chart/dialog sheet names, the used range COMPUTED from the parsed
-///   cells (styled-empty cells included; the declared `<dimension>` rides
-///   beside it for provenance), the cells with values AS THE FILE STATES
+///   chart/dialog sheet names, the declared workbook tabs in
+///   `xl/workbook.xml` order (each a declared name plus `kind`: `worksheet |
+///   macro | chart | dialog | unreadable | unknown`), the used range
+///   COMPUTED from the parsed cells (styled-empty cells included; the
+///   declared `<dimension>` rides beside it for provenance), the cells with
+///   values AS THE FILE STATES
 ///   THEM (`type`-discriminated bool | float | str | None, shared strings
 ///   dereferenced and bounded at the per-field text cap), numeric temporal
 ///   number formats decoded to strict ISO-8601 with `raw_serial` and format
@@ -4815,8 +4845,9 @@ impl TextChar {
 /// BUDGET that counts every materialized entry object: docx blocks, nested
 /// tables, cells, links, images, section breaks, and reported
 /// footnote/endnote/comment counts; xlsx metadata entries
-/// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
-/// names, merged cells, hyperlinks, comments) AND cells; pptx slides, shapes,
+/// (worksheets, chartsheets, tabs, unreadable sheets, unreadable parts,
+/// defined names, merged cells, hyperlinks, comments) AND cells; pptx slides,
+/// shapes,
 /// paragraphs, tables, cells, links, images, comments, notes, and unreadable
 /// parts; ODF blocks, tables and their cells, links, images, note/comment
 /// bodies, sheets, slides, and unreadable parts; html nodes AND their grid
@@ -4830,8 +4861,9 @@ impl TextChar {
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
 /// xlsx text field (worksheet names, declared dimensions, worksheet
 /// damage
-/// notices, merged-cell ranges, chartsheet, unreadable-sheet, and
-/// unreadable-part names, defined name/value/sheet names, hyperlink
+/// notices, merged-cell ranges, tab names, chartsheet names,
+/// unreadable-sheet names, and unreadable-part names, defined
+/// name/value/sheet names, hyperlink
 /// cell_ref/href/anchor/tooltips, comment cell_ref/authors/text, cell
 /// string/error values, and cell formulas), in Unicode scalar values: `None`
 /// applies the 32,768 default (one above
@@ -5566,11 +5598,20 @@ fn xlsx_sheet_repr(sheet: &SharedXlsxSheet) -> String {
     )
 }
 
+fn xlsx_tab_repr(tab: &SharedXlsxTab) -> String {
+    format!(
+        "XlsxTab(name={}, kind={:?})",
+        text_preview_repr(&tab.name),
+        tab.kind,
+    )
+}
+
 fn xlsx_structure_repr(xlsx: &SharedXlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
+        "XlsxStructure(sheets={}, chartsheets={}, tabs={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
         structure_list_repr(&xlsx.sheets, |sheet| xlsx_sheet_repr(sheet)),
         structure_list_repr(&xlsx.chartsheets, |name| text_preview_repr(name)),
+        structure_list_repr(&xlsx.tabs, |tab| xlsx_tab_repr(tab)),
         structure_list_repr(&xlsx.defined_names, |name| xlsx_defined_name_repr(name)),
         xlsx.date1904,
         structure_list_repr(&xlsx.unreadable_sheets, |name| text_preview_repr(name)),
@@ -7482,6 +7523,25 @@ impl XlsxStructure {
         self.inner.chartsheets.iter().map(AsRef::as_ref).collect()
     }
 
+    /// The workbook's declared tabs in `xl/workbook.xml` order: each a
+    /// declared name plus kind (`worksheet | macro | chart | dialog |
+    /// unreadable | unknown`), capped at `max_cell_chars`. `tabs[i]` is the
+    /// declared workbook ordinal for the emitted prefix; the list is a
+    /// prefix when the entry or text budget stops it. Untruncated, `sheets`
+    /// lists parsed worksheets/macros in the same order as their resolved
+    /// tabs, except that an ambiguous duplicate-name group keeps its parsed
+    /// sheets while all its tabs are `unknown`.
+    #[getter]
+    fn tabs(&self) -> Vec<XlsxTab> {
+        self.inner
+            .tabs
+            .iter()
+            .map(|tab| XlsxTab {
+                inner: Arc::clone(tab),
+            })
+            .collect()
+    }
+
     /// The workbook-level defined names.
     #[getter]
     fn defined_names(&self) -> Vec<XlsxDefinedName> {
@@ -7550,13 +7610,47 @@ impl XlsxStructure {
         self.inner.number_format_omitted
     }
 
-    /// Structural equality (all nine fields).
+    /// Structural equality (all ten fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
 
     fn __repr__(&self) -> String {
         xlsx_structure_repr(&self.inner)
+    }
+}
+
+/// One declared workbook tab: its declared name and resolved kind.
+#[pyclass(module = "_tors_documents")]
+pub struct XlsxTab {
+    inner: Arc<SharedXlsxTab>,
+}
+
+#[pymethods]
+impl XlsxTab {
+    /// The tab's declared name, capped at `max_cell_chars`.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// `"worksheet" | "macro" | "chart" | "dialog" | "unreadable" |
+    /// "unknown"`: the raw sheet kind; `"unreadable"` when the declared name
+    /// matched `unreadable_sheets`; `"unknown"` when neither resolved
+    /// unambiguously (including mixed duplicate outcomes or reports omitted
+    /// past the upstream cap).
+    #[getter]
+    fn kind(&self) -> &str {
+        self.inner.kind
+    }
+
+    /// Structural equality (both fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        xlsx_tab_repr(&self.inner)
     }
 }
 
@@ -9686,15 +9780,24 @@ pub fn html_links(
 /// the bounded central-directory region and the small package metadata parts.
 /// Both lanes answer from content alone, so `sniff(path=...)` and
 /// `sniff(data=...)` agree on the same bytes within the 64 KiB HTML window.
-/// A package whose central directory exceeds the path lane's bounded seek
-/// window answers `None` there, while an in-memory call can still walk it.
+/// A package whose central directory region exceeds the `path=` lane's 17 MiB
+/// bounded seek window answers `None` there, while an in-memory call can still
+/// walk a valid directory that large. In-memory calls are not exempt from the
+/// request-local directory-walk bounds, which are independent of
+/// `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct `(base, delta)`
+/// directory states, signature-index tables of 262,144 central-directory
+/// offsets and 65,536 ZIP64 matches, and a bounded cumulative
+/// central-directory record walk. Crossing them fails closed: typed surfaces
+/// raise `ValueError`, and `sniff` returns `None` on both the `data=` and
+/// `path=` lanes.
 ///
 /// `None` is not an error: it covers unrecognized content (unstructured
 /// prose, single-column text needing an extension or `format=`, a declined
 /// shape such as JSON-lines, or not a document at all), ZIP packages whose
-/// metadata exceeds the sniff caps, and OLE containers rejected by the
-/// pre-open directory guard. A `path` that cannot be opened raises the same
-/// `OSError` the read surfaces raise.
+/// metadata exceeds the sniff caps or whose directory walk crosses those
+/// request-local bounds, and OLE containers rejected by the pre-open
+/// directory guard. A `path` that cannot be opened raises the same `OSError`
+/// the read surfaces raise.
 ///
 /// Cost: `sniff` inspects ZIP packages via a bounded metadata-only preflight
 /// (reading the central directory and capped package metadata streams
@@ -9703,7 +9806,11 @@ pub fn html_links(
 /// before opening the container (for an OLE container anydoc cannot name,
 /// the `.msg` check then inspects the root `__properties_version1.0`
 /// directory entry under that same guard), and limits the CSV delimiter
-/// heuristic to the first 64 KiB UTF-8 prefix. It is a single short,
+/// heuristic to the first 64 KiB UTF-8 prefix. Its ZIP directory walk is
+/// bounded independently of `ZipAuditLimits` and `max_bytes=` by the 4,096
+/// directory-state memo, the 262,144-entry central-directory offset table,
+/// the 65,536-entry ZIP64 match table, and the cumulative record-walk
+/// budget; crossing any of them answers `None`. It is a single short,
 /// bounded native pass rather than a full document parse. (A `max_bytes`
 /// knob for `sniff` alone is deliberately out of scope: the convert lane's
 /// ceiling is the convert lane's.)
@@ -9773,7 +9880,14 @@ fn sniff_source(source: Source<'_>) -> Result<Option<&'static str>, DocumentErro
 /// The answer fails closed: a corrupt, truncated, over-cap, encrypted-
 /// uninspectable, or otherwise unreadable ZIP or OLE2 container raises
 /// `ValueError`, never `False`, so a damaged package can never be read as a
-/// clean one. Positive evidence is evaluated first and short-circuits, so a
+/// clean one. The ZIP directory walk also carries request-local bounds
+/// independent of `ZipAuditLimits` and `max_bytes=`: at most 4,096 distinct
+/// `(base, delta)` directory states, signature-index tables of 262,144
+/// central-directory offsets and 65,536 ZIP64 matches, and a cumulative
+/// central-directory record-walk budget. Crossing them fails closed: typed
+/// surfaces raise `ValueError` unless positive macro evidence decides the
+/// answer first, and `sniff` returns `None` on both the `data=` and `path=`
+/// lanes. Positive evidence is evaluated first and short-circuits, so a
 /// container that declares its macro part cannot hide it behind damaged or
 /// encrypted auxiliary bytes. Inspection is non-recursive: embedded documents
 /// and attachments (such as an OOXML package inside an `.msg` attachment
@@ -9782,13 +9896,21 @@ fn sniff_source(source: Source<'_>) -> Result<Option<&'static str>, DocumentErro
 /// refused with `ValueError` before `open(2)`.
 ///
 /// Cost: one bounded pass over the container's metadata. A ZIP package's
-/// 1 MiB tail window and, past it, its bounded central-directory region and
-/// small metadata parts are read; an OLE2 container's directory and the
-/// specific streams and records the evidence lives in are accessed by seek.
-/// No large part, slide, worksheet, or presentation stream is materialized,
-/// so a 500 MiB file costs metadata-sized reads. GIL model: the argument
-/// marshal under the GIL, the regular-file gate and whole inspection under
-/// `py.detach`.
+/// 1 MiB tail window and, past it, its bounded central-directory region
+/// (17 MiB total: 16 MiB of directory records plus the 1 MiB tail, and
+/// 100,000 entries) and small metadata parts are read. The request-local
+/// directory-walk bounds (at most 4,096 distinct `(base, delta)` directory
+/// states, signature-index tables of 262,144 central-directory offsets and
+/// 65,536 ZIP64 matches, and a cumulative central-directory record-walk
+/// budget) apply independently of `ZipAuditLimits` and `max_bytes=`;
+/// crossing them fails closed with `ValueError` rather than `False` unless
+/// positive macro evidence decides the answer first, while `sniff` returns
+/// `None` on both input lanes. An OLE2 container's directory
+/// and the specific streams and records the evidence lives in are accessed
+/// by seek. No large part, slide, worksheet, or presentation stream is
+/// materialized, so a 500 MiB file costs metadata-sized reads. GIL model:
+/// the argument marshal under the GIL, the regular-file gate and whole
+/// inspection under `py.detach`.
 #[pyfunction]
 #[pyo3(signature = (path=None, *, data=None))]
 pub fn has_macros(
@@ -10729,21 +10851,6 @@ fn over_ceiling_refusal(max_bytes: Option<usize>, ceiling: usize) -> InputError 
         )
     };
     InputError::Refused(format!("the document {detail}"))
-}
-
-/// One size for a ceiling refusal, legible at every scale: the core's
-/// own `render_size` spelling (src/documents_impl.rs), mirrored here so
-/// the binding's pre-read refusal and the core's post-read refusal
-/// render identically (MiB where that rounding stays honest, raw bytes
-/// below it; a 52 KiB refusal must not round to "0.0 MiB vs 0.0 MiB",
-/// two sizes neither readable).
-fn render_size(size: usize) -> String {
-    let mib = size as f64 / (1024.0 * 1024.0);
-    if mib < 0.1 {
-        format!("{size} bytes")
-    } else {
-        format!("{mib:.1} MiB")
-    }
 }
 
 /// The stat kind of an irregular input, for the refusal message: the
@@ -12201,7 +12308,14 @@ impl PdfDocument {
         let pages = parse_pages(pages)?;
         let max_pages = parse_max_pages(max_pages)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_layout_with_analysis(pages.as_deref(), "pdf", max_pages)
+            handle
+                .page_layout_with_analysis(pages.as_deref(), "pdf", max_pages)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|inner| Arc::new(SharedPageLayout::from(inner)))
+                        .collect::<Vec<_>>()
+                })
         })?;
         Ok(entries
             .into_iter()
@@ -12219,7 +12333,12 @@ impl PdfDocument {
         let handle = self.handle()?;
         let pages = parse_pages(pages)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_tables(pages.as_deref(), "pdf")
+            handle.page_tables(pages.as_deref(), "pdf").map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|inner| Arc::new(SharedPageTables::from(inner)))
+                    .collect::<Vec<_>>()
+            })
         })?;
         Ok(entries
             .into_iter()
@@ -12266,7 +12385,14 @@ impl PdfDocument {
         let handle = self.handle()?;
         let pages = parse_pages(pages)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_text_chars(pages.as_deref(), "pdf")
+            handle
+                .page_text_chars(pages.as_deref(), "pdf")
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|inner| Arc::new(SharedPageCharsData::from(inner)))
+                        .collect::<Vec<_>>()
+                })
         })?;
         Ok(entries
             .into_iter()
@@ -12337,6 +12463,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OdfLink>()?;
     m.add_class::<OdfImage>()?;
     m.add_class::<XlsxStructure>()?;
+    m.add_class::<XlsxTab>()?;
     m.add_class::<XlsxSheet>()?;
     m.add_class::<XlsxCell>()?;
     m.add_class::<XlsxDefinedName>()?;

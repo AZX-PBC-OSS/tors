@@ -38,7 +38,7 @@ from hypothesis import strategies as st
 
 import tors
 import tors.aio
-from loop_harness import assert_bounded
+from loop_harness import assert_bounded, run_in_fresh_interpreter
 from reference import (
     _WHITESPACE,
     CROSS_UCD_CASEFOLD_PAIRS,
@@ -1180,6 +1180,34 @@ class TestDedupOracleDifferential:
             "groups": [[0, 1]],
         }, method
 
+    def test_matching_fold_diverges_from_tokenizer_on_final_sigma_and_nfd(self) -> None:
+        # Near-dup compares through the shared matching fold (per-character
+        # lowercase then NFC), while tf_idf and minhash_signature tokenize
+        # with contextual whole-token lowercase and no NFC. Final_Sigma and
+        # decomposed accents collapse in near-dup but stay distinct tokens
+        # in the tokenizer.
+        cases = [
+            ("ΑΣ", "Ασ", "ας", "ασ"),
+            ("café", "cafe\u0301", "café", "cafe\u0301"),
+        ]
+        for token_a, token_b, expected_a, expected_b in cases:
+            # Three-token texts keep the width-3 shingle set non-empty, so a
+            # fold regression changes the comparison instead of both sets
+            # being empty.
+            near_a, near_b = f"{token_a} x y", f"{token_b} x y"
+            assert tors.shingle_jaccard(near_a, near_b) == 1.0
+            assert tors.shingle_jaccard(near_a, near_b, width=1) == 1.0
+            assert tors.dedup_near_dup(
+                [near_a, near_b], threshold=1.0, method="shingle"
+            ) == {"kept": [0], "dropped": [1], "groups": [[0, 1]]}
+            assert [term for term, _ in tors.tf_idf([token_a])[0]] == [expected_a]
+            assert [term for term, _ in tors.tf_idf([token_b])[0]] == [expected_b]
+            assert tors.minhash_signature(
+                token_a, num_perm=1, shingle_size=1, seed=0
+            ) != tors.minhash_signature(
+                token_b, num_perm=1, shingle_size=1, seed=0
+            )
+
     @pytest.mark.parametrize("method", _METHODS)
     def test_adversarial_corpora_match_the_naive_reference_exactly(self, method: str) -> None:
         corpora = [
@@ -1580,20 +1608,6 @@ class TestBoundarySequenceWalk:
     answer exactly as before, and a subclass walk past the shared batch
     bound is a catchable ``ValueError``."""
 
-    @staticmethod
-    def _run_in_fresh_interpreter(source: str) -> str:
-        """Run a hostile-input case in a fresh interpreter: a regression to
-        ``PanicException`` there fails this cell instead of taking the
-        runner down."""
-        done = subprocess.run(
-            [sys.executable, "-c", "import tors\n" + source],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
     _LYING_SEQUENCES = (
         "from collections.abc import Sequence\n"
         "class LyingList(list):\n"
@@ -1608,7 +1622,7 @@ class TestBoundarySequenceWalk:
     def test_a_len_that_lies_huge_is_never_a_panic(self) -> None:
         # Both lying spellings yield the honest two-item dedup, so the walk
         # took its items from iteration and never from the reported size.
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             self._LYING_SEQUENCES
             + "expected = {'kept': [0], 'dropped': [1], 'groups': [[0, 1]]}\n"
             "assert tors.dedup_near_dup(LyingList(['alpha beta gamma'] * 2)) == expected\n"
@@ -1621,7 +1635,7 @@ class TestBoundarySequenceWalk:
         # An endless ``__iter__`` would otherwise hold the GIL growing the
         # handle vector forever; the cap refuses it with the batch walks'
         # generic ValueError (no cap value leaked).
-        out = self._run_in_fresh_interpreter(
+        out = run_in_fresh_interpreter(
             "from collections.abc import Sequence\n"
             "class Endless(Sequence):\n"
             "    def __len__(self): return 2**62\n"
@@ -1828,7 +1842,7 @@ class TestGilHeartbeat:
     def test_aio_dedup_near_dup_keeps_the_loop_responsive(self) -> None:
         corpus = [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(8_000)]
 
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         async def run() -> None:
             # The shared verdict machinery, not a bare ratio band: the pass
@@ -1837,7 +1851,7 @@ class TestGilHeartbeat:
             # (measured 2929ms of 3166ms here, once), which the machinery's
             # runqueue-wait account separates from a lost detach — the bare
             # band this replaced convicted that starvation as a regression.
-            await _assert_loop_stays_responsive(
+            await assert_loop_stays_responsive(
                 lambda: tors.aio.dedup_near_dup(corpus, threshold=0.9, method="simhash")
             )
 
@@ -1851,13 +1865,13 @@ class TestGilHeartbeat:
         text_a = ("the quarterly oil sample interval for field outages " * 32_000).strip()
         text_b = text_a.replace("quarterly", "QUARTERLY", 1)
 
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         async def run() -> None:
             # Same machinery port as the dedup cell above: the starvation
             # excuse is the point — a shingle pass is GIL-free, and a loaded
             # runner's scheduling of the heartbeat thread is not evidence.
-            await _assert_loop_stays_responsive(
+            await assert_loop_stays_responsive(
                 lambda: tors.aio.shingle_jaccard(text_a, text_b)
             )
 
@@ -1897,7 +1911,7 @@ class TestGilHeartbeat:
             # loaded CI runners, an 11ms gap against a 19ms wall on the dev
             # box, the process burning 2x the gap on the detached cores).
             # A saturated box cannot judge a loop-latency pin (the machinery
-            # says so itself: test_gil_release's control arbitration), and
+            # says so itself: loop_harness's control arbitration), and
             # no wall-ratio band separates starvation from a lost detach
             # here — a lost detach's longest stall (~the largest op's wall)
             # lands inside the starved band. The detach contract for these

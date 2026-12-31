@@ -252,11 +252,11 @@ class TestDedentParityWithStdlib:
 
     One cross-version divergence, probed and scoped (the b64 gate's
     discipline): CPython 3.14 changed ``textwrap.dedent`` to normalize
-    whitespace-only lines and compute margins with ``str.strip``'s
-    whitespace set (which includes the four control separators
-    ``\\x1c``-``\\x1f`` that Unicode's White_Space property excludes);
-    every earlier release used ``[ \\t]``-only margins and left separator
-    characters ordinary. tors ships one machine: the 3.14 rule, on every
+    whitespace-only lines using ``str.isspace``'s set (which includes the
+    four control separators ``\\x1c``-``\\x1f`` that Unicode's White_Space
+    property excludes). Margins remain ``[ \\t]``-only on both generations;
+    what changed is that separator-only lines no longer participate as
+    ordinary non-blank lines. tors ships one machine: the 3.14 rule, on every
     interpreter (the same one-behavior discipline as the b64 core). On
     interpreters with the old stdlib the differential below therefore
     excludes text containing any whitespace character of the changed
@@ -318,10 +318,10 @@ class TestDedentParityWithStdlib:
 class TestDedentPins:
     """tors's dedent machine pinned directly, on every interpreter
     regardless of the running stdlib's generation: the CPython 3.14
-    ``textwrap.dedent`` rule (whitespace-only lines normalize, margins
-    use ``str.strip``'s whitespace set including the ``\\x1c``-``\\x1f``
-    controls). See TestDedentParityWithStdlib's docstring for the stdlib
-    generations and the scoping decision."""
+    ``textwrap.dedent`` rule (whitespace-only lines normalize using
+    ``str.isspace``'s set including the ``\\x1c``-``\\x1f`` controls, while
+    margins remain ``[ \\t]``-only). See TestDedentParityWithStdlib's
+    docstring for the stdlib generations and the scoping decision."""
 
     def test_whitespace_only_single_line_normalizes_to_empty(self) -> None:
         # Every Python-isspace character alone: the 3.14 stdlib's own
@@ -329,7 +329,7 @@ class TestDedentPins:
         for ws in TestDedentParityWithStdlib._CHANGED_WHITESPACE:
             assert dedent(ws) == "", f"dedent({ws!r})"
 
-    def test_controls_join_the_margin_per_pythons_strip_set(self) -> None:
+    def test_controls_normalize_but_do_not_join_the_margin(self) -> None:
         # The line-normalization set is Python's isspace (includes the
         # \x1c-\x1f controls); the margin set is exactly [ \t] (measured
         # on the running 3.14 stdlib: every other whitespace char leaves a

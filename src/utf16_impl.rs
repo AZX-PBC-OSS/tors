@@ -121,6 +121,18 @@ fn resolve(raw: &[u8], byteorder: ByteOrder) -> (bool, usize, &'static str) {
     }
 }
 
+/// Worst-case UTF-8 capacity for a UTF-16 `body`: each 2-byte code unit
+/// emits at most 3 UTF-8 bytes as a BMP scalar, half a surrogate pair, or
+/// (in replace mode) one U+FFFD. A lone trailing byte can also emit one
+/// U+FFFD, so it counts as another group. Strict mode stops at its first
+/// error and never outputs more. Saturating arithmetic keeps the product
+/// overflow-free on 32-bit/wasm32 `usize`; reserving the bound up front
+/// keeps a whole decode in one allocation.
+fn utf8_capacity(body: &[u8]) -> usize {
+    let len = body.len();
+    (len / 2 + len % 2).saturating_mul(3)
+}
+
 fn read_unit(bytes: &[u8], little_endian: bool) -> u16 {
     let pair = [bytes[0], bytes[1]];
     if little_endian {
@@ -227,7 +239,7 @@ pub fn decode_strict(
 ) -> Result<(String, &'static str), (DecodeError, &'static str)> {
     let (little_endian, bom_len, encoding) = resolve(raw, byteorder);
     let body = &raw[bom_len..];
-    let mut out = String::with_capacity(body.len() / 2);
+    let mut out = String::with_capacity(utf8_capacity(body));
     let mut error = None;
     walk(body, little_endian, bom_len, |event| match event {
         Event::Char(c) => {
@@ -252,7 +264,7 @@ pub fn decode_strict(
 pub fn decode_replace(raw: &[u8], byteorder: ByteOrder) -> (String, &'static str) {
     let (little_endian, bom_len, encoding) = resolve(raw, byteorder);
     let body = &raw[bom_len..];
-    let mut out = String::with_capacity(body.len() / 2);
+    let mut out = String::with_capacity(utf8_capacity(body));
     walk(body, little_endian, bom_len, |event| {
         match event {
             Event::Char(c) => out.push(c),

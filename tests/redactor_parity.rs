@@ -572,6 +572,19 @@ fn parity_spans(spans: &[SpanInfo]) -> Vec<(usize, usize, String, String)> {
         .collect()
 }
 
+fn parity_char_slice(text: &str, start: usize, end: usize) -> String {
+    text.chars().skip(start).take(end - start).collect()
+}
+
+fn parity_expected_slices(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .expect("a slice list")
+        .iter()
+        .map(|slice| slice.as_str().expect("a slice string").to_owned())
+        .collect()
+}
+
 /// A case's expected label list, the shape every surface's classification
 /// answers with.
 fn parity_labels(value: &Value) -> Vec<String> {
@@ -654,11 +667,13 @@ const PARITY_CASE_KEYS: &[&str] = &[
     "scrub",
     "contains",
     "spans",
+    "span_slices",
     "labels",
     "report_counts",
     "scrub_folded",
     "contains_folded",
     "spans_folded",
+    "spans_folded_slices",
     "labels_folded",
     "runtime_error",
     "report_error",
@@ -666,7 +681,12 @@ const PARITY_CASE_KEYS: &[&str] = &[
 
 const PARITY_REFUSAL_KEYS: &[&str] = &["name", "rules", "refusal_code"];
 
-const PARITY_FOLDED_DEPENDENT_KEYS: &[&str] = &["contains_folded", "spans_folded", "labels_folded"];
+const PARITY_FOLDED_DEPENDENT_KEYS: &[&str] = &[
+    "contains_folded",
+    "spans_folded",
+    "spans_folded_slices",
+    "labels_folded",
+];
 
 fn validate_parity_matrix_schema(matrix: &Value) -> ParseResult<()> {
     let top = matrix
@@ -733,6 +753,31 @@ fn validate_parity_matrix_schema(matrix: &Value) -> ParseResult<()> {
         if obj.contains_key("report_counts") && !obj.contains_key("spans") {
             return Err(format!(
                 "parity case {name:?} has orphaned key \"report_counts\" without \"spans\""
+            ));
+        }
+        if obj.contains_key("span_slices") && !obj.contains_key("spans") {
+            return Err(format!(
+                "parity case {name:?} has orphaned key \"span_slices\" without \"spans\""
+            ));
+        }
+        if obj.contains_key("spans_folded_slices") && !obj.contains_key("spans_folded") {
+            return Err(format!(
+                "parity case {name:?} has orphaned key \"spans_folded_slices\" without \"spans_folded\""
+            ));
+        }
+        if let (Some(slices), Some(spans)) = (obj.get("span_slices"), obj.get("spans"))
+            && slices.as_array().map(Vec::len) != spans.as_array().map(Vec::len)
+        {
+            return Err(format!(
+                "parity case {name:?} span_slices length differs from spans"
+            ));
+        }
+        if let (Some(slices), Some(spans)) =
+            (obj.get("spans_folded_slices"), obj.get("spans_folded"))
+            && slices.as_array().map(Vec::len) != spans.as_array().map(Vec::len)
+        {
+            return Err(format!(
+                "parity case {name:?} spans_folded_slices length differs from spans_folded"
             ));
         }
     }
@@ -885,11 +930,23 @@ fn rules_match_the_cross_surface_parity_matrix() {
         }
         let expected_spans = case.get("spans").map(parity_expected_spans);
         if let Some(expected_spans) = &expected_spans {
+            let found = redactor.find_spans(text, true).expect("the scan runs");
             assert_eq!(
-                parity_spans(&redactor.find_spans(text, true).expect("the scan runs")),
+                parity_spans(&found),
                 *expected_spans,
                 "parity case {name}: find_spans"
             );
+            if let Some(slices) = case.get("span_slices") {
+                let expected_slices = parity_expected_slices(slices);
+                let actual_slices: Vec<String> = found
+                    .iter()
+                    .map(|span| parity_char_slice(text, span.start, span.end))
+                    .collect();
+                assert_eq!(
+                    actual_slices, expected_slices,
+                    "parity case {name}: span slices"
+                );
+            }
         }
         if let Some(labels) = case.get("labels") {
             assert_eq!(
@@ -909,6 +966,18 @@ fn rules_match_the_cross_surface_parity_matrix() {
                 *expected_spans,
                 "parity case {name}: report spans"
             );
+            if let Some(slices) = case.get("span_slices") {
+                let expected_slices = parity_expected_slices(slices);
+                let actual_slices: Vec<String> = report
+                    .spans
+                    .iter()
+                    .map(|span| parity_char_slice(text, span.start, span.end))
+                    .collect();
+                assert_eq!(
+                    actual_slices, expected_slices,
+                    "parity case {name}: report span slices"
+                );
+            }
             let reported: BTreeMap<&str, usize> = report
                 .counts
                 .iter()
@@ -944,15 +1013,25 @@ fn rules_match_the_cross_surface_parity_matrix() {
                     .expect("a contains_folded flag"),
                 "parity case {name}: contains_folded"
             );
+            let folded_found = redactor
+                .find_spans_folded(text, mode, fullstop, None, true)
+                .expect("the scan runs");
             assert_eq!(
-                parity_spans(
-                    &redactor
-                        .find_spans_folded(text, mode, fullstop, None, true)
-                        .expect("the scan runs"),
-                ),
+                parity_spans(&folded_found),
                 parity_expected_spans(&case["spans_folded"]),
                 "parity case {name}: find_spans_folded"
             );
+            if let Some(slices) = case.get("spans_folded_slices") {
+                let expected_slices = parity_expected_slices(slices);
+                let actual_slices: Vec<String> = folded_found
+                    .iter()
+                    .map(|span| parity_char_slice(text, span.start, span.end))
+                    .collect();
+                assert_eq!(
+                    actual_slices, expected_slices,
+                    "parity case {name}: find_spans_folded slices"
+                );
+            }
             if let Some(labels) = case.get("labels_folded") {
                 assert_eq!(
                     redactor

@@ -18,7 +18,7 @@ regression dirties every sample, so it still fails). This file uses no
 async pytest plugin (tors has none and needs none): each test owns its loop via
 ``asyncio.run``.
 
-The 2026-10 runner-saturation flake, and the verdict that retired its
+The runner-saturation flake, and the verdict that retired its
 deschedule class: on diffs with zero code change (a deny.toml comment, a
 workflow YAML), the loop-responsiveness cells failed at 99-100% blocked in
 EVERY sample -- twice in one day, always green on re-run -- when the CI
@@ -32,33 +32,51 @@ worst gap against the operation's own wall -- the noise-headroom device the
 doctrine ranks as the contract) missed only the absolute ceiling, a wall pin,
 and an advisory wall pin does not fail a diff with no code change -- under
 saturation the by-design GIL-held marshalling band stretches to several times
-its quiet-box wall with the ratio at 1-2% (``_excuse_wall_pins``). Tier 2:
-the ratio-missed windows consult the loop thread's own scheduler account
-(``_gap_was_starved``): a window the heartbeat thread spent
+its quiet-box wall with the ratio at 1-2% (``_excuse_wall_pins`` in
+tests/loop_harness.py). Tier 2: the ratio-missed windows consult the loop
+thread's own scheduler account (``gap_was_starved``): a window the
+heartbeat thread spent
 runnable-but-unrun (its runqueue wait grows with the gap) is the runner's
 starvation -- whatever the worker burned, the wakeup tail reaches every
 thread -- and is excused with a printed record (the timing lane's ``-rP``
 surfaces it in CI); a window the thread spent futex-blocked on the GIL
 convicts only when the process-CPU account agrees (the worker burned while
-the loop starved -- the regression, still failed loudly). Tier 3 (the
+the loop starved -- the regression, still failed loudly). On kernels
+without the runqueue account (macOS) the process-CPU account alone cannot
+separate a hold from the runner giving the process's share to the worker
+while the loop thread waits to be scheduled, so a ratio-budget window
+measured while the box left the process under ``SATURATED_CPU_SHARE`` of a
+core is judged the runner's CPU starvation too, whatever the gap/wall ratio
+(a starved loop thread can miss every tick across the whole wall). Tier 3 (the
 advisory-band cells: no ratio budget, or one at/above the by-design
-GIL-held share, ``_ADVISORY_RATIO_BUDGET``): the surviving GIL-signature
+GIL-held share, ``ADVISORY_RATIO_BUDGET``): the surviving GIL-signature
 windows are gated on MAGNITUDE against the cell's own by-design band
-(``_strikes_within_band``) -- the advisory excuse is for the BAND stretching
+(``_strikes_within_band`` in tests/loop_harness.py) -- the advisory excuse is
+for the BAND stretching
 under load, so a strike past the bound raises even in an advisory cell: a
 lost detach is a whole-wall hold, a multiple of the band no environment has
 ever produced (the lost-detach case: 437-477ms blocked on ``chunk_text``,
-~40x its 10-13ms band, ratio 1.00 in every sample). Tier 4 (every other
-budget): the surviving GIL-signature windows are judged RELATIVE to an
-idle-loop control sampled in the same run (``_excusable_under_control``) --
-only a box whose idle loop holds the ping floor can convict. Everything is
+~40x its 10-13ms band, ratio 1.00 in every sample). For ratio-budget cells
+the gap bound is load-scaled unconditionally by ``1 / share`` whenever the
+process CPU share is positive and under ``SATURATED_CPU_SHARE`` (the wall
+stretch a starved share explains), while the ratio axis stays fixed; when
+every strike saw that CPU starvation inside the load-scaled gap band even a
+ratio-failing window consults the idle-loop control before the magnitude
+gate convicts, and a control that cannot beat the smallest strike excuses
+the saturated-runner wall. Ceiling-only cells keep the absolute wall gate
+unscaled unconditionally and never take that control exception. Tier 4
+(every other budget): the surviving GIL-signature windows are judged
+RELATIVE to an idle-loop control sampled in the same run
+(``_excusable_under_control`` in tests/loop_harness.py) -- only a box whose
+idle loop holds the ping
+floor can convict. Everything is
 rate-normalized against the process's own share and the thread's own
 runqueue, so it holds under load: the accounts move only when the load
 itself, not the code under test, is the cause.
 
 Scoped claim, stated precisely (the contention residual): what the verdicts
 RETIRE is the deschedule class -- the whole-process freeze and the
-wakeup-tail starvation the 2026-10 flake was. What they do NOT retire is
+wakeup-tail starvation the flake was. What they do NOT retire is
 the CONTENTION class: per-handoff GIL contention under ambient load (a
 worker re-acquiring the GIL per unit of work -- the ``find_patterns_iter``
 dense-drain cell's per-``__next__`` handoffs are the pinned shape) reads
@@ -456,7 +474,8 @@ for the first time: ``chunk_text``, ``chunk_by_words`` (+
 ``_iter``), ``chunk_by_sentences``, ``chunk_by_paragraphs`` (+
 ``_iter``), ``chunk_by_lines`` (+ ``_iter``), and ``chunk_hierarchical``
 with both the default hierarchy and the line-first ``["\n", None]``
-splice, all at 12 MiB of the new ``chatlog`` corpus; the lazy levels and
+splice, at 32 MiB for ``chunk_text`` and 12 MiB for the other members of
+the new ``chatlog`` corpus; the lazy levels and
 the certificate scanners moved several members' walls (the
 paragraph/line scans ~3x faster, the default hierarchy ~2x), so the
   bands below are the current tree's: 3 samples per member (the
@@ -472,8 +491,9 @@ end-of-call marshalling alignment):
   ``reference`` corpus.
 - Per-member parameters sized for piece-count-heavy outputs where the
   O(chunks) marshalling is real but well under the plain-``Vec`` list class's
-  3.67M-span scale: 37k-370k pieces (chunk_text 64,278 at
-  ``max_chars=200``; chunk_by_words 129,528 at 20 words/chunk;
+  3.67M-span scale: 37k-370k pieces at 12 MiB (chunk_text 64,278 at
+  ``max_chars=200`` before its green fixture moved to 32 MiB;
+  chunk_by_words 129,528 at 20 words/chunk;
   chunk_by_sentences 44,410 at 5; chunk_by_paragraphs 37,008 at 1;
   chunk_by_lines 37,008 at 5; chunk_hierarchical 111,024 default at
   ``max_chars=200`` / 370,080 line-first at ``max_chars=40``). The
@@ -491,10 +511,10 @@ end-of-call marshalling alignment):
   ``_iter`` drains, single-pass newline scans behind the sliding ASCII
   certificate) wall at ~3.4-5.5ms (under the ping floor), where any
   ratio is the documented sub-ping artifact (measured 2.0-3.2), and the
-  heavy members' ~164-410ms walls are dominated by their detached
+  heavy members' ~164-683ms walls are dominated by their detached
   cores, so a detach regression holds the whole wall and blows the
   100ms ceiling in every sample. The pin is the magnitude-gated verdict
-  (``_excuse_band_or_raise`` with the per-member bands, the chunking
+  (``_excuse_band_or_raise`` in tests/loop_harness.py with the per-member bands, the chunking
   family cell's docstring carries the derivation): a lost detach sits
   at/above 4x the member's own blocked-ms band and raises even in these
   advisory cells -- a held ``chunk_text`` pass (ratio 1.00, ~40x the
@@ -502,7 +522,8 @@ end-of-call marshalling alignment):
   the red-side cell below proves the measurement mechanically for five
   heavy members run inline on the loop (ratio ~1.00, over the ceiling
   in every sample). Measured worst gaps:
-  chunk_text 10.2-13.1ms of 395-451ms (0.02-0.03); chunk_by_words
+  chunk_text's 32 MiB fixture stays below the 100ms ceiling while its
+  inline twin holds for 534-683ms; chunk_by_words
   10.4-19.4ms of 170-175ms (0.06-0.11); chunk_by_words_iter
   10.6-11.9ms of 164-168ms (0.06-0.07); chunk_by_sentences 10.3-10.7ms
   of 187-190ms (0.05-0.06); chunk_by_paragraphs 10.1-11.0ms of
@@ -567,7 +588,6 @@ import contextlib
 import difflib
 import gc
 import hashlib
-import itertools
 import json
 import random
 import string
@@ -575,12 +595,18 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 
 import tors
 import tors.aio
+from loop_harness import DEFAULT_CEILING_S as _ABS_CEILING_S
+from loop_harness import DEFAULT_RATIO_BUDGET as _RATIO_BUDGET
+from loop_harness import DEFAULT_SAMPLES as _SAMPLES
+from loop_harness import assert_loop_stays_responsive as _assert_loop_stays_responsive
+from loop_harness import budget_misses as _budget_misses
+from loop_harness import gap_and_wall_during as _gap_and_wall_during
 from reference import (
     SEARCH_DENSE_PATTERNS,
     SEARCH_SPARSE_PATTERNS,
@@ -613,11 +639,6 @@ from reference import (
 # bare ``pytest`` (and ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
 
-_PING_S = 0.01
-_RATIO_BUDGET = 0.30
-_ABS_CEILING_S = 0.100
-_SAMPLES = 3
-
 _MIB = 1024 * 1024
 
 # b64_encode_bytes's own ratio budget; see the module docstring's b64
@@ -636,7 +657,8 @@ _B64_RATIO_BUDGET = 0.80
 # gap axis; max(0.80, 1.15 x ratio top) = 0.80 binding on the ratio axis
 # at 32/96 MiB (the 12 MiB leg is ceiling-only, gap-axis only). A
 # GIL-signature strike at/above the bound raises even in these advisory
-# cells; the observed bands sit far under it.
+# cells unless the shared CPU-starvation control exception applies on a
+# ratio leg; the observed bands sit far under it.
 _B64_BAND_GAP_TOP_S = {
     12 * _MIB: 0.0112,
     32 * _MIB: 0.0293,
@@ -675,10 +697,11 @@ _RANK_FUSE_RATIO_BUDGET = 0.80
 # (~0.74 x its 85-230ms walls) as the band top, ratios 0.52-0.74 at the
 # worst windows. The gate's bound: 4x the cell's band top on the gap axis
 # AND max(0.80, 1.15 x 0.74) = 0.851 on the ratio axis; a GIL-signature
-# strike at/above either raises even in these advisory cells -- the
-# hash-expensive-id caveat's 0.98-1.00 ratio shape (the walk grown
-# interpreter-bound) convicts on the ratio axis exactly as a lost detach
-# would, by design of the bound.
+# strike at/above either raises even in these advisory cells unless the
+# shared CPU-starvation control exception applies -- the hash-expensive-id
+# caveat's 0.98-1.00 ratio shape (the walk grown interpreter-bound) convicts
+# on the ratio axis exactly as a lost detach would, by design of the bound,
+# when the box is not CPU-starved with a losing control.
 _RANK_BAND_GAP_TOP_S = 0.0284
 _SCORE_FUSE_BAND_GAP_TOP_S = 0.170
 _FUSION_BAND_RATIO_TOP = 0.74
@@ -733,9 +756,10 @@ _CONTENT_HASH_RATIO_BUDGET = 0.80
 # worst gaps 23.3-32.2ms, ratios 0.45-0.60 over the two load windows. The
 # gate's bound: 4 x 32.2ms = 129ms of gap AND max(0.80, 1.15 x 0.60) = 0.80
 # of ratio (0.80 binding); a GIL-signature strike at/above either raises
-# even in this advisory cell -- a lost walk (the detach removed from the
-# emission pass) holds the whole ~42-60ms wall at ratio ~1.0 and convicts
-# on the ratio axis.
+# even in this advisory cell unless the shared CPU-starvation control
+# exception applies -- a lost walk (the detach removed from the emission
+# pass) holds the whole ~42-60ms wall at ratio ~1.0 and convicts on the
+# ratio axis.
 _CONTENT_HASH_BAND_GAP_TOP_S = 0.0322
 _CONTENT_HASH_BAND_RATIO_TOP = 0.60
 
@@ -766,7 +790,8 @@ _LSH_RATIO_BUDGET = 0.75
 # ``_strikes_within_band``): the by-design walk + marshalling band --
 # worst gaps 32-53ms, ratios 0.47-0.61. The gate's bound: 4 x 53ms = 212ms
 # of gap AND max(0.75, 1.15 x 0.61) = 0.75 of ratio (0.75 binding); a
-# GIL-signature strike at/above either raises even in this advisory cell.
+# GIL-signature strike at/above either raises even in this advisory cell
+# unless the shared CPU-starvation control exception applies.
 _LSH_BAND_GAP_TOP_S = 0.053
 _LSH_BAND_RATIO_TOP = 0.61
 
@@ -841,8 +866,8 @@ def _chunk_family_calls(corpus: str) -> dict[str, Callable[[], object]]:
 
 # The family's marshalling-heaviest members (the ones whose end-of-call
 # O(pieces) 2-tuple construction is a real residue over the 10ms ping floor
-# (the residue gradient's upper steps: chunk_text at 64,278 pieces,
-# chunk_by_words at 129,528, both chunk_hierarchical legs at 111,024 /
+# (the residue gradient's upper steps: chunk_text at its 32 MiB fixture,
+# chunk_by_words at 129,528 pieces, both chunk_hierarchical legs at 111,024 /
 # 370,080) take a 6-sample window in the family cell below: whether a
 # sample's worst gap captures that residue depends on tick alignment
 # against the end-of-call marshalling window, so a 3-sample window can
@@ -861,7 +886,7 @@ _FAMILY_MARSHALLING_HEAVY = frozenset(
 # the marshalling-heaviest at 41.8ms for 370,080 pieces). The gate's bound
 # is 4x the member's band top (52.4ms for ``chunk_text`` up to 167ms for
 # the line-first leg), and every member's held wall sits at/above it:
-# chunk_text 395-451ms held, chunk_by_words 170-175ms vs 77.6ms,
+# chunk_text 534-683ms held at 32 MiB, chunk_by_words 170-175ms vs 77.6ms,
 # chunk_by_sentences 187-190ms vs 42.8ms, the default hierarchy 194-204ms
 # vs 61.2ms, line-first 400-409ms vs 167.2ms -- a lost detach raises
 # through the gate at every member, which is the family's detach pin (the
@@ -879,630 +904,6 @@ _FAMILY_BAND_GAP_TOP_S: dict[str, float] = {
     "chunk_hierarchical_default": 0.0153,
     "chunk_hierarchical_line_first": 0.0418,
 }
-
-
-async def _gap_and_wall_during(
-    op: Callable[[], Awaitable[object]],
-) -> tuple[float, float, float, float, float]:
-    """Run ``op`` concurrently with a heartbeat; return ``(worst_tick_gap, op_wall,
-    worst_gap_cpu, cpu_share, worst_gap_wait)``.
-
-    The leading ``sleep(0)`` guarantees the heartbeat's first tick lands before the
-    operation starts, so a fully blocking operation shows its whole duration as the worst
-    gap. The wall ends the moment ``op`` returns, inside the ``try``, before the
-    ``finally`` joins the heartbeat, so it is the operation's wall, not the operation
-    plus up to one 10ms heartbeat-drain ping (capturing it after the join deflated every
-    measured ratio by up to ~9% at 12 MiB).
-
-    The third element is the tick-less window's process-CPU account: every tick records
-    ``time.process_time()`` alongside its monotonic stamp, and the worst gap reports how
-    much CPU the process burned across exactly that window. The fourth is the process's
-    own CPU share over the whole operation (CPU seconds per wall second). The fifth is
-    the heartbeat thread's OWN runqueue wait across exactly that window (the kernel's
-    per-thread schedstat account, -1.0 when the kernel does not expose it): together
-    with the CPU account they are the load discriminator the verdict cells lean on (see
-    ``_gap_was_starved``) -- a gap the GIL created leaves the heartbeat thread
-    futex-blocked while the worker burns the process's own share of the machine, while
-    a gap the runner's starvation created leaves the thread runnable-but-unrun (the
-    runqueue wait grows with the gap), heartbeat and worker descheduled or the worker
-    hogging the process's scheduled time with the loop's thread losing every wakeup."""
-    ticks: list[tuple[float, float, float]] = []
-    stop = asyncio.Event()
-
-    async def _heartbeat() -> None:
-        while True:
-            ticks.append((time.monotonic(), time.process_time(), _runqueue_wait_s()))
-            if stop.is_set():
-                return
-            await asyncio.sleep(_PING_S)
-
-    heartbeat = asyncio.create_task(_heartbeat())
-    await asyncio.sleep(0)
-    started = time.monotonic()
-    cpu_started = time.process_time()
-    try:
-        await op()
-        end = time.monotonic()
-    finally:
-        stop.set()
-        await heartbeat
-    wall = end - started
-    cpu_share = (time.process_time() - cpu_started) / wall if wall else 0.0
-    worst_gap = 0.0
-    worst_gap_cpu = 0.0
-    worst_gap_wait = -1.0
-    for (tick_a, cpu_a, wait_a), (tick_b, cpu_b, wait_b) in itertools.pairwise(ticks):
-        if tick_b - tick_a > worst_gap:
-            worst_gap = tick_b - tick_a
-            worst_gap_cpu = cpu_b - cpu_a
-            worst_gap_wait = -1.0 if wait_a < 0 or wait_b < 0 else wait_b - wait_a
-    return worst_gap, wall, worst_gap_cpu, cpu_share, worst_gap_wait
-
-
-def _runqueue_wait_s() -> float:
-    """The CURRENT thread's cumulative runqueue wait (schedstat field 2, ns,
-    on every kernel this suite runs on), or ``-1.0`` when the kernel does
-    not expose the account (the verdicts then fall back to the process-CPU
-    rule). Read on the heartbeat thread each tick: the per-thread scheduler
-    account that discriminates the two ways a tick-less window happens -- a
-    window the loop thread spent RUNNABLE-but-unrun (the wait grows with
-    the gap) is the runner's starvation; a window it spent futex-blocked on
-    the GIL (the wait stays ~none while the gap grows) is only producible
-    by a GIL hold."""
-    try:
-        with open(f"/proc/self/task/{threading.get_native_id()}/schedstat", "rb") as stat:
-            return int(stat.read().split()[1]) / 1e9
-    except (OSError, IndexError, ValueError):
-        return -1.0
-
-
-# The starvation threshold (a share of the window the loop thread spent
-# runnable-but-unrun, so it is load-independent): a tick-less window is
-# attributed to runner starvation rather than to a GIL hold when the
-# heartbeat thread's runqueue wait covers at least this fraction of the
-# window. The two signatures are far apart and bimodal, so the threshold is
-# not fine-tuned: a GIL-held window leaves the thread futex-blocked
-# (runqueue wait ~none -- it was scheduled and could not run), while a
-# starved window leaves it runnable in the runqueue (the wait IS the gap,
-# minus its own slice of cpu).
-_STARVED_RUNQUEUE_SHARE = 0.25
-
-
-# The process-CPU fallback's starvation threshold (a share of the process's
-# OWN CPU rate, so it is load-independent).
-_STARVED_CPU_SHARE = 0.5
-
-
-# The absolute floor under which the process-CPU account is read as "no
-# burn" regardless of the rate math (asyncio's own overhead per sample is
-# tens of µs; real held-GIL marshalling windows are multi-ms).
-_CPU_ACCOUNT_FLOOR_S = 0.002
-
-
-# The advisory-band boundary (the plain-``Vec`` list class): budgets at or
-# above this share sit AT the by-design GIL-held marshalling's share of the wall
-# (the dense-search 0.90, the rank family's 0.80) --
-# the pinned band is a WALL pin over a window the GIL holds by design, and
-# only the magnitude gate below separates its load-stretched wall from a
-# lost detach. Budgets below it (the suite's 0.30 default) sit far under the
-# by-design share, so a miss there is only the detach or a marshalling
-# explosion -- convicted.
-_ADVISORY_RATIO_BUDGET = 0.75
-
-# The advisory-band excuse's magnitude gate (the lost-detach case:
-# the unconditional excuse passed a fully-lost detach on
-# ``chunk_text`` -- 437-477ms blocked, ratio 1.00, every sample, ~40x the
-# cell's by-design 10-13ms band). The excuse's story is the BAND stretching
-# under load, so it now covers only strikes CONSISTENT with the cell's own
-# by-design band, on two measurable axes:
-#
-# - gap magnitude: a strike's worst gap must stay under
-#   ``_BAND_STRETCH_MULTIPLE`` x the cell's by-design blocked-ms band top
-#   (the pre-PR green runs' typical worst gap for that cell, documented in
-#   each cell's docstring). The observed GIL-signature stretch of a band is
-#   ~1.3x (the dense marshalling, 165 -> 217ms under load); the doctrine's
-#   extreme "several times" language is the deschedule class, which tier 2
-#   owns by its runqueue signature. 4x is principled headroom over the
-#   observed stretch while sitting far under every lost-detach shape
-#   measured here (~10-40x a floor band; a dense-search lost-detach run,
-#   0.37-0.40s at ratio 1.0, convicts on the ratio axis below).
-# - ratio magnitude: a strike's gap must stay under
-#   ``_BAND_RATIO_MULTIPLE`` x the cell's by-design ratio-band top (the
-#   measured gap/wall share). 1.15 is the suite's own budget-derivation
-#   multiple (dense ~1.125x; the rank family ~1.1x): the ratio is
-#   load-stable (the tier-1 record: stretched walls HOLD the ratio), so 15%
-#   covers its wobble and the bound lands between the by-design band and the
-#   ratio ~1.0 a lost detach shows -- which is the ONLY axis that separates
-#   them when the by-design band's gap already approaches the held wall's gap
-#   (the dense search: 171ms by design of a 214ms wall, against a held
-#   ~215ms wall).
-#
-# A cell whose by-design band is the suite's ping floor passes no band
-# arguments: the default band top below puts the gap bound (4 x 15ms = 60ms)
-# under the 100ms ceiling, so any dirty sample (>= 100ms, >= 6.7x the floor
-# band) fails the gate and raises -- correct for the floor cells, where no
-# GIL-signature stretch past 1.3x is in evidence and the deschedule class
-# carries the starvation signature tier 2 excuses.
-_BAND_STRETCH_MULTIPLE = 4.0
-_BAND_RATIO_MULTIPLE = 1.15
-_PING_FLOOR_BAND_TOP_S = 0.015
-
-
-def _strikes_within_band(
-    strikes: list[tuple[float, float, float, float, float]],
-    ratio_budget: float | None,
-    band_top_s: float | None,
-    band_ratio_top: float | None,
-) -> bool:
-    """Whether EVERY GIL-signature strike is magnitude-consistent with the
-    cell's own by-design band (the constant block above): the gap under
-    ``_BAND_STRETCH_MULTIPLE`` x the band top, and -- when the cell has a
-    ratio budget -- under ``max(ratio_budget, _BAND_RATIO_MULTIPLE x
-    band_ratio_top)`` x the wall. ``band_top_s is None`` fails closed
-    (convicts): a cell that cannot state its band cannot claim the excuse.
-    For a no-ratio cell (``ratio_budget is None``) the gap axis governs
-    alone -- the ratio there is the documented sub-ping artifact, and a
-    lost detach is a whole-wall hold the gap axis catches."""
-    for gap, wall, *_ in strikes:
-        if band_top_s is None or gap >= _BAND_STRETCH_MULTIPLE * band_top_s:
-            return False
-        if ratio_budget is None:
-            continue
-        bound = (
-            max(ratio_budget, _BAND_RATIO_MULTIPLE * band_ratio_top)
-            if band_ratio_top is not None
-            else ratio_budget
-        )
-        if gap >= bound * wall:
-            return False
-    return True
-
-
-def _cpu_account_starved(gap: float, gap_cpu: float, cpu_share: float) -> bool:
-    """The process-CPU fallback (and the burn half of the schedstat verdict),
-    rate-normalized so it is box-independent: a GIL-held window runs the
-    worker whenever the process is scheduled (the loop's thread is
-    GIL-blocked and unschedulable, so the worker eats ~all of the share --
-    ratio ~1.0), while a descheduled window freezes the whole process, CPU
-    account included (ratio ~0). This is the content-match control the flake
-    doctrine calls for, sampled in the same run -- in the very window the
-    ticks went missing -- instead of against an absolute wall ratio: the
-    2026-10 CI flakes (the loop-responsiveness cells, diffs with no code
-    change) read 99-100% blocked in every sample exactly when the runner
-    matrix saturated, and re-runs went green.
-
-    Known limitation, recorded and bounded (the suite's findings pattern):
-    a regression whose GIL-held native work SLEEPS (a futex/mutex hold)
-    burns no CPU and carries the same freeze signature as a descheduled
-    runner -- the two are unjudgeable apart on the CPU account alone (the
-    schedstat account is what disarms this: the loop thread's runqueue wait
-    separates runnable-but-unrun from futex-blocked). The pinned regression
-    class (the py.detach marshalling/extract band) is CPU work, which this
-    verdict still fails on loudly."""
-    expected = cpu_share * gap
-    if expected < _CPU_ACCOUNT_FLOOR_S:
-        # Below a couple of ms of predicted burn the rate ratio is noise (an
-        # idle sample's whole CPU account is asyncio overhead): judge the
-        # window's burn against the same absolute floor instead. A real
-        # GIL-held window at this scale does not exist here -- dirty samples
-        # carry multi-ms gaps by construction (the ratio budget over walls
-        # well above the ping floor).
-        return gap_cpu < _CPU_ACCOUNT_FLOOR_S
-    return gap_cpu < _STARVED_CPU_SHARE * expected
-
-
-def _gap_was_starved(sample: tuple[float, float, float, float, float]) -> bool:
-    """Whether a tick-less window (the sample tuple ``_gap_and_wall_during``
-    returns) carries the RUNNER's signature (``True``) or the GIL's
-    (``False``).
-
-    Primary (the schedstat account available): the loop thread's OWN
-    runqueue wait across the window. A window the thread spent
-    runnable-but-unrun -- the wait growing with the gap -- is the runner's
-    starvation, WHATEVER the worker burned (the 2026-10 under-load finding:
-    a detached native worker hogging the process's scheduled time starves
-    the heartbeat thread's wakeups while burning CPU, which the process-CPU
-    account alone reads as the GIL signature). A window the thread spent
-    futex-blocked -- the wait ~none while the gap grew -- convicts only
-    when the burn half agrees (``_cpu_account_starved``): ticks missing
-    while the worker burned the CPU is the combination only a GIL hold
-    produces; ticks missing while NOTHING burned is the loop's own sleep
-    or the runner's freeze.
-
-    The rate normalization (both accounts) is what makes the verdict
-    box-independent: this is the content-match control the flake doctrine
-    calls for, sampled in the same run -- in the very window the ticks
-    went missing -- instead of against an absolute wall ratio. A regression
-    whose GIL-held native work SLEEPS (a futex/mutex hold) burns no CPU and
-    reads starved on the burn half -- the pinned regression class (the
-    py.detach marshalling/extract band) is CPU work, which this verdict
-    still fails on loudly."""
-    gap, _wall, gap_cpu, cpu_share, gap_wait = sample
-    if gap_wait >= 0.0 and gap_wait >= _STARVED_RUNQUEUE_SHARE * gap:
-        return True
-    return _cpu_account_starved(gap, gap_cpu, cpu_share)
-
-
-# The idle-loop control's exposure (the doctrine's option (a), sampled in
-# the same run): long enough that its worst gap reflects the scheduler's
-# wakeup tail under load, not the 10ms ping cadence itself (a quiet box
-# reads ~10-11ms; a saturated box reads the tail under load).
-_CONTROL_WINDOW_S = 3.0
-
-
-async def _idle_loop_control_gap() -> float:
-    """The achievable baseline the flake doctrine's option (a) requires: the
-    worst tick gap the loop itself achieves RIGHT NOW, under this load, with
-    no op at all (a pure idle heartbeat over ``_CONTROL_WINDOW_S``)."""
-    return (await _gap_and_wall_during(lambda: asyncio.sleep(_CONTROL_WINDOW_S)))[0]
-
-
-async def _excusable_under_control(
-    label: str, strikes: list[tuple[float, float, float, float, float]]
-) -> bool:
-    """Tier 3, the final arbiter every all-samples-dirty verdict here raises
-    through: the GIL-signature strikes (ticks missing while the process
-    burned CPU -- the schedstat and CPU accounts found no starvation
-    signature) are judged RELATIVE to the idle-loop control sampled in the
-    same run. A box whose idle loop cannot beat the strikes' smallest gap
-    cannot judge this verdict at all -- a wall ratio under that wakeup tail
-    is noise (the doctrine: a saturated box cannot judge a wall ratio) --
-    excused with a printed record (the timing lane's ``-rP`` surfaces it in
-    CI). A box whose idle loop holds the ping floor while the subject's
-    windows went tick-less and CPU-burning is looking at the GIL, and the
-    caller raises. The teeth: a real regression that blocks the loop while
-    the control stays free fails loudly, on any box."""
-    control_gap = await _idle_loop_control_gap()
-    smallest = min(strike[0] for strike in strikes)
-    if control_gap < smallest:
-        return False
-    print(
-        f"{label} showed GIL-signature windows in every sample, but the "
-        f"idle-loop control sampled in the same run cannot beat them either "
-        f"(control worst gap {control_gap * 1000:.0f}ms over a "
-        f"{_CONTROL_WINDOW_S:.0f}s idle window against the smallest dirty gap "
-        f"{smallest * 1000:.0f}ms): the wakeup tail reaches every thread on "
-        "this box, and a wall ratio under it is unjudgeable ("
-        + "; ".join(
-            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation, "
-            f"the process burned {gap_cpu * 1000:.0f}ms of CPU"
-            for gap, wall, gap_cpu, _share, _wait in strikes
-        )
-        + "): excused as runner saturation relative to the control, not a "
-        "detach regression (tests/test_gil_release.py, _excusable_under_control)"
-    )
-    return True
-
-
-def _gil_signature_strikes(
-    observed: list[tuple[float, float, float, float, float]],
-) -> list[tuple[float, float, float, float, float]]:
-    """The samples whose tick-less windows carry the GIL signature (the rest, if
-    the sample missed its budgets, are runner starvation -- the shared filter
-    every all-samples-dirty verdict here judges by)."""
-    return [t for t in observed if not _gap_was_starved(t)]
-
-
-def _excuse_wall_pins(label: str, observed: list[tuple[float, float, float, float, float]]) -> None:
-    """Print the wall-pin excuse record for an all-samples-dirty verdict whose every
-    missed window HELD its ratio budget and missed only the absolute ceiling: the
-    ratio against the operation's own wall is the noise-headroom device the flake
-    doctrine ranks as the contract, the absolute ceiling is a wall pin, and an
-    advisory wall pin does not fail a diff with no code change. The second
-    2026-10 under-load class (found running this suite's own x20-under-load
-    gate on a saturated box): the by-design GIL-held marshalling band, stretched
-    by descheduling to several times its quiet-box wall, trips the ceiling with
-    the ratio at 1-2%. The timing lane runs ``-rP``, so the record surfaces in
-    CI instead of the cell silently passing."""
-    print(
-        f"{label} missed the absolute ceiling in every sample, but every missed "
-        "window held its ratio budget ("
-        + "; ".join(
-            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation "
-            f"({(gap / wall if wall else 0):.0%})"
-            for gap, wall, _gap_cpu, _share, _wait in observed
-        )
-        + "): the ratio is the detach contract, the ceiling a wall pin -- "
-        "excused as an advisory pin under load, not a detach regression "
-        "(tests/test_gil_release.py, _excuse_wall_pins)"
-    )
-
-
-def _excuse_starvation(
-    label: str, observed: list[tuple[float, float, float, float, float]]
-) -> None:
-    """Print the runner-starvation excuse record for an all-samples-dirty verdict
-    whose every missed window carries the starvation signature. The timing lane runs
-    ``-rP``, so the record (and the accounts that justify it) surfaces in the
-    CI log instead of the cell silently passing."""
-    print(
-        f"{label} missed its budgets in every sample, but every missed window "
-        "carries the runner's starvation signature -- the loop thread was "
-        "runnable-but-unrun while the ticks went missing ("
-        + "; ".join(
-            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation, the "
-            f"runqueue wait {gap_wait * 1000:.0f}ms, the process burned "
-            f"{gap_cpu * 1000:.0f}ms of CPU"
-            for gap, wall, gap_cpu, _share, gap_wait in observed
-        )
-        + "): excused as runner starvation, not a detach regression "
-        "(tests/test_gil_release.py, _gap_was_starved)"
-    )
-
-
-def _excuse_band_stretch(
-    label: str, strikes: list[tuple[float, float, float, float, float]]
-) -> None:
-    """Print the advisory-band excuse record for a verdict whose budget sits at
-    the by-design GIL-held marshalling's share of the wall (the plain-``Vec``
-    list class, ``_ADVISORY_RATIO_BUDGET``) and whose missed windows carry the GIL
-    signature AND pass the magnitude gate (``_strikes_within_band``): under a
-    saturated runner the band stretches (cache pressure grows the
-    marshalling's own CPU; CPU-share starvation stretches its futex-held
-    wall) and the strike's magnitude is still consistent with the cell's own
-    by-design band. The doctrine's ruling: the band pin is advisory, excused
-    with this record (the timing lane's ``-rP`` surfaces the numbers in CI)
-    instead of failing a diff with no code change; the detach teeth live in
-    the magnitude gate (a strike past the bound raises even here, through
-    ``_excuse_band_or_raise``), the 0.30-budget cells, the red-side
-    discriminators, and the canned verdict pins."""
-    print(
-        f"{label} missed its band in every sample with GIL-signature windows, "
-        "but every strike stayed within the by-design band's magnitude bound "
-        "(the plain-``Vec`` list class: the band stretches under load, and "
-        "no in-process account separates its load-stretched wall from a lost "
-        "detach ("
-        + "; ".join(
-            f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms operation "
-            f"({(gap / wall if wall else 0):.0%}), the process burned "
-            f"{gap_cpu * 1000:.0f}ms of CPU"
-            for gap, wall, gap_cpu, _share, _wait in strikes
-        )
-        + ")): excused as an advisory band pin under load, not a detach "
-        "regression (tests/test_gil_release.py, _excuse_band_stretch)"
-    )
-
-
-def _excuse_band_or_raise(
-    label: str,
-    strikes: list[tuple[float, float, float, float, float]],
-    *,
-    samples: int,
-    excused: int,
-    ratio_budget: float | None,
-    band_top_s: float | None,
-    band_ratio_top: float | None,
-    regression: str,
-) -> None:
-    """The advisory-band verdict every advisory-class cell raises through (the
-    shared responsiveness verdict's advisory branch, the find_patterns-dense
-    tail, and the aio twin's final branch): the magnitude gate FIRST (the
-    lost-detach case -- the unconditional excuse passed a lost detach at
-    ratio 1.00, ~40x the cell's own band). In-band GIL-signature
-    strikes are excused with the printed record (``_excuse_band_stretch``);
-    a strike at/above the bound (``_strikes_within_band``) raises HERE,
-    before any further arbitration: the magnitude is the conviction, and the
-    idle-loop control's unjudgeability excuse (a wall ratio a saturated box
-    cannot judge) does not unjudge a whole-wall hold orders of magnitude
-    past the band -- no environment produces that signature.
-    ``regression`` is the cell's own sentence for what the conviction means
-    (the marshalling band blew out, or the detach was lost)."""
-    if _strikes_within_band(strikes, ratio_budget, band_top_s, band_ratio_top):
-        _excuse_band_stretch(label, strikes)
-        return
-    gap_bound = (
-        "no band stated (fail-closed)"
-        if band_top_s is None
-        else f"gap < {_BAND_STRETCH_MULTIPLE * band_top_s * 1000:.0f}ms"
-    )
-    if ratio_budget is not None:
-        ratio_bound = (
-            f"ratio < {ratio_budget:.0%}"
-            if band_ratio_top is None
-            else f"ratio < {max(ratio_budget, _BAND_RATIO_MULTIPLE * band_ratio_top):.0%}"
-        )
-        gap_bound = f"{gap_bound}, {ratio_bound}"
-    detail = "; ".join(
-        f"blocked {gap * 1000:.0f}ms of a {wall_ * 1000:.0f}ms operation "
-        f"({(gap / wall_ if wall_ else 0):.0%}, the process burned "
-        f"{(gap_cpu / gap if gap else 0):.0%} of the gap on CPU)"
-        for gap, wall_, gap_cpu, _share, _wait in strikes
-    )
-    raise AssertionError(
-        f"{label} showed GIL-signature windows past the advisory band's "
-        f"magnitude bound ({gap_bound}) in every one of {samples} samples "
-        f"({detail}): the by-design band cannot stretch to this magnitude "
-        f"under load -- {regression}"
-        + (
-            f"; the {excused} remaining sample(s) carried the runner's "
-            "starvation signature and are not evidence"
-            if excused
-            else ""
-        )
-        + " (tests/test_gil_release.py, _excuse_band_or_raise)"
-    )
-
-
-def _ratio_missed(gap: float, wall: float, ratio_budget: float | None) -> bool:
-    """Whether a sample missed its RATIO budget (the detach teeth): the worst gap
-    against the operation's OWN wall, the noise-headroom device the flake doctrine
-    ranks above the absolute ceilings. ``ratio_budget`` is ``None`` only for cells
-    whose wall sits under the 10ms ping floor, where any ratio is an artifact (see
-    the module docstring); there no ratio exists to hold, and the ceiling is the
-    assertion."""
-    return ratio_budget is not None and gap >= ratio_budget * wall
-
-
-def _budget_misses(
-    gap: float,
-    wall: float,
-    ratio_budget: float | None,
-    abs_ceiling_s: float = _ABS_CEILING_S,
-) -> list[str]:
-    """The budgets a sample missed: the single source for what "clean" means. A sample
-    is clean exactly when this list is empty (worst gap under both the absolute
-    ceiling and the ratio budget), and the failure detail reports the same list, so
-    the check and the message can never disagree on the boundary."""
-    missed: list[str] = []
-    if gap >= abs_ceiling_s:
-        missed.append(f"the {abs_ceiling_s * 1000:.0f}ms ceiling")
-    if _ratio_missed(gap, wall, ratio_budget):
-        missed.append(f"the {ratio_budget:.0%} ratio budget")
-    return missed
-
-
-async def _assert_loop_stays_responsive(
-    op: Callable[[], Awaitable[object]],
-    ratio_budget: float | None = _RATIO_BUDGET,
-    samples: int = _SAMPLES,
-    band_top_s: float | None = _PING_FLOOR_BAND_TOP_S,
-    band_ratio_top: float | None = None,
-    abs_ceiling_s: float = _ABS_CEILING_S,
-) -> None:
-    """Assert ``op`` leaves the event loop schedulable, over up to ``samples``
-    measurements (default ``_SAMPLES``), passing on the first clean one (a
-    sample is clean exactly when ``_budget_misses`` returns an empty list: the
-    worst tick gap under both budgets). A GIL-held whole-text pass
-    reproduces in every sample; whole-process CPU starvation does not, so a
-    single starved sample is retried instead of failing the test outright.
-    The absolute ceiling catches pathological regressions independently of
-    the ratio; both budgets derived from the measured bands in this module's
-    docstring; ``ratio_budget`` is per-cell (see ``_B64_RATIO_BUDGET``), and
-    ``samples`` widens the retry window for the marshalling-heaviest cells
-    (the chunking family's heavy members take 6): whether a sample's worst
-    gap captures the end-of-call marshalling residue depends on tick
-    alignment against that marshalling window, so a 3-sample window can miss
-    the alignment; a wider window observes more alignments, which is a
-    stricter test (more chances to catch a dirty one), never a looser one
-    (the pass-on-first-clean semantics are unchanged).
-
-    ``band_top_s``/``band_ratio_top`` are the advisory-class cells' own
-    by-design GIL-held band (the pre-PR green runs' typical blocked-ms and
-    its ratio share, documented in each cell's docstring); they arm the
-    magnitude gate (``_strikes_within_band``) that bounds the advisory-band
-    excuse. Cells whose band is the suite's ping floor pass no arguments
-    (the default gap bound sits under the 100ms ceiling, so their dirty
-    samples fail the gate and raise); the plain-``Vec`` list and no-ratio cells with
-    bands above the floor state theirs. ``abs_ceiling_s`` overrides the
-    shared 100ms ceiling for cells whose by-design contention band reaches
-    past it (the uuid-batch and dense-drain precedents: a per-tick
-    reacquisition band that is roughly wall-independent, so the ceiling is
-    sized above the loaded band, never above the walls).
-
-    The verdict when EVERY sample misses the budgets is tiered. Tier 1: a
-    window that HELD its ratio budget and missed only the absolute ceiling is a
-    wall pin, advisory under the doctrine (``_excuse_wall_pins``) -- under
-    saturation the by-design GIL-held marshalling band stretches to several
-    times its quiet-box wall with the ratio at 1-2%, and that is the
-    environment, not the detach. Tier 2: the ratio-missed windows consult the
-    loop thread's own scheduler account (``_gap_was_starved``): windows the
-    heartbeat thread spent runnable-but-unrun are the runner's starvation and
-    are excused with a printed record (the timing lane runs ``-rP``, so the
-    record surfaces in CI); windows the thread spent futex-blocked on the GIL
-    while the worker burned the CPU move on. Tier 3 (advisory-class budgets
-    only): the magnitude gate -- in-band GIL-signature strikes are excused
-    as the band stretching (``_excuse_band_or_raise``); a strike at/above
-    the bound raises there, before any further arbitration: a lost detach is
-    a whole-wall hold no environment produces, and the control's
-    unjudgeability excuse (a wall RATIO a saturated box cannot judge) does
-    not reach it. Tier 4 (every other budget): the surviving GIL-signature
-    strikes are judged RELATIVE to the idle-loop control sampled in the same
-    run (``_excusable_under_control``) -- the wakeup tail reaches every
-    thread under saturation, so only a box whose idle loop holds the ping
-    floor can convict. The teeth are exactly the doctrine's: a regression
-    that blocks the loop while the machine had CPU to give -- and the
-    control stays free -- fails loudly in this verdict; a saturated box
-    cannot judge a wall ratio or an absolute wall pin at all (99-100%
-    "blocked" is the freeze's signature, not evidence), and an environmental
-    wall pin does not fail a diff with no code change."""
-    observed: list[tuple[float, float, float, float, float]] = []
-    for _ in range(samples):
-        worst_gap, wall, gap_cpu, cpu_share, gap_wait = await _gap_and_wall_during(op)
-        observed.append((worst_gap, wall, gap_cpu, cpu_share, gap_wait))
-        if not _budget_misses(worst_gap, wall, ratio_budget, abs_ceiling_s):
-            return
-    # Tier 1 (the wall-pin excuse): windows that HELD the ratio budget and
-    # missed only the absolute ceiling are not evidence -- the ratio against the
-    # operation's own wall is the contract, the ceiling a wall pin (see
-    # _excuse_wall_pins). When no ratio exists (``ratio_budget is None``, the
-    # under-the-ping-floor cells) every missed window goes to tier 2: the
-    # ceiling there is the assertion, and only the accounts can excuse it.
-    ratio_strikes = (
-        observed
-        if ratio_budget is None
-        else [t for t in observed if _ratio_missed(t[0], t[1], ratio_budget)]
-    )
-    if not ratio_strikes:
-        _excuse_wall_pins("the event loop was blocked", observed)
-        return
-    # Tier 2 (the starvation excuse): the ratio-missed windows are judged by
-    # the loop thread's own scheduler account -- the GIL blocks the thread,
-    # the runner's starvation leaves it runnable.
-    strikes = _gil_signature_strikes(ratio_strikes)
-    if not strikes:
-        _excuse_starvation("the event loop was blocked", ratio_strikes)
-        return
-    # The advisory-band excuse (the plain-``Vec`` list class), magnitude-gated: cells
-    # whose ratio budget sits AT the by-design GIL-held share (>= 0.75: the
-    # marshalling dominates the wall by design) or that have no ratio at all
-    # pin a WALL BAND over a by-design GIL-held window. Under a saturated
-    # runner that band stretches -- cache pressure grows the marshalling's
-    # own CPU (measured 165 -> 217ms at 12 MiB dense), and CPU-share
-    # starvation stretches its futex-held wall -- and NO in-process account
-    # separates the stretched band from a lost detach (both read futex-blocked
-    # with the worker burning at the process's own rate; the loop thread's
-    # runqueue wait is 0-2% through every such window). The doctrine's ruling
-    # after that case): those pins are advisory ONLY within the cell's own
-    # by-design band magnitude (``_strikes_within_band``) -- a strike past
-    # the bound raises even here (a lost detach is a whole-wall hold, a
-    # multiple of the band no environment has produced), which is what makes
-    # the ceiling-only cells' detach teeth real at every budget level. The
-    # 0.30-budget cells keep their teeth one tier down (a lost detach reads
-    # ratio ~1.0 against a by-design marshalling of ~10% -- nothing
-    # environmental reaches that budget), alongside the red-side
-    # discriminators and the canned verdict pins.
-    if ratio_budget is None or ratio_budget >= _ADVISORY_RATIO_BUDGET:
-        _excuse_band_or_raise(
-            "the event loop was blocked",
-            strikes,
-            samples=samples,
-            excused=len(observed) - len(strikes),
-            ratio_budget=ratio_budget,
-            band_top_s=band_top_s,
-            band_ratio_top=band_ratio_top,
-            regression="tors's py.detach release is not freeing the loop while "
-            "it runs, or the return marshalling regressed out of its band "
-            "(src/lib.rs)",
-        )
-        return
-    # Tier 4 (the control, every non-advisory budget): the GIL-signature
-    # strikes are judged relative to the idle-loop control sampled in the
-    # same run -- the wakeup tail reaches every thread under saturation, and
-    # only a box whose idle loop holds the ping floor can convict.
-    if await _excusable_under_control("the event loop was blocked", strikes):
-        return
-    detail = "; ".join(
-        f"blocked {gap * 1000:.0f}ms of a {wall_ * 1000:.0f}ms operation "
-        f"({(gap / wall_ if wall_ else 0):.0%}, the process burned "
-        f"{(gap_cpu / gap if gap else 0):.0%} of the gap on CPU against its own "
-        f"{cpu_share:.0%} share, over "
-        f"{' and '.join(_budget_misses(gap, wall_, ratio_budget, abs_ceiling_s))})"
-        for gap, wall_, gap_cpu, cpu_share, _gap_wait in strikes
-    )
-    excused = len(observed) - len(strikes)
-    raise AssertionError(
-        f"the event loop was blocked in every one of {samples} samples ({detail})"
-        + (
-            f"; the {excused} remaining sample(s) carried the runner's starvation "
-            "signature and are not evidence"
-            if excused
-            else ""
-        )
-        + ": "
-        "tors's py.detach release is not freeing the loop while it runs, or "
-        "the return marshalling regressed out of its band (src/lib.rs, "
-        "tests/test_gil_release.py)"
-    )
 
 
 @pytest.mark.parametrize(
@@ -1635,7 +1036,8 @@ def test_b64_encode_bytes_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
       313ms, ``_B64_BAND_GAP_TOP_S``) AND, on the ratio legs, under
       max(0.80, 1.15 x the leg's measured ratio top) (``_B64_BAND_RATIO_TOP``
       -- 0.80 binding at 32 and 96 MiB, the measured tops 0.58/0.50); a
-      strike at/above either raises even in these advisory cells.
+      strike at/above either raises even in these advisory cells unless the
+      shared CPU-starvation control exception applies on a ratio leg.
     - The red side, same placement: ``base64.b64encode(...).decode("ascii")``
       holds the GIL for the encode: measured 122.7-127.6ms of 188-199ms walls
       at 96 MiB, reproducing the ~150ms GIL-held b64encode observation at
@@ -1693,7 +1095,7 @@ async def _call_inline_on_the_loop(fn: Callable[[], object]) -> object:
         ("reference-finalize", 32 * _MIB, _RATIO_BUDGET),
         ("stdlib-b64-encode", 96 * _MIB, _B64_RATIO_BUDGET),
         ("stdlib-content-hash", 12 * _MIB, _CONTENT_HASH_RATIO_BUDGET),
-        ("inline-chunk_text", 12 * _MIB, None),
+        ("inline-chunk_text", 32 * _MIB, None),
         ("inline-chunk_by_words", 32 * _MIB, None),
         ("inline-chunk_by_sentences", 32 * _MIB, None),
         ("inline-chunk_hierarchical_default", 32 * _MIB, None),
@@ -1704,7 +1106,7 @@ async def _call_inline_on_the_loop(fn: Callable[[], object]) -> object:
         "ref-finalize-32MiB",
         "inline-stdlib-b64-96MiB",
         "inline-stdlib-content-hash-12MiB",
-        "inline-chunk_text-12MiB",
+        "inline-chunk_text-32MiB",
         "inline-chunk_by_words-32MiB",
         "inline-chunk_by_sentences-32MiB",
         "inline-chunk_hierarchical-default-32MiB",
@@ -1722,7 +1124,7 @@ def test_the_gil_held_red_sides_fail_their_budgets_in_every_sample(
     discriminating power and a tors regression into GIL-held behavior would
     sail through the same numbers. Every sample of every parametrized red
     cell must miss at least one budget, judged by the same
-    ``_budget_misses`` list the green cells use. The first two cell kinds
+    ``budget_misses`` list the green cells use. The first two cell kinds
     measured on the dev box (ambient load ~3.5-5, 3 samples per cell):
 
     - ``reference_finalize`` (the pure-Python pipeline) in the same
@@ -1766,15 +1168,19 @@ def test_the_gil_held_red_sides_fail_their_budgets_in_every_sample(
     - The chunking family's heavy members (``inline-*`` rows), run inline
       on the event loop via ``_call_inline_on_the_loop``: the green
       family cell's own calls at its own params
-      (``_chunk_family_calls``, chatlog 12 MiB), just placed on the loop
-      instead of in a worker thread: the worst gap is the wall (ratio
-      ~1.00 every sample), so the 100ms ceiling (the family cell's
-      only budget) is missed in every sample, which is the mechanical
-      proof that the ceiling-only design actually discriminates a lost
-      detach. The rows carry ``ratio_budget=None`` to mirror the green
-      cell's ceiling-only budgets exactly. Measured (3 samples per
-      row): ``chunk_text`` 396.6-406.6ms of 396.6-406.5ms walls (~4.0x
-      the ceiling); ``chunk_by_words`` 170.0-173.4ms of 170.0-173.3ms
+      (``_chunk_family_calls``, chatlog), just placed on the loop instead
+      of in a worker thread, with the corpus sized per row so the held
+      wall clears the green cell's 100ms ceiling (12 MiB for the
+      line-first row, 32 MiB for the others; after the text fast paths
+      the 12 MiB ``chunk_text`` hold can finish under the ceiling, once
+      measured at 70ms). The worst gap is the wall (ratio ~1.00 every
+      sample), so the 100ms ceiling (the family cell's only budget) is
+      missed in every sample, which is the mechanical proof that the
+      ceiling-only design actually discriminates a lost detach. The
+      rows carry ``ratio_budget=None`` to mirror the green cell's
+      ceiling-only budgets exactly. Measured (3 samples per row):
+      ``chunk_text`` at 32 MiB 534.5-682.9ms of 534.3-665.1ms walls
+      (~5.3-6.8x the ceiling); ``chunk_by_words`` 170.0-173.4ms of 170.0-173.3ms
       (~1.7x; re-measured on the assembled post-streaming extension at
       168-180ms, still ~1.7x over, so the 32 MiB fixture stands);
       ``chunk_by_sentences`` 183.6-187.2ms of 183.6-187.1ms
@@ -1874,235 +1280,6 @@ def test_the_gil_held_red_sides_fail_their_budgets_in_every_sample(
             "GIL-held expression they replace, and a detach regression could "
             "pass them too (tests/test_gil_release.py)"
         )
-
-
-def test_the_loop_verdict_excuses_a_starved_block_and_keeps_the_gil_teeth(monkeypatch) -> None:
-    """The harness's own pin of the 2026-10 CI flake class (the 99-100%-blocked
-    failures on diffs with zero code change): the verdict discriminates the
-    ways a tick-less window happens, mechanically, in one cell.
-
-    green (the starvation class): a whole-wall block whose window burned no
-    process CPU -- the runner's freeze signature, every sample -- is the
-    saturated-runner case the plain pass-on-first-clean retry exhausts, and
-    the verdict excuses it with a printed record instead of failing a diff
-    with no code change. ``time.sleep`` on the loop's own task is the
-    deterministic stand-in for the saturated runner: it blocks the loop for
-    its whole wall (ratio ~1.0 in every sample, the exact CI shape) while
-    the process CPU account sits at ~0 and the loop thread never runs
-    runnable -- the starvation signature, reproducibly, with no synthetic
-    load.
-
-    green (the wall-pin class, the second under-load class the suite's own
-    x20-under-load gate found): a CPU-burning block whose ratio HELD -- a
-    wall-clock spin on the loop's task over a long healthy tail misses the
-    absolute ceiling in every sample at a ~6% ratio, which the accounts
-    alone would call the GIL (the window burns) -- and the verdict excuses
-    it as the advisory wall pin it is, because the ratio against the
-    operation's own wall held.
-
-    red (the teeth): the same whole-wall block with a CPU-burning window
-    (the documented GIL-held red idiom, run inline on the loop) is the
-    detach regression and must still fail loudly: ticks missing while the
-    worker burns the CPU -- and the loop thread never runnable, and the
-    idle-loop control (tier 3) free, its documented premise -- is the
-    combination only a GIL hold produces, and no amount of runner load can
-    explain it away. The control is pinned to that premise here (a free
-    idle loop) because the premise is the verdict's contract: under this
-    box's own synthetic load the real control can lose, and what tier 3
-    then excuses is the RUNNER's, not this red idiom's."""
-
-    async def _free_control() -> float:
-        return 0.011  # a quiet box's idle loop: the ping floor plus jitter
-
-    monkeypatch.setattr(sys.modules[__name__], "_idle_loop_control_gap", _free_control)
-
-    async def starved_blocker() -> None:
-        time.sleep(0.02)  # a synchronous stall on the loop's own task
-
-    asyncio.run(
-        _assert_loop_stays_responsive(starved_blocker, ratio_budget=_RATIO_BUDGET, samples=2)
-    )
-
-    async def wall_pin_blocker() -> None:
-        end = time.monotonic() + 0.13  # a CPU-burning stall on the loop's task
-        while time.monotonic() < end:
-            pass
-        await asyncio.sleep(2.0)  # the healthy wall the ratio judges against
-
-    asyncio.run(
-        _assert_loop_stays_responsive(wall_pin_blocker, ratio_budget=_RATIO_BUDGET, samples=2)
-    )
-
-    async def gil_blocker() -> object:
-        return sum(i * i for i in range(2_000_000))
-
-    # The measurement level: the harness SEES the inline hold in every
-    # sample (the worst gap is ~the whole wall), whatever the runner's load
-    # does to the walls. The VERDICT-level conviction of that shape is
-    # pinned deterministically by
-    # ``test_the_control_arbitrates_gil_signature_windows_only_when_it_loses``
-    # (canned GIL-signature samples against a free control): an INLINE
-    # CPU-bound subject under a saturated runner is the one shape no
-    # in-process account can separate from the runner's own starvation of
-    # the very thread that runs it -- the doctrine's "a saturated box
-    # cannot judge a wall ratio", which is why the production subjects run
-    # in a worker thread (``asyncio.to_thread``) the loop thread's own
-    # scheduler account can be read against.
-    observed = [asyncio.run(_gap_and_wall_during(gil_blocker)) for _ in range(2)]
-    for gap, wall, *_ in observed:
-        assert wall > 0 and gap / wall >= 0.9, (
-            f"the inline GIL-held red idiom measured a tick during the hold "
-            f"({gap * 1000:.0f}ms of a {wall * 1000:.0f}ms wall): the "
-            f"measurement cannot see a blocked loop, so every verdict built "
-            f"on it is blind (tests/test_gil_release.py)"
-        )
-
-
-def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeypatch) -> None:
-    """Tier 3's own pin (the x20-under-load finding: the heartbeat thread's
-    wakeup tail reaches every thread under saturation, so GIL-signature
-    windows -- ticks missing while the worker burns CPU -- are also produced
-    by plain scheduler starvation, including in the no-ratio cells): the
-    GIL-signature strikes are convicted only on a box whose idle-loop
-    control stays free.
-
-    green (the control loses): three GIL-signature windows (ratio ~1.0, burn
-    at the process's own rate) whose idle-loop control cannot beat the
-    smallest one -- the wakeup tail reaches the control too, the box cannot
-    judge a wall ratio, and the verdict excuses with a record instead of
-    failing a diff with no code change.
-
-    red (the teeth): the same three windows on a box whose idle loop holds
-    the ping floor -- the control stays free while the subject's windows
-    went tick-less and CPU-burning, the combination only a GIL hold
-    produces, and the verdict must fail loudly."""
-    calls: list[object] = []
-
-    async def fake_during(
-        op: Callable[[], Awaitable[object]],
-    ) -> tuple[float, float, float, float, float]:
-        calls.append(op)
-        if len(calls) <= 3:
-            return (0.5, 0.5, 0.45, 0.95, 0.0)  # ratio ~1.0, burn at the process's own rate
-        return (0.6, _CONTROL_WINDOW_S, 0.0, 0.0, 0.0)  # the control: the idle loop can't tick
-
-    monkeypatch.setattr(sys.modules[__name__], "_gap_and_wall_during", fake_during)
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
-    assert len(calls) == 4, calls  # three subject samples + the one control window
-
-    calls.clear()
-
-    async def fake_during_free_control(
-        op: Callable[[], Awaitable[object]],
-    ) -> tuple[float, float, float, float, float]:
-        calls.append(op)
-        if len(calls) <= 3:
-            return (0.5, 0.5, 0.45, 0.95, 0.0)
-        return (0.011, _CONTROL_WINDOW_S, 0.0, 0.0, 0.0)  # the control holds the ping floor
-
-    monkeypatch.setattr(sys.modules[__name__], "_gap_and_wall_during", fake_during_free_control)
-    with pytest.raises(AssertionError, match="blocked in every one"):
-        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
-
-
-def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) -> None:
-    """The advisory-band magnitude gate's own pin, with canned samples: an
-    unconditional verdict would excuse GIL-signature strikes in advisory
-    cells, so a fully-lost detach on a ceiling-only member
-    (``chunk_text``, 437-477ms blocked, ratio 1.00, every sample, ~40x the
-    cell's 10-13ms band) PASSED. The gate (``_strikes_within_band``) closes
-    it; these canned samples pin both directions without re-measuring.
-
-    red (the lost-detach shape): a no-ratio cell whose by-design band is the
-    13.1ms floor: whole-wall GIL-signature strikes (437ms of a 450ms op,
-    the burn at the process's own rate, the runqueue wait ~none) sit ~33x
-    past the 4x-band gap bound and MUST raise, budget level notwithstanding.
-
-    green (the stretched band): the same no-ratio cell class with a big
-    by-design band (the ground_sentences shape, 50ms): a 150ms
-    GIL-signature strike is 3x the band, inside the 4x bound -- the
-    advisory excuse's own territory, excused with a record.
-
-    red (the ratio axis): a 0.90-budget plain-``Vec`` list cell (the dense class,
-    band ratio 0.80, gap top 174.7ms): a strike at ratio 0.95 is past
-    max(0.90, 1.15 x 0.80) = 0.92 and raises even though its gap (190ms)
-    is inside the gap bound (699ms) -- the ratio axis is what convicts
-    when the by-design gap band already approaches the held wall's gap
-    (the dense-search lesson).
-
-    green (the ratio axis, in-band): the same dense-class cell with the
-    strike at ratio 0.915, inside the (0.90, 0.92) window the 0.92 bound
-    keeps open: excused as the band stretching."""
-    calls: list[object] = []
-
-    def canned(strike: tuple[float, float, float, float, float]):
-        async def fake_during(
-            op: Callable[[], Awaitable[object]],
-        ) -> tuple[float, float, float, float, float]:
-            calls.append(op)
-            return strike
-
-        return fake_during
-
-    # red: the lost chunk_text detach, canned (no-ratio, floor band).
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_gap_and_wall_during",
-        canned((0.437, 0.45, 0.43, 0.95, 0.0)),
-    )
-    with pytest.raises(AssertionError, match="magnitude bound"):
-        asyncio.run(
-            _assert_loop_stays_responsive(
-                lambda: asyncio.sleep(0),
-                ratio_budget=None,
-                band_top_s=0.0131,
-            )
-        )
-
-    # green: the stretched-band class (big band, strike 3x the band top).
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_gap_and_wall_during",
-        canned((0.150, 0.40, 0.13, 0.90, 0.0)),
-    )
-    asyncio.run(
-        _assert_loop_stays_responsive(
-            lambda: asyncio.sleep(0),
-            ratio_budget=None,
-            band_top_s=0.050,
-        )
-    )
-
-    # red: the ratio axis convicts what the gap bound would excuse.
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_gap_and_wall_during",
-        canned((0.190, 0.20, 0.18, 0.95, 0.0)),
-    )
-    with pytest.raises(AssertionError, match="magnitude bound"):
-        asyncio.run(
-            _assert_loop_stays_responsive(
-                lambda: asyncio.sleep(0),
-                ratio_budget=0.90,
-                band_top_s=0.1747,
-                band_ratio_top=0.80,
-            )
-        )
-
-    # green: the (budget, bound) ratio window the 1.15x multiple keeps open.
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_gap_and_wall_during",
-        canned((0.183, 0.20, 0.17, 0.95, 0.0)),
-    )
-    asyncio.run(
-        _assert_loop_stays_responsive(
-            lambda: asyncio.sleep(0),
-            ratio_budget=0.90,
-            band_top_s=0.1747,
-            band_ratio_top=0.80,
-        )
-    )
 
 
 @pytest.mark.parametrize("form_name", ["nfc", "nfkd"])
@@ -2382,7 +1559,8 @@ def test_b64_decode_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     own band top (12 MiB 47ms / 32 MiB 91ms, ``_B64_DECODE_BAND_GAP_TOP_S``)
     AND, on the 32 MiB ratio leg, under max(0.80, 1.15 x 0.35) = 0.80 of
     ratio (``_B64_DECODE_BAND_RATIO_TOP``, 0.80 binding); a strike at/above
-    either raises even in these advisory cells."""
+    either raises even in these advisory cells unless the shared
+    CPU-starvation control exception applies on the ratio leg."""
     corpus = corpus_b64("prose", size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(
@@ -2455,7 +1633,7 @@ def test_grapheme_bounds_list_marshalling_keeps_the_event_loop_responsive(
     The returned list is HELD for the duration of the measurement, which keeps
     the cell's gap attributable to the call. CPython frees a dropped 4.19M-tuple
     list in one GIL-held pass whichever thread drops it, and
-    ``_gap_and_wall_during`` would charge that teardown to whichever sample
+    ``gap_and_wall_during`` would charge that teardown to whichever sample
     discards the result: a caller-side cost in the caller's own frame, not a
     window of the call, and one no chunking can spread. docs/performance.md
     records that teardown tail as the list shape's cost and points at
@@ -2552,7 +1730,7 @@ def test_word_bounds_list_marshalling_keeps_the_event_loop_responsive(
     The returned list is HELD for the duration of the measurement, which keeps
     the cell's gap attributable to the call. CPython frees a dropped
     multi-million-tuple list in one GIL-held pass whichever thread drops it, and
-    ``_gap_and_wall_during`` would charge that teardown to whichever sample
+    ``gap_and_wall_during`` would charge that teardown to whichever sample
     discards the result: a caller-side cost in the caller's own frame, not a
     window of the call, and one no chunking can spread. docs/performance.md
     records that teardown tail as the list shape's cost and points at
@@ -3175,36 +2353,21 @@ def test_diff_opcodes_shuffled_pair_marshalling_band_is_pinned_against_regressio
         op_counts.append(len(opcodes))
         return opcodes
 
-    observed = [
-        asyncio.run(_gap_and_wall_during(lambda: asyncio.to_thread(op))) for _ in range(_SAMPLES)
-    ]
-    for gap, wall, _gap_cpu, _share, _wait in observed:
-        if gap < _DIFF_SHUFFLED_CEILING_S and gap < _RATIO_BUDGET * wall:
-            return
-    ratio_strikes = [t for t in observed if t[0] >= _RATIO_BUDGET * t[1]]
-    if not ratio_strikes:
-        _excuse_wall_pins("the diff_opcodes marshalling band", observed)
-        return
-    strikes = _gil_signature_strikes(ratio_strikes)
-    if not strikes:
-        _excuse_starvation("the diff_opcodes marshalling band", ratio_strikes)
-        return
-    if asyncio.run(_excusable_under_control("the diff_opcodes marshalling band", strikes)):
-        return
-    detail = "; ".join(
-        f"blocked {gap * 1000:.0f}ms of a {wall_ * 1000:.0f}ms operation "
-        f"({(gap / wall_ if wall_ else 0):.0%}, "
-        f"over the {_DIFF_SHUFFLED_CEILING_S * 1000:.0f}ms marshalling ceiling "
-        f"and/or the {_RATIO_BUDGET:.0%} ratio budget)"
-        for gap, wall_, _gap_cpu, _share, _wait in strikes
-    )
-    raise AssertionError(
-        f"the diff_opcodes marshalling band regressed in every one of {_SAMPLES} "
-        f"samples ({detail}; {op_counts[0]} opcodes in the pair): either the "
-        "opcode-list marshalling blew past its measured band (~10-15ms above "
-        "the ping floor for ~103k opcodes) or the diff lost its detach "
-        "(ratio ~1.0) (src/diff_impl.rs, tests/test_gil_release.py)"
-    )
+    try:
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(op),
+                ratio_budget=_RATIO_BUDGET,
+                samples=_SAMPLES,
+                abs_ceiling_s=_DIFF_SHUFFLED_CEILING_S,
+                subject="the diff_opcodes marshalling band",
+                regression="either the opcode-list marshalling blew past its "
+                "measured band (~10-15ms above the ping floor for ~103k opcodes) "
+                "or the diff lost its detach (ratio ~1.0) (src/diff_impl.rs)",
+            )
+        )
+    except AssertionError as error:
+        raise AssertionError(f"{error}; {op_counts[0]} opcodes in the pair") from error
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
@@ -3256,10 +2419,10 @@ _SEARCH_DENSE_RATIO_BUDGET = 0.90
 # pre-PR green runs' worst gaps (171.0-174.7ms) and its ratio share
 # (0.76-0.80). The gate's bound: a GIL-signature strike is excused only
 # under 4 x 174.7ms = 699ms of gap AND under max(0.90, 1.15 x 0.80) = 0.92
-# of ratio; a strike at/above either raises even in this advisory cell (the
-# lost detach at ratio ~1.0 convicts on the ratio axis; the observed
-# load-stretch of this band, 165 -> 217ms, stays under both bounds with
-# room to spare).
+# of ratio; a strike at/above either raises even in this advisory cell
+# unless the shared CPU-starvation control exception applies (the lost
+# detach at ratio ~1.0 convicts on the ratio axis; the observed load-stretch
+# of this band, 165 -> 217ms, stays under both bounds with room to spare).
 _SEARCH_DENSE_BAND_GAP_TOP_S = 0.1747
 _SEARCH_DENSE_BAND_RATIO_TOP = 0.80
 
@@ -3292,9 +2455,12 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     band-stretch excuse covers only GIL-signature strikes under 4 x 174.7ms
     = 699ms of gap AND under max(0.90, 1.15 x 0.80) = 0.92 of ratio (see
     ``_SEARCH_DENSE_BAND_GAP_TOP_S``); a strike at/above either raises even
-    in this advisory cell -- the lost-detach shape convicts on the ratio
-    axis, and the observed load-stretch (165 -> 217ms, ratio intact) stays
-    well inside both bounds.
+    in this advisory cell, except the shared control exception: a
+    ratio-budget strike past the bound still excused when every strike is
+    CPU-starved under ``SATURATED_CPU_SHARE`` inside the load-scaled gap
+    band and the idle-loop control cannot beat the smallest strike (the
+    observed load-stretch 165 -> 217ms, ratio intact, stays well inside both
+    bounds anyway).
 
     Guidance (recorded in docs/performance.md): ~0.13µs of GIL hold per
     match on a plain-``Vec`` list return: ~13ms at 100k matches (document
@@ -3310,39 +2476,30 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
         match_counts.append(len(matches))
         return matches
 
-    observed = [
-        asyncio.run(_gap_and_wall_during(lambda: asyncio.to_thread(op))) for _ in range(_SAMPLES)
-    ]
-    for gap, wall, _gap_cpu, _share, _wait in observed:
-        if gap < _SEARCH_DENSE_CEILING_S and gap < _SEARCH_DENSE_RATIO_BUDGET * wall:
-            return
-    ratio_strikes = [t for t in observed if t[0] >= _SEARCH_DENSE_RATIO_BUDGET * t[1]]
-    if not ratio_strikes:
-        _excuse_wall_pins("the find_patterns marshalling band", observed)
-        return
-    strikes = _gil_signature_strikes(ratio_strikes)
-    if not strikes:
-        _excuse_starvation("the find_patterns marshalling band", ratio_strikes)
-        return
     # The 0.90 budget is the advisory plain-``Vec`` list class (the by-design
-    # GIL-held match-list marshalling dominates the wall): the band pin is
-    # advisory under the doctrine, bounded by the magnitude gate -- a
-    # GIL-signature strike past the band's own magnitude raises here (the
-    # lost detach at ratio ~1.0 convicts on the ratio axis), only in-band
-    # stretches are excused with a record (the detach teeth live in the
-    # 0.30-budget cells and the sparse sibling's dense-counterpart).
-    _excuse_band_or_raise(
-        f"the find_patterns marshalling band ({match_counts[0]} matches in the corpus)",
-        strikes,
-        samples=_SAMPLES,
-        excused=len(observed) - len(strikes),
-        ratio_budget=_SEARCH_DENSE_RATIO_BUDGET,
-        band_top_s=_SEARCH_DENSE_BAND_GAP_TOP_S,
-        band_ratio_top=_SEARCH_DENSE_BAND_RATIO_TOP,
-        regression="either the match-list marshalling blew past its measured "
-        "band (~160-165ms above the ping floor for ~1.28M matches) or the "
-        "search lost its detach (ratio ~1.0) (src/search_impl.rs)",
-    )
+    # GIL-held match-list marshalling dominates the wall): the shared advisory
+    # verdict's magnitude gate, with the load-scaled gap band and control
+    # exception for a CPU-starved box.
+    try:
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(op),
+                ratio_budget=_SEARCH_DENSE_RATIO_BUDGET,
+                samples=_SAMPLES,
+                band_top_s=_SEARCH_DENSE_BAND_GAP_TOP_S,
+                band_ratio_top=_SEARCH_DENSE_BAND_RATIO_TOP,
+                abs_ceiling_s=_SEARCH_DENSE_CEILING_S,
+                subject="the find_patterns marshalling band",
+                regression="either the match-list marshalling blew past its "
+                "measured band (~160-165ms above the ping floor for ~1.28M "
+                "matches) or the search lost its detach (ratio ~1.0) "
+                "(src/search_impl.rs)",
+            )
+        )
+    except AssertionError as error:
+        raise AssertionError(
+            f"{error}; {match_counts[0]} matches in the corpus"
+        ) from error
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
@@ -3451,6 +2608,54 @@ def test_scrub_pii_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     )
 
 
+# Dense PII/secret report cells: one static-named match per fixed-width unit,
+# so an uninterrupted O(spans) dict loop would hold the GIL for the whole
+# report; the shared chunked builder keeps the worst gap in the dict-heavy
+# marshalling band and the static names allocate no per-span String.
+_PII_DENSE_MATCHES = 200_000
+_PII_DENSE_UNIT = "a@b.co "
+_SECRET_DENSE_MATCHES = 200_000
+_SECRET_DENSE_UNIT = "AKIA" "B2C4E6G8H1J3K5M9 "
+
+
+def test_scrub_pii_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.scrub_pii_report`` over 200,000 email matches: the recorded
+    pipeline and byte->char span rendering run under one ``py.detach``, and
+    the O(spans) span dict list is built through the shared chunked
+    marshalling with static ``contact_email`` names."""
+    corpus = _PII_DENSE_UNIT * _PII_DENSE_MATCHES
+    expected_unit = tors.scrub_pii(_PII_DENSE_UNIT, ["contact_email"], salt="")
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = tors.scrub_pii_report(corpus, ["contact_email"], salt="")
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert len(spans) == _PII_DENSE_MATCHES
+        held.append(report)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["text"] == expected_unit * _PII_DENSE_MATCHES
+        assert report["redacted"] == {"contact_email": _PII_DENSE_MATCHES}
+        assert report["skipped"] == {}
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert all(
+            span == {"type": "contact_email", "start": 7 * i, "end": 7 * i + 6}
+            for i, span in enumerate(spans)
+        )
+        held.clear()
+
+
 def _secrets_corpus(size_bytes: int) -> str:
     """Log-shaped text with one credential shape every other line (an
     AWS access key, a Slack token, a Stripe key, a GitHub token, a
@@ -3504,6 +2709,48 @@ def test_scrub_secrets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     asyncio.run(
         _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.scrub_secrets, corpus))
     )
+
+
+def test_scrub_secrets_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.scrub_secrets_report`` over 200,000 AWS-key matches: the
+    single-pass scan runs under ``py.detach``, and the dense span dict list is
+    built through the shared chunked marshalling with static ``aws_access_key``
+    names."""
+    corpus = _SECRET_DENSE_UNIT * _SECRET_DENSE_MATCHES
+    expected_unit = tors.scrub_secrets(
+        _SECRET_DENSE_UNIT, ["aws_access_key"], salt=""
+    )
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = tors.scrub_secrets_report(
+            corpus, ["aws_access_key"], salt=""
+        )
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert len(spans) == _SECRET_DENSE_MATCHES
+        held.append(report)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["text"] == expected_unit * _SECRET_DENSE_MATCHES
+        assert report["redacted"] == {"aws_access_key": _SECRET_DENSE_MATCHES}
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert all(
+            span
+            == {"type": "aws_access_key", "start": 21 * i, "end": 21 * i + 20}
+            for i, span in enumerate(spans)
+        )
+        held.clear()
 
 
 def _fold_corpus(size_bytes: int) -> str:
@@ -3730,8 +2977,9 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
     folds the whole text, scans both lanes, maps folded candidates back, and
     resolves the overlaps -- all inside its single ``py.detach``. The corpus
     is the non-identity fold shape with nothing for the consumer rules to
-    match, so the O(spans) dict marshalling that a span report otherwise pays
-    with the GIL held is absent here and the detached pass dominates.
+    match, so the O(spans) dict marshalling is absent here and the detached
+    pass dominates (the match-dense cell below pins that chunked marshalling
+    band directly).
 
     Measured on the dev box (ambient load ~4, 6 samples): worst gaps 12.1ms of
     65-67ms walls (ratio 0.18-0.19), the shared ratio budget holds with ~1.6x
@@ -3744,6 +2992,134 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
             lambda: asyncio.to_thread(_folded_span_report, redactor, corpus)
         )
     )
+
+
+# The match-dense report marshalling cells. A deterministic corpus with
+# one match per two-character unit, sized so an uninterrupted O(spans) dict
+# construction would hold the GIL well past the heartbeat budgets, while the
+# shared ``build_list_chunked`` cadence (~7ms, sampled every 4,096 items) keeps
+# the worst gap in the dict-heavy marshalling band the ``chunk_markdown`` cells
+# measure on this suite. Every cell asserts its exact non-empty output and
+# match count alongside the responsiveness check.
+_REPORT_DENSE_MATCHES = 200_000
+_REPORT_DENSE_LITERAL_UNIT = "x "
+_REPORT_DENSE_FOLDED_UNIT = "\uff58 "  # fullwidth x -> ASCII x under NFKC
+_REPORT_MARSHALLING_RATIO_BUDGET = 0.60
+
+
+def _dense_literal_redactor() -> tors.CompiledRedactor:
+    return tors.CompiledRedactor(
+        [tors.Rule.literals("dense_hit", ["x"], label="dense_label")]
+    )
+
+
+def _assert_dense_redactor_spans(
+    spans: list[dict[str, object]], count: int
+) -> None:
+    assert len(spans) == count
+    assert {span["rule"] for span in spans} == {"dense_hit"}
+    assert {span["label"] for span in spans} == {"dense_label"}
+    assert all(
+        span["start"] == 2 * index and span["end"] == 2 * index + 1
+        for index, span in enumerate(spans)
+    )
+    for index in (0, count // 2, count - 1):
+        start = 2 * index
+        assert spans[index] == {
+            "start": start,
+            "end": start + 1,
+            "rule": "dense_hit",
+            "label": "dense_label",
+        }
+
+
+def test_redactor_find_spans_match_dense_keeps_event_loop_responsive() -> None:
+    """``CompiledRedactor.find_spans`` on a match-dense 400k-character corpus
+    (200,000 spans): the document scan runs under ``py.detach`` and the
+    returned span dicts are built through the shared chunked marshalling, so
+    the dense O(spans) list never holds the GIL for one uninterrupted pass."""
+    redactor = _dense_literal_redactor()
+    corpus = _REPORT_DENSE_LITERAL_UNIT * _REPORT_DENSE_MATCHES
+    held: list[list[dict[str, object]]] = []
+
+    def call() -> int:
+        spans = redactor.find_spans(corpus)
+        assert len(spans) == _REPORT_DENSE_MATCHES
+        assert spans
+        held.append(spans)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        _assert_dense_redactor_spans(held[0], _REPORT_DENSE_MATCHES)
+        held.clear()
+
+
+def test_redactor_scrub_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``CompiledRedactor.scrub_report`` on the same dense corpus: the
+    report's span list is the same shared chunked dict list (attached
+    directly, never re-wrapped), and the report's text/counts stay exact."""
+    redactor = _dense_literal_redactor()
+    corpus = _REPORT_DENSE_LITERAL_UNIT * _REPORT_DENSE_MATCHES
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = redactor.scrub_report(corpus)
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        assert len(spans) == _REPORT_DENSE_MATCHES
+        held.append(report)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["text"] == "*** " * _REPORT_DENSE_MATCHES
+        assert report["counts"] == {"dense_hit": _REPORT_DENSE_MATCHES}
+        spans = report["spans"]
+        assert isinstance(spans, list)
+        _assert_dense_redactor_spans(spans, _REPORT_DENSE_MATCHES)
+        held.clear()
+
+
+def test_redactor_find_spans_folded_match_dense_keeps_event_loop_responsive() -> None:
+    """``CompiledRedactor.find_spans_folded`` over a non-identity NFKC fold
+    (fullwidth x -> ASCII x): the folded scan maps all 200,000 matches back to
+    the argument and marshals the same shared chunked span dict list."""
+    redactor = _dense_literal_redactor()
+    corpus = _REPORT_DENSE_FOLDED_UNIT * _REPORT_DENSE_MATCHES
+    held: list[list[dict[str, object]]] = []
+
+    def call() -> int:
+        spans = redactor.find_spans_folded(
+            corpus, mode="nfkc_invisible", resolve_overlaps=False
+        )
+        assert len(spans) == _REPORT_DENSE_MATCHES
+        held.append(spans)
+        return len(spans)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        _assert_dense_redactor_spans(held[0], _REPORT_DENSE_MATCHES)
+        held.clear()
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
@@ -4068,21 +3444,21 @@ def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
 
 
 @pytest.mark.parametrize(
-    "member",
+    ("member", "size_bytes"),
     [
-        "chunk_text",
-        "chunk_by_words",
-        "chunk_by_words_iter",
-        "chunk_by_sentences",
-        "chunk_by_paragraphs",
-        "chunk_by_paragraphs_iter",
-        "chunk_by_lines",
-        "chunk_by_lines_iter",
-        "chunk_hierarchical_default",
-        "chunk_hierarchical_line_first",
+        ("chunk_text", 32 * _MIB),
+        ("chunk_by_words", 12 * _MIB),
+        ("chunk_by_words_iter", 12 * _MIB),
+        ("chunk_by_sentences", 12 * _MIB),
+        ("chunk_by_paragraphs", 12 * _MIB),
+        ("chunk_by_paragraphs_iter", 12 * _MIB),
+        ("chunk_by_lines", 12 * _MIB),
+        ("chunk_by_lines_iter", 12 * _MIB),
+        ("chunk_hierarchical_default", 12 * _MIB),
+        ("chunk_hierarchical_line_first", 12 * _MIB),
     ],
     ids=[
-        "chunk_text-12MiB-ceiling-only",
+        "chunk_text-32MiB-ceiling-only",
         "chunk_by_words-12MiB-ceiling-only",
         "chunk_by_words_iter-12MiB-ceiling-only",
         "chunk_by_sentences-12MiB-ceiling-only",
@@ -4095,7 +3471,7 @@ def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     ],
 )
 def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
-    member: str,
+    member: str, size_bytes: int
 ) -> None:
     """The chunking family's GIL claim, pinned directly for the first time:
     every ``chunk_*`` function's docs say "GIL model: identical to
@@ -4106,7 +3482,8 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     its own direct loop-responsiveness cell. One parametrized
     cell over the family's members (the ``test_utf8_is_valid`` cell's
     corpus-kind parametrize grain, applied to API members), every member
-    over the same line-heavy chatlog corpus at 12 MiB: the
+    over the same line-heavy chatlog corpus (32 MiB for ``chunk_text`` so its
+    post-fast-path held wall still clears the ceiling, 12 MiB for the others): the
     chat-thread/log shape the ``chunk_by_lines_iter``/``chunk_by_words_iter``
     docstrings justify the streaming spellings with and the ``["\n", None]``
     hierarchy splice exists for: ~185k content lines, ~37k blank-line-
@@ -4114,9 +3491,10 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
 
     Per-member parameters (``_chunk_family_calls``), sized for
     piece-count-heavy outputs where the O(chunks) marshalling is real
-    but well under the plain-``Vec`` list class's 3.67M-span scale (measured
-    piece counts at 12 MiB): ``chunk_text``/``chunk_hierarchical`` default at
-    ``max_chars=200`` (64,278 / 111,024 pieces); ``chunk_by_words`` (and
+    but well under the plain-``Vec`` list class's 3.67M-span scale:
+    ``chunk_text``/``chunk_hierarchical`` default at ``max_chars=200``
+    (64,278 / 111,024 pieces at 12 MiB; ``chunk_text``'s green fixture is
+    32 MiB for the held-wall margin described below); ``chunk_by_words`` (and
     the ``_iter`` full drain) at 20 words per chunk (129,528 pieces,
     1/28th of the 3.67M word segments 12 MiB of prose yields: the
     sentence_bounds band class, not
@@ -4158,13 +3536,13 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       blows the 100ms ceiling in every sample. The ceiling alone is NOT
       the pin -- a lost detach excused as an "advisory band" falsified
       that: the pin is the magnitude-gated
-      verdict (``_excuse_band_or_raise``, via this cell's per-member
+      verdict (``_excuse_band_or_raise`` in tests/loop_harness.py, via this cell's per-member
       band inputs ``_FAMILY_BAND_GAP_TOP_S``). Each member's by-design
       blocked-ms band (its pre-PR green worst gaps, listed per member
       below) arms the gate: a GIL-signature strike at/above 4x the
       member's band top raises even in these ceiling-only cells, and
-      every member's held wall sits past that bound (chunk_text 395-451ms
-      held vs a 52ms bound; chunk_by_words 170-175ms vs 78ms;
+      every member's held wall sits past that bound (chunk_text 534-683ms
+      held at 32 MiB vs a 52ms bound; chunk_by_words 170-175ms vs 78ms;
       chunk_by_sentences 187-190ms vs 43ms; the default hierarchy
       194-204ms vs 61ms; line-first at ``max_chars=40`` 400-409ms vs
       167ms), while the by-design bands themselves stay far under it.
@@ -4180,17 +3558,24 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       347-416ms held ~3.5-4.2x) sit close enough that a box ~2x faster
       could pull a held wall under 100ms -- the magnitude gate still
       convicts there (the held walls sit 2.2-4x past the members' band
-      bounds); ``chunk_text`` (~395-451ms) and the line-first leg at
-      ``max_chars=40`` (~400-409ms, ~4.1x the ceiling when held) stay
-      discriminating on every box this suite has measured.
+      bounds); the line-first leg at ``max_chars=40`` (~400-409ms, ~4.1x
+      the ceiling when held) stays discriminating on every box this
+      suite has measured. The text fast paths shrank ``chunk_text``'s
+      quiet 12 MiB wall to ~70ms, below the ceiling and therefore clean
+      before the magnitude gate could run. Its green twin consequently
+      uses the same 32 MiB fixture as the red-side row (534-683ms held),
+      restoring the ceiling's discriminating power instead of proving it
+      only at a size the green cell does not exercise.
 
     Measured (3 samples per member; the marshalling-heaviest members
     take 6: a 3-sample window can miss the end-of-call marshalling
     alignment; worst gap of wall, ratio in parentheses):
 
-    - ``chunk_text``: 10.2-13.1ms of 395-451ms walls (0.02-0.03): the
-      ping floor plus up to ~2.5ms of 2-tuple marshalling for 64,278
-      pieces; ceiling margin ~7.6x.
+    - ``chunk_text``: the 32 MiB green fixture keeps the detached call's
+      marshalling residue under the 100ms ceiling while its inline twin
+      holds for 534-683ms. The former 12 MiB fixture could finish an inline
+      hold in ~70ms after the text fast paths, making the ceiling-only green
+      cell accept the exact lost-detach shape it was meant to reject.
     - ``chunk_by_words``: 10.4-19.4ms of 170-175ms walls (0.06-0.11):
       the floor plus ~0-9ms of GIL-held 2-tuple construction for
       129,528 pieces (~0.005-0.07µs per piece, the word family's
@@ -4237,7 +3622,7 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     floor at 64-130k pieces, ~20-31ms at 370k; every member far under
     the ceiling, none near the several-hundred-ms holds a plain-``Vec`` return
     reaches at the word family's 3.67M-span scale."""
-    corpus = _CORPORA["chatlog"](12 * _MIB)
+    corpus = _CORPORA["chatlog"](size_bytes)
     calls = _chunk_family_calls(corpus)
     asyncio.run(
         _assert_loop_stays_responsive(
@@ -4858,7 +4243,7 @@ def test_the_gil_held_url_red_sides_fail_their_budgets_in_every_sample() -> None
     ``urllib.parse.quote``'s core (the ``<200 KB`` statement; see
     ``_quote_unchunked_core``) holds the GIL for its whole duration, so
     the budgets tors's quote cells above pass must be failed by it in
-    every sample, judged by the same ``_budget_misses`` list the green
+    every sample, judged by the same ``budget_misses`` list the green
     cells use. Measured on the dev box (ambient load 4.1-11.8, 3
     samples, 12 MiB prose): worst gaps 179.8-187.8ms of 180.0-188.0ms
     walls: ratio 0.999, the whole-text hold, missing both budgets in
@@ -4950,7 +4335,7 @@ def test_urllib_quote_and_unquote_red_sides_measured_value_parity_and_recorded()
 
 # The bulk wall race's tolerance margin: tors's measured wall (~65ms)
 # against difflib's (~3.4s) is a ratio of ~0.02, so 0.25 leaves >10x
-# headroom; the _DIFF_WALL_MARGIN precedent (the assertion pins the
+# headroom; the _DIFF_CPU_MARGIN precedent (the assertion pins the
 # quadratic-vs-native relationship, not a close race).
 _GCM_WALL_MARGIN = 0.25
 
@@ -5112,11 +4497,11 @@ def test_dedup_near_dup_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     )
 
 
-def _lsh_signatures(n_sigs: int = 4_000, num_perm: int = 128) -> list[list[int]]:
+def _lsh_signatures(n_sigs: int = 8_000, num_perm: int = 128) -> list[list[int]]:
     """Signature-DISTINCT random u64 signatures (one shared rng, fixed
-    seed): no bucket sharing, so the banding pass runs its full hashing
-    sweep and emits (almost) no pairs, the shape the release claim is
-    about. Built once per cell; ~4.3k x 128 Python ints is ~2s of
+    seed): no bucket sharing, so the banding passes run its full hashing
+    sweeps and emit (almost) no pairs, the shape the release claim is
+    about. Built once per cell; ~8.3k x 128 Python ints is ~4s of
     setup, paid once."""
     import random
 
@@ -5124,7 +4509,7 @@ def _lsh_signatures(n_sigs: int = 4_000, num_perm: int = 128) -> list[list[int]]
     return [[rng.getrandbits(64) for _ in range(num_perm)] for _ in range(n_sigs)]
 
 
-@pytest.mark.parametrize("size", [(4_000, 128)], ids=["4k-sigs"])
+@pytest.mark.parametrize("size", [(8_000, 128)], ids=["8k-sigs"])
 def test_lsh_candidates_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size: tuple[int, int],
 ) -> None:
@@ -5132,26 +4517,31 @@ def test_lsh_candidates_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     extraction per element, the standard arg-walk class over
     n * num_perm Python ints -- a structurally large GIL-held residue,
     the content_hash class, hence the per-cell ratio budget) runs under
-    the GIL, then the WHOLE banding pass (hash every band, bucket it,
-    emit pairs) under one ``py.detach`` -- the pass is pure native,
-    detach end to end -- and the residue is the O(pairs) tuple-list
+    the GIL, then the WHOLE banding pass (hash every band, sort the flat
+    postings, emit pairs) under one ``py.detach`` -- the pass is pure
+    native, detach end to end -- and the residue is the O(pairs) tuple-list
     marshalling.
 
-    Measured on the dev box (ambient load ~2, 3 samples per cell, 4k
-    signatures x 128 rows, bands=32/rows=4, all-distinct signatures so
-    the hashing sweep runs at full length): worst gaps 32-53ms of
-    68-86ms walls (ratios 0.47-0.61), the walk the dominant share, the
-    detached pass the rest. The advisory verdict's magnitude bound (the
-    lost-detach case): the band-stretch excuse covers only GIL-signature
-    strikes under 4 x 53ms = 212ms of gap AND under max(0.75, 1.15 x 0.61)
-    = 0.75 of ratio (``_LSH_BAND_GAP_TOP_S``); a strike at/above either
-    raises even in this advisory cell."""
+    #595's flat-posting rewrite sped the detached banding pass, so the old
+    4k-signature/32-band/4-row shape became extraction-dominated (~0.88-0.90
+    ratio, past the 0.75 budget and nearly indistinguishable from a lost
+    detach). This 8k-signature/128-band/1-row shape keeps the full
+    O(n * num_perm) hashing sweep and adds flat-posting sort work, restoring
+    a measurable detached share: measured gap ~18ms of ~40ms wall (ratios
+    0.44-0.46 across 8 samples), below the 0.61 band top and 0.75 ratio
+    budget, while a lost detach holds the whole ~40ms (~1.0) and fails
+    loudly. The advisory verdict's magnitude bound (the lost-detach case):
+    the band-stretch excuse covers only GIL-signature strikes under
+    4 x 53ms = 212ms of gap AND under max(0.75, 1.15 x 0.61) = 0.75 of
+    ratio (``_LSH_BAND_GAP_TOP_S``); a strike at/above either raises even in
+    this advisory cell unless the shared CPU-starvation control exception
+    applies."""
     n_sigs, num_perm = size
     signatures = _lsh_signatures(n_sigs, num_perm)
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(
-                tors.lsh_candidates, signatures, bands=32, rows=num_perm // 32
+                tors.lsh_candidates, signatures, bands=128, rows=num_perm // 128
             ),
             ratio_budget=_LSH_RATIO_BUDGET,
             band_top_s=_LSH_BAND_GAP_TOP_S,
@@ -5201,7 +4591,8 @@ def test_content_hash_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     band-stretch excuse covers only GIL-signature strikes under 4 x 32.2ms
     = 129ms of gap AND under max(0.80, 1.15 x 0.60) = 0.80 of ratio (see
     ``_CONTENT_HASH_BAND_GAP_TOP_S``); a strike at/above either raises
-    even in this advisory cell."""
+    even in this advisory cell unless the shared CPU-starvation control
+    exception applies."""
     obj = content_object(size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(
@@ -5238,7 +4629,7 @@ def test_canonical_json_jcs_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     serialization, the ratio ~1.0 the budget separates.
 
     Because ``_JCS_TEXT_RATIO_BUDGET`` (0.60) sits below
-    ``_ADVISORY_RATIO_BUDGET`` (0.75), this cell uses the standard
+    ``ADVISORY_RATIO_BUDGET`` (0.75), this cell uses the standard
     non-advisory Tier 4 idle-loop control verdict like the sibling 0.60
     cells."""
     obj = content_object(size_bytes)
@@ -5479,34 +4870,17 @@ def test_uuid_helpers_batch_loop_keeps_the_event_loop_at_heartbeat_granularity(
     def consume() -> int:
         return sum(1 for _ in range(_UUID_BATCH_CALLS) if call() is not None)
 
-    observed = [
-        asyncio.run(_gap_and_wall_during(lambda: asyncio.to_thread(consume)))
-        for _ in range(_SAMPLES)
-    ]
-    for gap, wall, _gap_cpu, _share, _wait in observed:
-        if gap < _UUID_CELL_CEILING_S and gap < _RATIO_BUDGET * wall:
-            return
-    ratio_strikes = [t for t in observed if t[0] >= _RATIO_BUDGET * t[1]]
-    if not ratio_strikes:
-        _excuse_wall_pins("the uuid helper batch loop", observed)
-        return
-    strikes = _gil_signature_strikes(ratio_strikes)
-    if not strikes:
-        _excuse_starvation("the uuid helper batch loop", ratio_strikes)
-        return
-    if asyncio.run(_excusable_under_control("the uuid helper batch loop", strikes)):
-        return
-    detail = "; ".join(
-        f"blocked {gap * 1000:.0f}ms of a {wall * 1000:.0f}ms batch "
-        f"({gap / wall:.0%}, over the {_UUID_CELL_CEILING_S * 1000:.0f}ms ceiling "
-        f"and/or the {_RATIO_BUDGET:.0%} ratio budget)"
-        for gap, wall, _gap_cpu, _share, _wait in strikes
-    )
-    raise AssertionError(
-        f"the uuid helper batch loop regressed in every one of {_SAMPLES} samples "
-        f"({detail}): either a per-call GIL-held residue grew into the hundreds "
-        "of ms or the loop lost its responsiveness class (src/py/uuid.rs, "
-        "tests/test_gil_release.py)"
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(consume),
+            ratio_budget=_RATIO_BUDGET,
+            samples=_SAMPLES,
+            abs_ceiling_s=_UUID_CELL_CEILING_S,
+            subject="the uuid helper batch loop",
+            regression="either a per-call GIL-held residue grew into the "
+            "hundreds of ms or the loop lost its responsiveness class "
+            "(src/py/uuid.rs)",
+        )
     )
 
 
@@ -5637,7 +5011,8 @@ def test_rank_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -
     band-stretch excuse covers only GIL-signature strikes under 4 x 28.4ms
     = 114ms of gap AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (see
     ``_RANK_BAND_GAP_TOP_S``); a strike at/above either raises even in
-    this advisory cell."""
+    this advisory cell unless the shared CPU-starvation control exception
+    applies."""
     lists = _ranked_lists(200_000)
 
     def run_four() -> None:
@@ -5680,7 +5055,8 @@ def test_weighted_rank_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     excuse covers only GIL-signature strikes under 4 x 28.4ms = 114ms of
     gap AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (the
     rank_fuse cell's, see ``_RANK_BAND_GAP_TOP_S``); a strike at/above
-    either raises even in this advisory cell."""
+    either raises even in this advisory cell unless the shared
+    CPU-starvation control exception applies."""
     lists = _ranked_lists(400_000)
     weights = [2.0, 1.0, 1.0, 1.0, 0.5]
     asyncio.run(
@@ -5746,8 +5122,9 @@ def test_score_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() 
     worst, ~0.74 x its 230ms wall; this box's own measured top is
     32.6ms) AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (see
     ``_SCORE_FUSE_BAND_GAP_TOP_S``); a strike at/above either raises
-    even in this advisory cell -- the lost-detach shape (ratio ~1.0)
-    convicts on the ratio axis."""
+    even in this advisory cell unless the shared CPU-starvation control
+    exception applies -- the lost-detach shape (ratio ~1.0) convicts on
+    the ratio axis on a non-starved box."""
     lists = _scored_lists_for_gil(200_000)
     asyncio.run(
         _assert_loop_stays_responsive(
@@ -5785,59 +5162,147 @@ def test_ndcg_at_k_on_a_large_ranking_keeps_the_loop_under_the_ceiling() -> None
     )
 
 
-# The ground_sentences cell's advisory-band magnitude gate input (see
-# ``_strikes_within_band``): the by-design 4-key dict marshalling band --
-# measured ~40-50ms worst gaps at 3 MiB (~55k sentences). The gate's
-# bound: 4 x 50ms = 200ms of gap (the cell is ceiling-only, gap axis
-# only); a GIL-signature strike at/above it raises even in this advisory
-# cell (a held whole pass walls ~400ms and convicts; the observed band
-# sits 4x under the bound).
-_GROUND_SENTENCES_BAND_GAP_TOP_S = 0.050
-
-
 def test_ground_sentences_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
-    """The grounding batch's GIL claim, pinned directly (the chunk-family
-    cell's shape): the whole segment/tokenize/score pass (sentence
-    segmentation, the grounding tokenizer, and every sentence's ROUGE-W DP)
-    runs under one ``py.detach``, and the GIL-held residue is the
-    O(sentences) 4-key dict marshalling (the plain-``Vec`` list class;
-    ~222k sentences at 12 MiB of the chatlog corpus, the
-    sentence_bounds cell's segment density).
-
-    Ceiling-only (``ratio_budget=None``, the chunk-family precedent): the
-    sentence dicts' marshalling is the family's documented residue class,
-    and the walls sit where a detach regression (the whole pass held)
-    blows the 100ms ceiling in every sample. The ceiling alone is NOT the
-    pin -- the pin is the magnitude-gated verdict (the chunk-family
-    cell's, ``_GROUND_SENTENCES_BAND_GAP_TOP_S``): the red side is
-    asserted mechanically by the module's shared harness (a GIL-held
-    whole pass holds at ratio ~1.0) and convicts through the gate.
-
-    Corpus size 3 MiB, deliberately under the suite's 12 MiB default:
-    the per-sentence residue is a 4-KEY dict (~0.7-0.8µs each, a hash
-    table, not a 2-tuple), so at 12 MiB of the chatlog corpus (~222k
-    sentences) the marshalling alone is ~170ms, past the 100ms ceiling,
-    a budget the residue can never meet (the sentence_bounds list cell's
-    2-tuples are ~5x cheaper per element). At 3 MiB (~55k sentences,
-    measured ~40-50ms worst gaps of ~400ms walls: the ping floor plus
-    the dict band, ~2x margin) the ceiling-only cell passes as designed
-    and a held pass (~400ms) still misses the ceiling in every sample.
-
-    The advisory verdict's magnitude bound (the lost-detach case): the
-    band-stretch excuse covers only GIL-signature strikes under 4 x 50ms
-    = 200ms of gap (``_GROUND_SENTENCES_BAND_GAP_TOP_S``, the gap axis
-    only -- the cell is ceiling-only); a strike at/above it raises even
-    in this advisory cell, and the held pass's ~400ms sits 2x past it."""
+    """The grounding batch's GIL claim, pinned directly: the whole
+    segment/tokenize/score pass (sentence segmentation, the grounding
+    tokenizer, and every sentence's ROUGE-W DP) runs under one
+    ``py.detach``, and the O(sentences) 4-key dict marshalling is built
+    through the shared chunked builder (the dense ``ground_sentences`` cell
+    below pins the marshalling band on its own; this cell keeps the real
+    query-scoring pass at 3 MiB of the chatlog corpus, ~55k sentences)."""
     corpus = _CORPORA["chatlog"](3 * _MIB)
-    asyncio.run(
-        _assert_loop_stays_responsive(
-            lambda: asyncio.to_thread(
-                tors.ground_sentences, corpus, "torque spec window acknowledged"
-            ),
-            ratio_budget=None,
-            band_top_s=_GROUND_SENTENCES_BAND_GAP_TOP_S,
+    expected_sentences = len(tors.sentence_bounds(corpus))
+    assert expected_sentences > 50_000
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        result = tors.ground_sentences(corpus, "torque spec window acknowledged")
+        sentences = result["sentences"]
+        assert isinstance(sentences, list)
+        assert len(sentences) == expected_sentences
+        held.append(result)
+        return len(sentences)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+            )
         )
-    )
+        sentences = held[0]["sentences"]
+        assert isinstance(sentences, list)
+        assert sentences[0]["start"] == 0
+        assert sentences[-1]["end"] == len(corpus)
+        for index in (0, len(sentences) // 2, len(sentences) - 1):
+            entry = sentences[index]
+            assert corpus[entry["start"] : entry["end"]] == entry["text"]
+        held.clear()
+
+
+# Dense grounding report corpora: one short sentence per fixed-width unit, so
+# the O(sentences) dict list is the dominant ``chunked builder`` band while
+# the detached segmentation/extraction pass stays cheap.
+_GROUNDING_DENSE_SENTENCES = 200_000
+_GROUNDING_DENSE_SENTENCE = "A. "
+
+
+def test_ground_sentences_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.ground_sentences`` over 200,000 sentences (token-free query, so
+    the detached pass is segmentation plus text extraction and the O(sentences)
+    dict marshalling is the exposed band): asserts the exact dense report and
+    heartbeat responsiveness through the shared chunked marshalling."""
+    sentence = _GROUNDING_DENSE_SENTENCE
+    corpus = sentence * _GROUNDING_DENSE_SENTENCES
+    assert tors.sentence_bounds(sentence) == [(0, len(sentence))]
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        result = tors.ground_sentences(corpus, "")
+        sentences = result["sentences"]
+        assert isinstance(sentences, list)
+        assert len(sentences) == _GROUNDING_DENSE_SENTENCES
+        held.append(result)
+        return len(sentences)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        result = held[0]
+        assert result["score"] == 0.0
+        entries = result["sentences"]
+        assert isinstance(entries, list)
+        width = len(sentence)
+        assert all(
+            entry
+            == {
+                "text": sentence,
+                "start": width * index,
+                "end": width * (index + 1),
+                "score": 0.0,
+            }
+            for index, entry in enumerate(entries)
+        )
+        held.clear()
+
+
+def test_grounding_report_match_dense_keeps_event_loop_responsive() -> None:
+    """``tors.grounding_report`` over the same 200,000 sentences with no
+    sources: the detached pass segments and extracts every reported sentence,
+    and the 6-key sentence dict list is built through the shared chunked
+    marshalling; the exact report shape and count are asserted alongside the
+    heartbeat budget."""
+    sentence = _GROUNDING_DENSE_SENTENCE
+    corpus = sentence * _GROUNDING_DENSE_SENTENCES
+    held: list[dict[str, object]] = []
+
+    def call() -> int:
+        report = tors.grounding_report(corpus, [])
+        sentences = report["sentences"]
+        assert isinstance(sentences, list)
+        assert len(sentences) == _GROUNDING_DENSE_SENTENCES
+        held.append(report)
+        return len(sentences)
+
+    with _without_cyclic_gc():
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(call),
+                ratio_budget=_REPORT_MARSHALLING_RATIO_BUDGET,
+                samples=2,
+            )
+        )
+        report = held[0]
+        assert report["aggregate"] == {
+            "grounded_ratio": 0.0,
+            "grounded": 0,
+            "sentences": _GROUNDING_DENSE_SENTENCES,
+            "mean_score": 0.0,
+            "best_score": 0.0,
+            "coverage": 0.0,
+            "query_score": 0.0,
+        }
+        entries = report["sentences"]
+        assert isinstance(entries, list)
+        width = len(sentence)
+        assert all(
+            entry
+            == {
+                "text": sentence,
+                "start": width * index,
+                "end": width * (index + 1),
+                "best_source": None,
+                "score": 0.0,
+                "grounded": False,
+            }
+            for index, entry in enumerate(entries)
+        )
+        held.clear()
 
 
 def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
@@ -5863,6 +5328,93 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
             ratio_budget=None,
         )
     )
+
+
+# ---- chunk_quality (the LREC 2026 integrity/cohesion metrics) ---------------
+#
+# The quality pass's GIL model (src/py/chunk.rs's docstring): the text's
+# codepoint length read O(1) from the str's own cached count, the O(spans)
+# `chunks` walk and the tau validation under the GIL, then the whole
+# segment/shingle/score pass under one py.detach. The corpus is
+# deliberately NON-ASCII (accented Latin + CJK + astral emoji, mixed
+# script): this entry point used to walk the whole text under the GIL
+# before its detach: `text.chars().count()` decoded every scalar to
+# bound the span walk, and the bound is now the str object's cached
+# codepoint count, so the walk is the only pre-detach residue beyond
+# the standard str-in argument borrow (the one-time UTF-8
+# materialization, cached on the object; src/lib.rs's str-in class).
+# Measured with the scan present (red side, the corpus at 12 MiB): worst
+# heartbeat gap 40ms of a 1.2-1.5s wall (ratio 0.03); with the O(1)
+# bound (green), the gap sits at the 10ms ping floor (20-50ms under
+# ambient load), and a lost detach holds the whole wall (ratio ~1.0),
+# which the ratio budget convicts. The 10ms ping granularity cannot
+# isolate a ~10ms scan-class hold from ambient jitter at any corpus the
+# lane can afford (the red and green worst gaps overlap under load).
+# The exact scores below protect numerical output, and the codepoint-bound
+# pins in tests/test_chunk_quality.py and tests/test_chunk_to_budget.py
+# protect offset units; neither detects a behavior-identical per-call
+# recount. This cell pins the detach and non-ASCII exactness, while the
+# binding's O(1) codepoint read is the scan-removal mechanism. The cell
+# runs the corpus at 2 MiB so the wall (~0.5s) stays one the ceiling can
+# bound sanely (the grounding_coverage precedent); the megabyte-scale
+# cost shape is the perf lane's and the bench's job.
+
+# The mixed-script non-ASCII unit shared by the chunk_quality cell and the
+# chunk_to_offsets cell's non-ASCII leg: accented Latin (2-byte), CJK
+# ideographs (3-byte), and an astral emoji + variation selector (4+3
+# bytes, two codepoints) per sentence, so the byte and codepoint lengths
+# diverge on every sentence and neither an ASCII fast path nor a
+# byte-length bound could pass for the codepoint arithmetic. Sentence-
+# terminated prose, so the UAX #29 sentence segmentation integrity scores
+# over real blocks. The local-corpus precedent (chatlog above): only this
+# module's cells consume it.
+_NON_ASCII_PROSE_UNIT = (
+    "Der öl-Probe 午後の油サンプル検査 was reviewed at 14:30 and signed off by Herr Müller. "
+    "Die Montage 🛠️ verlief ohne Zwischenfälle und der Bericht wurde um 15:00 gespeichert. "
+)
+
+
+def non_ascii_prose(target_bytes: int) -> str:
+    """The mixed-script non-ASCII corpus, unit-quantized to ``target_bytes``
+    (UTF-8, like every corpus builder's sizing)."""
+    return _NON_ASCII_PROSE_UNIT * max(
+        1, target_bytes // len(_NON_ASCII_PROSE_UNIT.encode("utf-8"))
+    )
+
+
+# The exact scores the mixed-script corpus pins: the corpus and
+# span set are fully deterministic (the UAX #29 segmenters, the width-3
+# shingle hashes, and the float summation order are all fixed), so the
+# mean-Dice cohesion and the sentence-crossing integrity are constants,
+# the same known-answer-pin shape tests/test_chunk_quality.py uses for
+# its hand vectors. Re-derive and re-pin these on a segmenter version
+# bump (the sentence_bounds cell's re-sizing precedent).
+_NON_ASCII_QUALITY_PIN: dict[str, float] = {
+    "integrity": 0.9591948264869296,
+    "cohesion": 0.6140979689365091,
+}
+
+
+def test_chunk_quality_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
+    """The quality pass's GIL claim over a 2 MiB mixed-script document:
+    the O(1) codepoint bound, the O(spans) `chunks` walk (~900 spans at
+    ``max_chars=2000``) and the tau validation are the whole GIL-held
+    residue, and the segment/shingle/score pass (the wall) is one
+    ``py.detach``. The corpus is non-ASCII end to end so the old
+    pre-detach ``chars().count()`` scan's path is genuinely exercised
+    (an ASCII corpus would hide it behind the byte==codepoint identity),
+    and the threaded call asserts the corpus's exact pinned scores, not
+    just its timing (a cell that fired without scoring would pass
+    vacuously)."""
+    corpus = non_ascii_prose(2 * _MIB)
+    chunks = tors.chunk_text(corpus, 2000)
+    assert len(chunks) > 500, f"repro scale lost: {len(chunks)} spans"
+
+    def call() -> None:
+        quality = tors.chunk_quality(chunks, corpus)
+        assert quality == _NON_ASCII_QUALITY_PIN, quality
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(call)))
 
 
 # ---- token-budget chunking (chunk_to_budget / chunk_to_offsets) -------------
@@ -5911,6 +5463,14 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
 #   never by the call.
 
 
+def _ascii_offsets_corpus(target_bytes: int) -> str:
+    """The plain-ASCII chatlog-line unit the ASCII leg's measured band was
+    taken on, unit-quantized to ``target_bytes`` (the original inline
+    spelling, parametrized so the non-ASCII leg could join it)."""
+    unit = "speaker: message with a few words and a number 42.\n"
+    return unit * (target_bytes // len(unit))
+
+
 def _budget_token_spans(corpus: str) -> list[tuple[int, int]]:
     """Word-aligned token spans (the HuggingFace ``Encoding.offsets``
     shape: one (start, end) pair per token, whitespace untokenized),
@@ -5943,21 +5503,44 @@ def _busy_token_counter(text: str) -> int:
     return count(text)
 
 
-def test_chunk_to_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -> None:
-    """The GIL-free spelling's claim, at 2 MiB with 493,440 token spans:
-    the argument walk's contiguous GIL hold (the extraction class) and
-    the end-of-call marshalling stay inside the bespoke 0.60 ratio
-    budget and the 100ms ceiling; the pack itself is one py.detach. See
-    the section note above for the band and the budget."""
-    unit = "speaker: message with a few words and a number 42.\n"
-    corpus = unit * (2 * 1024 * 1024 // len(unit))
+@pytest.mark.parametrize(
+    "corpus_builder", [_ascii_offsets_corpus, non_ascii_prose], ids=["2MiB-ascii", "2MiB-non-ascii"]
+)
+def test_chunk_to_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    corpus_builder: Callable[[int], str],
+) -> None:
+    """The GIL-free spelling's claim, at 2 MiB with ~0.4-0.5M token
+    spans: the argument walk's contiguous GIL hold (the extraction
+    class) and the end-of-call marshalling stay inside the bespoke 0.60
+    ratio budget and the 100ms ceiling; the pack itself is one
+    py.detach. See the section note above for the band and the budget.
+    The ASCII leg carries the measured band the budget was derived from
+    (0.25-0.29: 493,440 token spans, extraction ~19ms of 65-73ms walls,
+    ambient load 1-2; 0.60 sits ~2x above the band and ~40% below the
+    ~1.0 a detach regression shows). The non-ASCII leg runs the
+    mixed-script corpus so the pre-detach codepoint bound genuinely
+    exercises the non-ASCII path: the binding replaced `char_count`'s
+    per-call text walk with the str object's O(1) cached count, and
+    asserts the threaded pack's offsets exactly against the synchronous
+    call's."""
+    corpus = corpus_builder(2 * _MIB)
     spans = _budget_token_spans(corpus)
+    assert len(spans) > 400_000, f"repro scale lost: {len(spans)} token spans"
+    expected = tors.chunk_to_offsets(corpus, spans, max_tokens=200)
+    held: list[list[tuple[int, int]]] = []
+
+    def call() -> int:
+        offsets = tors.chunk_to_offsets(corpus, spans, max_tokens=200)
+        held.append(offsets)
+        return len(offsets)
+
     asyncio.run(
         _assert_loop_stays_responsive(
-            lambda: asyncio.to_thread(tors.chunk_to_offsets, corpus, spans, max_tokens=200),
+            lambda: asyncio.to_thread(call),
             ratio_budget=0.60,
         )
     )
+    assert held[0] == expected
 
 
 def test_chunk_to_budget_fast_counter_keeps_the_loop_at_heartbeat_granularity() -> None:
@@ -6045,19 +5628,25 @@ def test_chunk_to_budget_sub_interval_counter_avoids_gil_switch_livelock() -> No
     )
 
 
+_TRUNCATE_CORPUS_BYTES = 48 * _MIB
+_TRUNCATE_CUT_BYTES = _TRUNCATE_CORPUS_BYTES // 2
+
+
 @pytest.mark.parametrize(
     "op",
     [
-        lambda corpus: tors.truncate_to_bounds(corpus, 6 * _MIB, boundary="word"),
+        lambda corpus: tors.truncate_to_bounds(
+            corpus, _TRUNCATE_CUT_BYTES, boundary="word"
+        ),
         lambda corpus: tors.truncate_to_bytes(
-            corpus, 6 * _MIB, boundary="word", ellipsis="\u2026"
+            corpus, _TRUNCATE_CUT_BYTES, boundary="word", ellipsis="\u2026"
         ),
         lambda corpus: tors.truncate_suffix_to_bounds(corpus, 1000, boundary="sentence"),
     ],
     ids=[
-        "truncate_to_bounds-12MiB",
-        "truncate_to_bytes-12MiB",
-        "truncate_suffix_to_bounds-12MiB",
+        "truncate_to_bounds-48MiB",
+        "truncate_to_bytes-48MiB",
+        "truncate_suffix_to_bounds-48MiB",
     ],
 )
 def test_truncate_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
@@ -6067,17 +5656,22 @@ def test_truncate_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     ``detached_transform`` (``py.detach``), leaving only the argument borrow
     and O(output) string marshalling on the GIL.
 
-    On 12 MiB ASCII prose, ``truncate_to_bounds`` at ``max_chars=6 MiB``
-    ``"word"`` walks ~6 MiB of graphemes and words (~115ms wall),
-    ``truncate_to_bytes`` at ``max_bytes=6 MiB`` ``"word"`` runs the same
-    6 MiB prefix walk with the budget measured in bytes, and
+    On 48 MiB ASCII prose, ``truncate_to_bounds`` at ``max_chars=24 MiB``
+    (half the corpus) ``"word"`` walks the prefix of graphemes and words,
+    ``truncate_to_bytes`` at ``max_bytes=24 MiB`` ``"word"`` runs the same
+    prefix walk with the budget measured in bytes, and
     ``truncate_suffix_to_bounds`` at ``max_chars=1000`` ``"sentence"`` walks
-    the full 12 MiB prose forward (~150ms wall; pure-ASCII ``"word"`` slices
-    near the tail and finishes under the 10ms ping floor, where a held call
-    would be invisible). Every wall clears the 10ms ping floor by >10x so
-    both shared budgets (0.30 ratio, 100ms ceiling) discriminate a detach
-    regression cleanly."""
-    corpus = prose(12 * _MIB)
+    the full 48 MiB prose forward. The corpus is sized so every operation's
+    wall clears the 10ms heartbeat floor by a wide margin even on fast CI
+    CPUs: at 12 MiB a fast truncate wall is only a few times the floor, so
+    the floor's own worst-case gap can approach the 0.30 ratio budget and
+    flake independent of any regression, while 48 MiB pushes the wall into
+    the hundreds of milliseconds and leaves wide ratio margin while a lost
+    detach still holds the whole wall at ratio ~1.0. Pure-ASCII ``"word"``
+    suffix truncation slices near the tail and finishes under the floor,
+    where a held call would be invisible, which is why the suffix leg uses
+    ``"sentence"`` and walks the full corpus."""
+    corpus = prose(_TRUNCATE_CORPUS_BYTES)
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op, corpus)))
 
 

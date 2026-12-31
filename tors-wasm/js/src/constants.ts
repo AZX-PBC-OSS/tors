@@ -7,10 +7,10 @@
  * from here.
  *
  * Each rule list mirrors the Rust preset the module applies: the test suite exercises
- * every listed rule family and compares scrubbing through each constant against
- * scrubbing through the module's own preset (add a sample for any new Rust rule
- * family when extending these lists). Both `LOG_RULES_ALL` and `AUTH_HEADER_SCHEMES`
- * have runtime parity checks against the compiled module. `x-release-please-version`
+ * every listed rule family, compares scrubbing through each constant against
+ * scrubbing through the module's own preset, and compares every preset list and salt
+ * tag here against the compiled module's authoritative tables (add a sample for any
+ * new Rust rule family when extending these lists). `x-release-please-version`
  * is the marker the release tooling bumps in lockstep with `package.json` and the crate.
  */
 
@@ -52,12 +52,17 @@ export const LOG_RULES_ALL = [
 export type LogRuleName = (typeof LOG_RULES_ALL)[number];
 
 /**
- * The closed HTTP authentication scheme table recognized by `auth_headers_extended`
- * and `auth_headers_strict`, in canonical display casing and longest-first scanner
- * order (default `auth_headers` recognizes only `Bearer`, `Token`, and `Basic`). It
- * is the mirror of the crate's `AUTH_HEADER_SCHEMES`, and the test suite compares
- * this list against the compiled module's own copy of it, so the two can never drift.
- * Match it ASCII case-insensitively, the way the scanner does.
+ * The known HTTP authentication scheme table consulted by every auth-header lane
+ * for membership and prefix recognition, including default `auth_headers`
+ * ambiguity decisions, and used by `auth_headers_extended` and
+ * `auth_headers_strict` as the known-scheme set that selects their per-scheme
+ * value grammar. Entries are in canonical display casing and longest-first scanner
+ * order. A scheme in this table keeps its prefix in every non-strict lane, while an
+ * unknown candidate outside it that the opaque arm also claims fails closed across
+ * the whole value. It is the mirror of the crate's known scheme
+ * `AUTH_HEADER_SCHEMES` table, and the test suite compares this list against the
+ * compiled module's own copy of it, so the two can never drift. Match it ASCII
+ * case-insensitively, the way the scanner does.
  */
 export const AUTH_HEADER_SCHEMES = [
   "AWS4-HMAC-SHA256",
@@ -81,7 +86,7 @@ export const AUTH_HEADER_SCHEMES = [
   "Hawk",
 ] as const;
 
-/** An HTTP authentication scheme recognized by `auth_headers_extended` and `auth_headers_strict`. */
+/** An HTTP authentication scheme name present in the known `AUTH_HEADER_SCHEMES` table. */
 export type AuthHeaderScheme = (typeof AUTH_HEADER_SCHEMES)[number];
 
 /** The secret rules a scrub runs when the caller selects nothing. */

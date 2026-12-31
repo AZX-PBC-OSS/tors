@@ -154,12 +154,14 @@
 //!
 //! # Feature gating
 //!
-//! The table-only modes ride on the `redaction` feature (this module's
-//! owner): they are pure table lookups with no dependency of their own, which
-//! is what lets a lean WASM-safe `redaction,utf16` build ship them without
-//! pulling `unicode-normalization`. The NFKC modes need the UCD
-//! normalization tables and are therefore behind `fold`, the feature that
-//! carries that dependency.
+//! The table-only modes are pure table lookups with no dependency of their
+//! own, which is what lets a lean WASM-safe `redaction,utf16` build ship them
+//! without pulling `unicode-normalization`; `redaction` without `fold` is the
+//! table-only configuration. The NFKC modes need the UCD normalization tables
+//! and are therefore gated behind the `fold` feature, which carries that
+//! dependency. A standalone `fold` build always compiles NFKC in: `fold` has
+//! no separate table-only flag, and `lib.rs` enables this module for either
+//! `redaction` or `fold`.
 
 use std::borrow::Cow;
 
@@ -167,6 +169,7 @@ use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::casefold_table::{FullFold, full_fold};
+use crate::char_class_impl::is_py_whitespace;
 use crate::fold_table::{ALNUM_RANGES, PRINTABLE_RANGES};
 
 /// The `minimal` mode's eight codepoints, as four inclusive ranges: soft
@@ -200,15 +203,23 @@ const DEFAULT_IGNORABLE_RANGES: [(u32, u32); 17] = [
     (0xE0000, 0xE0FFF),
 ];
 
-/// The blank-width fillers that are *not* already Default_Ignorable. The
-/// remaining four of the pinned filler set — `U+115F`, `U+1160`, `U+3164`,
-/// `U+FFA0` (Hangul fillers) — sit inside
-/// [`DEFAULT_IGNORABLE_RANGES`] and need no separate entry.
-const NON_DI_BLANK_FILLERS: [u32; 4] = [0x2800, 0x16FE4, 0x13441, 0x13442];
+/// The blank-width fillers that are *not* already Default_Ignorable,
+/// matched directly rather than scanned out of a slice. The remaining four
+/// of the pinned filler set (`U+115F`, `U+1160`, `U+3164`, `U+FFA0`: the
+/// Hangul fillers) sit inside [`DEFAULT_IGNORABLE_RANGES`] and need no
+/// separate entry.
+fn is_non_di_blank_filler(cp: u32) -> bool {
+    matches!(cp, 0x2800 | 0x16FE4 | 0x13441 | 0x13442)
+}
 
 /// The combining joiners UCD classifies as marks (printable), not Default
 /// Ignorable, that still render nothing on their own.
-const NON_DI_JOINERS: [u32; 7] = [0x2D7F, 0x1107F, 0x113D0, 0x11A47, 0x11A99, 0x11F42, 0x1BC9D];
+fn is_non_di_joiner(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x2D7F | 0x1107F | 0x113D0 | 0x11A47 | 0x11A99 | 0x11F42 | 0x1BC9D
+    )
+}
 
 /// The ideographic full stop, folded to `.` by the NFKC modes when
 /// `fold_fullstop` is on.
@@ -223,14 +234,16 @@ fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
     after > 0 && cp <= ranges[after - 1].1
 }
 
-/// Whether `c` is one of the eight `minimal`-mode codepoints.
+/// Whether `c` is one of the eight `minimal`-mode codepoints. No minimal
+/// codepoint is ASCII, so ASCII skips the table.
 fn is_minimal(c: char) -> bool {
-    in_ranges(c as u32, &MINIMAL_RANGES)
+    !c.is_ascii() && in_ranges(c as u32, &MINIMAL_RANGES)
 }
 
-/// Whether `c` is a Unicode 16.0.0 Default Ignorable Code Point.
+/// Whether `c` is a Unicode 16.0.0 Default Ignorable Code Point. No Default
+/// Ignorable codepoint is ASCII, so ASCII skips the table.
 fn is_default_ignorable(c: char) -> bool {
-    in_ranges(c as u32, &DEFAULT_IGNORABLE_RANGES)
+    !c.is_ascii() && in_ranges(c as u32, &DEFAULT_IGNORABLE_RANGES)
 }
 
 /// Whether `c` is a Unicode 16.0.0 printable scalar (the `str.isprintable()`
@@ -240,6 +253,11 @@ fn is_default_ignorable(c: char) -> bool {
 /// [`PRINTABLE_RANGES`]: a surface that needs the `str.isprintable()` set
 /// shares this table instead of growing a second one.
 pub(crate) fn is_printable(c: char) -> bool {
+    // The printable table's only ASCII entry is `0x20..=0x7E`: controls and
+    // DEL are non-printable, and space is the excepted printable separator.
+    if c.is_ascii() {
+        return matches!(c, ' '..='~');
+    }
     in_ranges(c as u32, PRINTABLE_RANGES)
 }
 
@@ -293,11 +311,16 @@ impl<'a> MaskCursor<'a> {
 /// position whose original scalar was a lone surrogate, which renders nothing
 /// whatever printable replacement now occupies the index.
 fn is_renderless(c: char, masked: bool) -> bool {
+    // No filler, joiner, or Default Ignorable codepoint is ASCII, so ASCII
+    // reduces to printability with the mask winning.
+    if c.is_ascii() {
+        return masked || !matches!(c, ' '..='~');
+    }
     let cp = c as u32;
     !is_printable_with(c, masked)
         || is_default_ignorable(c)
-        || NON_DI_BLANK_FILLERS.contains(&cp)
-        || NON_DI_JOINERS.contains(&cp)
+        || is_non_di_blank_filler(cp)
+        || is_non_di_joiner(cp)
 }
 
 /// Whether `c` is in the `ascii_printable` mode's kept set.
@@ -306,34 +329,14 @@ fn is_ascii_printable(c: char) -> bool {
 }
 
 /// Whether `c` is a Unicode letter or decimal digit (`Lu`, `Ll`, `Lt`, `Lm`,
-/// `Lo`, `Nd`): the `compact_alnum` mode's kept set.
+/// `Lo`, `Nd`): the `compact_alnum` mode's kept set. The alnum table's ASCII
+/// entries are exactly the ASCII letters and digits, so ASCII skips the
+/// table.
 fn is_alnum(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric();
+    }
     in_ranges(c as u32, ALNUM_RANGES)
-}
-
-/// Whether `c` is whitespace in Python's `str.isspace()` sense.
-///
-/// Crate-visible so the folding core's `collapse_whitespace` option and
-/// `normalize_impl`'s `collapse_whitespace_runs_cow` share one predicate
-/// rather than spelling the set twice.
-/// `char::is_whitespace` is the Unicode `White_Space` property, which differs
-/// from `str.isspace()` only by the four `U+001C..=U+001F` separators.
-pub(crate) fn is_py_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{09}'..='\u{0d}'
-            | '\u{1c}'..='\u{1f}'
-            | ' '
-            | '\u{85}'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-    )
 }
 
 /// The typographic scalars `fold_typographic` maps to their ASCII spelling:
@@ -1468,6 +1471,95 @@ mod tests {
             strip("caf\u{e9} \u{1F600}", StripMode::Renderless),
             "caf\u{e9} \u{1F600}"
         );
+    }
+
+    /// The pinned non-DI filler and joiner codepoints, spelled out as the
+    /// classification oracle for the exhaustive predicate parity test.
+    const NON_DI_BLANK_FILLERS: [u32; 4] = [0x2800, 0x16FE4, 0x13441, 0x13442];
+    const NON_DI_JOINERS: [u32; 7] = [0x2D7F, 0x1107F, 0x113D0, 0x11A47, 0x11A99, 0x11F42, 0x1BC9D];
+
+    #[test]
+    fn predicates_match_their_tables_on_every_scalar_masked_and_unmasked() {
+        for cp in 0u32..=char::MAX as u32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            let printable = in_ranges(cp, PRINTABLE_RANGES);
+            let default_ignorable = in_ranges(cp, &DEFAULT_IGNORABLE_RANGES);
+            let minimal = in_ranges(cp, &MINIMAL_RANGES);
+            let alnum = in_ranges(cp, ALNUM_RANGES);
+            let filler_or_joiner =
+                NON_DI_BLANK_FILLERS.contains(&cp) || NON_DI_JOINERS.contains(&cp);
+            let renderless = !printable || default_ignorable || filler_or_joiner;
+
+            assert_eq!(is_printable(c), printable, "printable {c:?} U+{cp:#06X}");
+            assert_eq!(
+                is_printable_with(c, false),
+                printable,
+                "unmasked {c:?} U+{cp:#06X}"
+            );
+            assert!(
+                !is_printable_with(c, true),
+                "a masked position is never printable: {c:?} U+{cp:#06X}"
+            );
+            assert_eq!(
+                is_default_ignorable(c),
+                default_ignorable,
+                "DI {c:?} U+{cp:#06X}"
+            );
+            assert_eq!(is_minimal(c), minimal, "minimal {c:?} U+{cp:#06X}");
+            assert_eq!(is_alnum(c), alnum, "alnum {c:?} U+{cp:#06X}");
+            assert_eq!(
+                is_renderless(c, false),
+                renderless,
+                "renderless {c:?} U+{cp:#06X}"
+            );
+            assert!(
+                is_renderless(c, true),
+                "a masked position always renders nothing: {c:?} U+{cp:#06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_scalars_classify_identically_through_the_public_apis() {
+        for cp in 0u8..=0x7f {
+            let c = char::from(cp);
+            let text = c.to_string();
+            let renderless = !matches!(c, ' '..='~');
+
+            assert_eq!(
+                strip(&text, StripMode::Renderless).is_empty(),
+                renderless,
+                "strip_invisible {c:?} U+{cp:#06X}"
+            );
+            assert_eq!(
+                has_visible_ink(&text),
+                !renderless && !c.is_whitespace(),
+                "has_visible_ink {c:?} U+{cp:#06X}"
+            );
+            let options = FoldOptions::default();
+            let folded = |mode| {
+                fold_with_options(&text, mode, &options)
+                    .expect("uncapped fold")
+                    .text
+                    .into_owned()
+            };
+            assert_eq!(
+                folded(FoldMode::Base(Mode::Strip(StripMode::Renderless))),
+                if renderless {
+                    String::new()
+                } else {
+                    text.clone()
+                },
+                "renderless fold {c:?} U+{cp:#06X}"
+            );
+            assert_eq!(
+                folded(FoldMode::CompactAlnum).is_empty(),
+                !c.is_ascii_alphanumeric(),
+                "compact_alnum {c:?} U+{cp:#06X}"
+            );
+        }
     }
 
     #[test]

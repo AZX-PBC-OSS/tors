@@ -1,28 +1,31 @@
-"""The harness's own teeth, proved mechanically (the suite's red-side
-discipline): every helper in tests/loop_harness.py must FAIL on a
-deliberately dirty op, so a future refactor of the harness cannot silently
-disarm the cells that lean on it.
+"""Red-side and contract proofs for the shared timing harness.
 
-- ``assert_heartbeat_clean`` red side: a GIL-held whole-text C call
-  (``re.sub`` over a large string, the suite's documented red side) blocks
-  the loop for its whole duration, reads ratio ~1.0, and must fail the
-  assert in every sample.
-- ``assert_bounded`` red side: a deliberately slow op (a sleep-injected
-  call, the scratch-copy regression injection) blows the ceiling in every
-  sample and must fail; the same op with the sleep removed passes, proving
-  the failure is the wall, not the wrapper.
-- ``first_clean`` red side: a check that never passes fails with every
-  sample's detail; a check that passes on a later sample returns that
-  sample's result (the retry discipline itself).
-- ``min_thread_cpu_ms``: descheduled wall time must not move the reading,
-  while four times the on-CPU work must, so the primitive cannot silently
-  degrade into a wall measurement.
-- The all-samples-dirty verdict's starvation discriminator
-  (``_gap_was_starved``, the 2026-10 CI flake class): a window the loop
-  thread spent runnable-but-unrun (runner starvation) is excused; a window
-  it spent futex-blocked while the worker burned the CPU (the GIL) still
-  fails; the surviving GIL-signature windows are convicted only when the
-  idle-loop control (tier 3) stays free. All branches pinned below.
+The live measurement primitives and gates are pinned here without sleeps
+where possible, with the timing-marked cells covering wall and CPU
+measurement directly:
+
+- ``min_thread_cpu_ms`` and ``min_thread_cpu_pair_ms``: doubled-clock tests
+  pin teardown order, descheduling independence, equal-span repetition, and
+  argument-order symmetry; a timing cell shows descheduled wall time does not
+  move the thread-CPU reading while four times the on-CPU work does.
+- ``min_process_cpu_ms``: a timing cell pins worker-thread CPU capture and
+  wall-clock sleep exclusion.
+- ``assert_loop_stays_responsive`` / ``assert_heartbeat_clean``: a GIL-held
+  whole-text C call blocks the loop for its whole duration and must fail;
+  canned measurement samples in this module pin the all-samples-dirty
+  verdict's wall-pin, runner-starvation, GIL/advisory-band, idle-loop-control,
+  and ceiling-only tiers through the public verdict entry points.
+- ``assert_bounded``: a deliberately slow op blows the ceiling in every
+  sample and must fail, while the removed sleep passes; unexpected exceptions
+  propagate immediately.
+- ``first_clean`` / ``first_clean_ratio``: a check that never passes fails
+  with every sample's detail; retry, unstable-runner warning, stable-regression
+  conviction, and nested-measurement rejection are pinned here.
+- ``assert_grows_within``, ``assert_growth_within``, and
+  ``assert_linear_growth``: superlinear pairs fail and linear or
+  shared-slowdown pairs pass on a doubled clock. The scaling-gate red proofs
+  for ``assert_grows_linearly``, ``assert_process_cpu_grows_linearly``, and
+  ``assert_linear_sweep`` live in ``tests/test_scaling_pins.py``.
 """
 
 from __future__ import annotations
@@ -38,15 +41,19 @@ import pytest
 import loop_harness
 import tors  # noqa: F401 -- the harness's subjects are tors ops in the real cells
 from loop_harness import (
-    _CONTROL_WINDOW_S,
+    CONTROL_WINDOW_S,
     assert_bounded,
+    assert_grows_within,
+    assert_growth_within,
     assert_heartbeat_clean,
+    assert_linear_growth,
+    assert_loop_stays_responsive,
     first_clean,
     first_clean_ratio,
     gap_and_wall,
     min_process_cpu_ms,
     min_thread_cpu_ms,
-    min_wall_pair_ms,
+    min_thread_cpu_pair_ms,
 )
 
 
@@ -55,20 +62,106 @@ class _FakeClock:
     advance ``now``, so the timing arithmetic is verified without sleeps or
     runner load."""
 
-    def __init__(self) -> None:
+    def __init__(self, slowdown: float = 1.0) -> None:
         self.now = 0.0
         self.cpu = 0.0
+        self.slowdown = slowdown
 
     def monotonic(self) -> float:
-        return self.now
+        return self.now * self.slowdown
 
     def thread_time(self) -> float:
-        return self.cpu
+        return self.cpu * self.slowdown
+
+
+class _CannedMeasurement:
+    """A canned measurement boundary: the first ``samples`` calls return the
+    subject's account tuple, and later calls are the idle-loop control's."""
+
+    def __init__(
+        self,
+        strike: tuple[float, float, float, float, float],
+        *,
+        samples: int,
+        control_gap: float,
+    ) -> None:
+        self.strike = strike
+        self.samples = samples
+        self.control_gap = control_gap
+        self.subject_calls = 0
+        self.control_calls = 0
+
+    async def __call__(self, op: Callable[[], object]) -> tuple[float, float, float, float, float]:
+        if self.subject_calls < self.samples:
+            self.subject_calls += 1
+            return self.strike
+        self.control_calls += 1
+        return (self.control_gap, CONTROL_WINDOW_S, 0.0, 0.0, 0.0)
+
+
+def _span_ops(
+    clock: _FakeClock,
+    *,
+    field: str,
+    first_cost: float,
+    second_cost: float,
+    wall_drift: tuple[float, float] = (0.0, 0.0),
+) -> tuple[Callable[[], None], Callable[[], None], list[tuple[str, float]]]:
+    """Two ops that advance ``field`` by fixed costs and record the measured
+    span of each call as ``(side, span)``."""
+    events: list[tuple[str, float]] = []
+
+    def make(side: str, cost: float, drift: float) -> Callable[[], None]:
+        def op() -> None:
+            start = getattr(clock, field)
+            setattr(clock, field, start + cost)
+            clock.now += drift
+            events.append((side, getattr(clock, field) - start))
+
+        return op
+
+    first_drift, second_drift = wall_drift
+    return (
+        make("small", first_cost, first_drift),
+        make("large", second_cost, second_drift),
+        events,
+    )
+
+
+def _assert_pair_blocks_cover_equal_spans(events: list[tuple[str, float]]) -> None:
+    """Group calls into contiguous same-side blocks and compare the final two.
+
+    Each caller draws one reported sample, so those blocks are the measured
+    pair. Warmup and calibration blocks cannot satisfy the equal-span contract.
+    """
+    blocks: list[tuple[str, float]] = []
+    for side, span in events:
+        if blocks and blocks[-1][0] == side:
+            blocks[-1] = (side, blocks[-1][1] + span)
+        else:
+            blocks.append((side, span))
+    (left_side, left_span), (right_side, right_span) = blocks[-2:]
+    assert left_side != right_side
+    assert left_span == pytest.approx(right_span), (
+        f"the measured pair did not cover equal spans on both sides: {blocks}"
+    )
+
+
+def _patch_canned_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+    strike: tuple[float, float, float, float, float],
+    *,
+    samples: int,
+    control_gap: float = 0.011,
+) -> _CannedMeasurement:
+    measurement = _CannedMeasurement(strike, samples=samples, control_gap=control_gap)
+    monkeypatch.setattr(loop_harness, "gap_and_wall_during", measurement)
+    return measurement
 
 
 @pytest.mark.timing
 def test_heartbeat_measurement_sees_a_gil_held_pass() -> None:
-    """Red side: a pure-Python CPU loop in a thread holds the GIL; the
+    """Red side: a whole-text C call in a thread holds the GIL; the
     heartbeat must see it (measured: worst gap ~= the whole wall, ratio
     ~1.0, every sample -- the loop thread cannot tick while the C call
     holds the GIL, a guarantee of Python's GIL semantics, not of load) --
@@ -215,12 +308,8 @@ def test_heartbeat_verdict_excuses_a_starved_block_and_keeps_the_gil_teeth() -> 
 
 
 def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeypatch) -> None:
-    """Tier 3's own pin (the x20-under-load finding: the heartbeat thread's
-    wakeup tail reaches every thread under saturation, so GIL-signature
-    windows -- ticks missing while the worker burns CPU -- are also produced
-    by plain scheduler starvation, including in the no-ratio cells): the
-    GIL-signature strikes are convicted only on a box whose idle-loop
-    control stays free.
+    """The idle-loop control's own pin: GIL-signature windows are convicted
+    only on a box whose idle-loop control stays free.
 
     green (the control loses): three GIL-signature windows (ratio ~1.0, burn
     at the process's own rate) whose idle-loop control cannot beat the
@@ -232,29 +321,359 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
     the ping floor -- the control stays free while the subject's windows
     went tick-less and CPU-burning, the combination only a GIL hold
     produces, and the verdict must fail loudly."""
-    calls: list[object] = []
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.5, 0.5, 0.45, 0.95, 0.0), samples=3, control_gap=0.6
+    )
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
+    assert measurement.subject_calls == 3
+    assert measurement.control_calls == 1
 
-    def fake_control_loses(op: Callable[[], object]) -> tuple[float, float, float, float, float]:
-        calls.append(op)
-        if len(calls) <= 3:
-            return (0.5, 0.5, 0.45, 0.95, 0.0)  # ratio ~1.0, burn at the process's own rate
-        return (0.6, _CONTROL_WINDOW_S, 0.0, 0.0, 0.0)  # the control: the idle loop can't tick
-
-    monkeypatch.setattr(loop_harness, "gap_and_wall", fake_control_loses)
-    assert_heartbeat_clean(lambda: None, samples=3)
-    assert len(calls) == 4, calls  # three subject samples + the one control window
-
-    calls.clear()
-
-    def fake_control_free(op: Callable[[], object]) -> tuple[float, float, float, float, float]:
-        calls.append(op)
-        if len(calls) <= 3:
-            return (0.5, 0.5, 0.45, 0.95, 0.0)
-        return (0.011, _CONTROL_WINDOW_S, 0.0, 0.0, 0.0)  # the control holds the ping floor
-
-    monkeypatch.setattr(loop_harness, "gap_and_wall", fake_control_free)
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.5, 0.5, 0.45, 0.95, 0.0), samples=3, control_gap=0.011
+    )
     with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
-        assert_heartbeat_clean(lambda: None, samples=3)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=3))
+    assert measurement.control_calls == 1
+
+
+def test_the_no_schedstat_saturation_floor_excuses_a_cpu_starved_box_and_keeps_the_teeth(
+    monkeypatch,
+) -> None:
+    """The no-runqueue-account fallback's saturation floor: any window
+    measured while the box left the process under ``SATURATED_CPU_SHARE`` of
+    a core is the runner's CPU starvation, whatever its gap/wall ratio -- a
+    starved loop thread can miss every tick across the whole wall (the
+    observed saturated-runner shapes: ratio 0.86 and 1.00 windows). The same
+    window on a box that gave the process a full core still convicts against
+    a free control."""
+    for strike in (
+        (0.058, 0.104, 0.020, 0.40, -1.0),
+        (0.450, 0.500, 0.180, 0.40, -1.0),
+        (0.087, 0.101, 0.062, 0.67, -1.0),
+        (0.126, 0.126, 0.064, 0.51, -1.0),
+    ):
+        measurement = _patch_canned_measurement(monkeypatch, strike, samples=2)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+        assert measurement.control_calls == 0
+
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.058, 0.104, 0.050, 0.95, -1.0), samples=2
+    )
+    with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+    assert measurement.control_calls == 1
+
+
+def test_ceiling_only_opt_out_keeps_runqueue_excuse_without_saturation_excuse(
+    monkeypatch,
+) -> None:
+    """The shared starvation arbiter's ceiling-only policy: a no-schedstat
+    window in the processor contention band is excused as runner CPU
+    starvation for a ratio cell, but ceiling-only cells disable that
+    saturation excuse because their magnitude gate, not a ratio band, is the
+    detach check. The loop thread's own runqueue account still excuses a
+    runnable-but-unrun window under that opt-out."""
+    saturation_window = (0.110, 0.190, 0.050, 0.40, -1.0)
+    measurement = _patch_canned_measurement(monkeypatch, saturation_window, samples=2)
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0), ratio_budget=0.50, samples=2
+        )
+    )
+    assert measurement.control_calls == 0
+
+    measurement = _patch_canned_measurement(monkeypatch, saturation_window, samples=2)
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0), ratio_budget=None, samples=2
+            )
+        )
+    assert measurement.control_calls == 0
+
+    runqueue_window = (0.110, 0.190, 0.010, 0.95, 0.045)
+    measurement = _patch_canned_measurement(monkeypatch, runqueue_window, samples=2)
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0), ratio_budget=None, samples=2
+        )
+    )
+    assert measurement.control_calls == 0
+
+
+def test_all_samples_dirty_verdict_excuses_wall_pins_and_starvation(monkeypatch) -> None:
+    """Tier 1 and tier 2 deterministic pins: a window that held its ratio
+    budget and missed only the ceiling is a wall pin, and a tick-less window
+    whose loop thread was runqueue-starved or whose process burned no CPU
+    carries the runner's signature. Both are excused without consulting the
+    idle-loop control."""
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.12, 2.0, 0.01, 0.01, 0.0), samples=2
+    )
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+    assert measurement.control_calls == 0
+
+    for strike in (
+        (0.5, 0.5, 0.05, 0.95, 0.3),
+        (0.5, 0.5, 0.0, 0.0, 0.0),
+    ):
+        measurement = _patch_canned_measurement(monkeypatch, strike, samples=2)
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.sleep(0), samples=2))
+        assert measurement.control_calls == 0
+
+
+def test_ceiling_only_cells_keep_their_magnitude_gate_on_saturated_hosts(
+    monkeypatch,
+) -> None:
+    """A ceiling-only cell must not turn a partial GIL hold into runner
+    starvation merely because the host is saturated: its magnitude gate is
+    the detach check, so the contention-band excuse belongs to ratio cells."""
+    for control_gap in (0.011, 0.50):
+        measurement = _patch_canned_measurement(
+            monkeypatch,
+            (0.110, 0.190, 0.050, 0.40, -1.0),
+            samples=2,
+            control_gap=control_gap,
+        )
+        with pytest.raises(AssertionError, match="magnitude bound"):
+            asyncio.run(
+                assert_loop_stays_responsive(
+                    lambda: asyncio.sleep(0), ratio_budget=None, samples=2
+                )
+            )
+        assert measurement.control_calls == 0
+
+
+def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(
+    monkeypatch,
+) -> None:
+    """The advisory-band magnitude gate's own pin, with canned samples: an
+    unconditional verdict would excuse GIL-signature strikes in advisory
+    cells, so a fully-lost detach on a ceiling-only member
+    (``chunk_text``, 437-477ms blocked, ratio 1.00, every sample, ~40x the
+    cell's 10-13ms band) passed. The gate closes it; these canned samples
+    pin both directions without re-measuring.
+
+    red (the lost-detach shape): a no-ratio cell whose by-design band is the
+    13.1ms floor: whole-wall GIL-signature strikes sit ~33x past the 4x-band
+    gap bound and must raise, budget level notwithstanding.
+
+    green (the stretched band): a no-ratio cell with a big by-design band
+    (50ms): a 150ms GIL-signature strike is 3x the band, inside the 4x
+    bound, so the advisory excuse applies.
+
+    red (the ratio axis): a 0.90-budget plain-``Vec`` list cell (band ratio
+    0.80, gap top 174.7ms): a strike at ratio 0.95 is past max(0.90, 1.15 x
+    0.80) = 0.92 and raises even though its gap is inside the gap bound.
+
+    green (the ratio axis, in-band): the same dense-class cell with the
+    strike at ratio 0.915, inside the (0.90, 0.92) window the bound keeps
+    open, is excused as the band stretching.
+
+    The low-share cases carry ``gap_wait = 0.0``: they model the
+    schedstat-available account (the loop thread futex-blocked on the GIL
+    while the process-CPU burn matches its share), where the no-schedstat
+    saturation excuse does not apply. On a kernel without the runqueue
+    account, a low-share window is excused as CPU starvation regardless of
+    ratio (``test_the_no_schedstat_saturation_floor_...``)."""
+
+    def set_case(
+        strike: tuple[float, float, float, float, float], *, control_gap: float = 0.011
+    ) -> _CannedMeasurement:
+        return _patch_canned_measurement(
+            monkeypatch, strike, samples=3, control_gap=control_gap
+        )
+
+    set_case((0.437, 0.45, 0.43, 0.95, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0), ratio_budget=None, band_top_s=0.0131
+            )
+        )
+
+    set_case((0.150, 0.40, 0.13, 0.90, 0.0))
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0), ratio_budget=None, band_top_s=0.050
+        )
+    )
+
+    set_case((0.190, 0.20, 0.18, 0.95, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.90,
+                band_top_s=0.1747,
+                band_ratio_top=0.80,
+            )
+        )
+
+    set_case((0.183, 0.20, 0.17, 0.95, 0.0))
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.90,
+            band_top_s=0.1747,
+            band_ratio_top=0.80,
+        )
+    )
+
+    measurement = set_case((0.4036, 0.4911, 0.0427, 0.145, 0.0))
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.80,
+            band_top_s=0.0284,
+            band_ratio_top=0.74,
+        )
+    )
+    assert measurement.control_calls == 0
+
+    measurement = set_case((0.4036, 0.4911, 0.35, 0.85, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+    assert measurement.control_calls == 0
+
+    set_case((0.4036, 0.4911, 0.42, 0.95, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+
+    measurement = set_case((0.484, 0.4911, 0.071, 0.145, 0.0))
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                band_top_s=0.0284,
+                band_ratio_top=0.74,
+            )
+        )
+    assert measurement.control_calls == 1
+
+    measurement = set_case((0.484, 0.4911, 0.071, 0.145, 0.0), control_gap=0.50)
+    asyncio.run(
+        assert_loop_stays_responsive(
+            lambda: asyncio.sleep(0),
+            ratio_budget=0.80,
+            band_top_s=0.0284,
+            band_ratio_top=0.74,
+        )
+    )
+    assert measurement.control_calls == 1
+
+
+def test_the_rank_fuse_aio_boundary_ratio_binds_the_advisory_band(
+    monkeypatch,
+) -> None:
+    """The rank_fuse aio twin's pinned parameter combination, with canned
+    samples (no wall-clock measurement): ``ratio_budget=0.80`` with
+    ``band_ratio_top=0.85 / 1.15``, ``band_top_s=0.170``,
+    ``abs_ceiling_s=0.400``, ``samples=4``. The combination makes the shared
+    gate compute max(0.80, 1.15 x (0.85 / 1.15)) == 0.85 exactly in IEEE-754
+    float64, pinning the twin's advisory ratio bound strictly at 0.85 -- the
+    bare final-sample allowance the twin consolidated from.
+
+    green (band stretch): a non-starved GIL-signature strike at ratio 0.849
+    stays inside the 0.85 bound and is excused as the by-design band
+    stretching, without consulting the idle-loop control.
+
+    red (the teeth): the same GIL-signature strike at ratio 0.85 -- the
+    bound itself -- and at 0.8505 sit INSIDE the gap band (4 x 170ms =
+    680ms), so the ratio axis alone convicts: a strike at or past the old
+    allowance still raises after every one of the 4 samples is dirty. The
+    0.95 CPU share keeps the no-schedstat saturation excuse disarmed, so
+    the strike carries the true GIL signature (the burn matching the
+    process's own share, the loop thread futex-blocked)."""
+
+    def set_case(ratio: float) -> _CannedMeasurement:
+        # A 0.5s wall puts every ratio here past both budgets (the 0.400s
+        # ceiling and the 0.80 ratio budget) while keeping every gap inside
+        # the gap band, so the ratio axis is the only axis in play; the burn
+        # (0.40s of a 0.95-share window) matches the process's own rate, the
+        # GIL signature's account shape.
+        return _patch_canned_measurement(
+            monkeypatch, (ratio * 0.5, 0.5, 0.40, 0.95, 0.0), samples=4
+        )
+
+    def run_twin_verdict() -> None:
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                samples=4,
+                band_top_s=0.170,
+                band_ratio_top=0.85 / 1.15,
+                abs_ceiling_s=0.400,
+            )
+        )
+
+    measurement = set_case(0.849)
+    run_twin_verdict()
+    assert measurement.subject_calls == 4 and measurement.control_calls == 0
+
+    for ratio in (0.85, 0.8505):
+        measurement = set_case(ratio)
+        with pytest.raises(AssertionError, match="magnitude bound"):
+            run_twin_verdict()
+        assert measurement.subject_calls == 4 and measurement.control_calls == 0
+
+
+def test_the_score_fuse_aio_ceiling_headroom_keeps_first_clean_exit(
+    monkeypatch,
+) -> None:
+    """The score_fuse aio twin's pinned parameter combination, with canned
+    samples (no wall-clock measurement): ``ratio_budget=0.80`` with
+    ``band_ratio_top=0.74``, ``band_top_s=0.170``, ``abs_ceiling_s=0.400``,
+    ``samples=4``. The 0.400s ceiling keeps a ratio-clean sample whose gap
+    sits in the documented 100-170ms by-design band clean (0.11s gap at
+    ratio 0.48 of a 0.23s wall), so the verdict exits on the first sample
+    instead of marking it dirty against the shared 100ms default.
+
+    red (the teeth): the same parameter shape still convicts when the gap
+    crosses the advisory ratio bound (0.20s of a 0.23s wall reads ratio 0.87,
+    past max(0.80, 1.15 x 0.74) = 0.851) after every one of the 4 samples is
+    dirty, with the 0.95 CPU share keeping the starvation excuse disarmed."""
+
+    def run_score_twin_verdict() -> None:
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                samples=4,
+                band_top_s=0.170,
+                band_ratio_top=0.74,
+                abs_ceiling_s=0.400,
+            )
+        )
+
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.11, 0.23, 0.20, 0.95, 0.0), samples=4
+    )
+    run_score_twin_verdict()
+    assert measurement.subject_calls == 1 and measurement.control_calls == 0
+
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.20, 0.23, 0.19, 0.95, 0.0), samples=4
+    )
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        run_score_twin_verdict()
+    assert measurement.subject_calls == 4 and measurement.control_calls == 0
 
 
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
@@ -279,6 +698,87 @@ def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypa
     descheduled_ms = min_thread_cpu_ms(descheduled, samples=1, warmup=0)
 
     assert (alone_ms, quad_ms, descheduled_ms) == pytest.approx((2.0, 8.0, 2.0))
+
+
+def test_growth_gate_fails_a_superlinear_pair_and_passes_a_linear_one(
+    monkeypatch,
+) -> None:
+    """``assert_grows_within`` measures the pair with
+    ``min_thread_cpu_pair_ms`` (warmup, calibration, then equal-span samples)
+    and judges the ratio with the shared message, while
+    ``assert_growth_within`` judges an already-measured pair: a linear 4x pair
+    passes a 6x gate, and a 10x pair fails with its label."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+
+    def small() -> None:
+        clock.cpu += 0.001
+
+    def linear_large() -> None:
+        clock.cpu += 0.004
+
+    assert_grows_within(
+        small,
+        linear_large,
+        allowed=6.0,
+        label="the linear shape",
+        claim="the shape regressed",
+        samples=2,
+    )
+    # A shared slowdown inflates both sides proportionally: the per-call
+    # readings scale together and the same linear ratio still passes.
+    clock.cpu = 0.0
+    clock.slowdown = 3.0
+    assert_grows_within(
+        small,
+        linear_large,
+        allowed=6.0,
+        label="the shared-slowdown linear shape",
+        claim="the shape regressed",
+        samples=2,
+    )
+    assert min_thread_cpu_pair_ms(small, linear_large, samples=2) == pytest.approx(
+        (3.0, 12.0)
+    )
+    clock.cpu = 0.0
+    clock.slowdown = 1.0
+
+    def superlinear_large() -> None:
+        clock.cpu += 0.010
+
+    with pytest.raises(AssertionError) as raised:
+        assert_grows_within(
+            small,
+            superlinear_large,
+            allowed=6.0,
+            label="the superlinear shape",
+            claim="the shape regressed",
+            samples=2,
+        )
+    assert str(raised.value) == (
+        "the superlinear shape: 10.00ms of CPU vs 1.00ms "
+        "(ratio 10.00x, allowed 6.0x): the shape regressed"
+    )
+
+    with pytest.raises(AssertionError):
+        assert_growth_within(
+            2.0,
+            20.0,
+            allowed=6.0,
+            label="the measured pair",
+            claim="the shape regressed",
+        )
+
+
+def test_linear_growth_gate_convicts_a_quadratic_ratio() -> None:
+    """The shared per-doubling gate allows 3x per doubling: a 4x span's 16x
+    quadratic ratio raises with the cell label and the factor's own
+    allowance."""
+    with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms") as raised:
+        assert_linear_growth(
+            1.0, 16.0, 4, 3.0, "the quadratic growth pin"
+        )
+    assert "allowed 9.0x" in str(raised.value)
 
 
 def test_the_thread_cpu_measurement_stops_the_clock_before_tearing_the_result_down(
@@ -370,55 +870,45 @@ def test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_slee
     )
 
 
-def test_pair_wall_repeats_the_short_side_to_the_long_side_span(monkeypatch) -> None:
-    """The equal-span contract, pinned on a doubled clock (the harness's
-    measurement boundary): the short side runs ``long/short`` times per
-    sample and the returned small wall is its per-call average, so a
-    caller's growth ratio is the ops' cost ratio rather than the repeat
-    count times it — and an equal-span pair cannot be skewed by the two
-    sides covering different walls."""
+def test_thread_cpu_pair_repeats_the_short_side_to_the_long_side_span(
+    monkeypatch,
+) -> None:
+    """The equal-span thread-CPU contract, pinned on a doubled clock: the
+    shorter side's sample block covers the longer side's CPU span and the
+    returned small reading is its per-call average, while wall-clock
+    descheduling does not move either reading."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
+    small, large, events = _span_ops(
+        clock,
+        field="cpu",
+        first_cost=0.002,
+        second_cost=0.008,
+        wall_drift=(0.05, 0.01),
+    )
 
-    def small() -> None:
-        calls["small"] += 1
-        clock.now += 0.002
-
-    def large() -> None:
-        calls["large"] += 1
-        clock.now += 0.008
-
-    small_ms, large_ms = min_wall_pair_ms(small, large, samples=2)
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=1)
 
     assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
-    # One warmup draw + two calibration draws per side, then 2 samples x 4 repeats.
-    assert calls["small"] == 11, calls["small"]
-    assert calls["large"] == 5, calls["large"]
+    _assert_pair_blocks_cover_equal_spans(events)
 
 
-def test_pair_wall_repeats_the_second_side_when_it_is_shorter(monkeypatch) -> None:
-    """Equal-span measurement does not depend on argument order: when the
-    second operation is faster, it is the one repeated to the first one's
-    span, while both returned walls remain per-call costs."""
+def test_thread_cpu_pair_repeats_the_second_side_when_it_is_shorter(
+    monkeypatch,
+) -> None:
+    """Equal-span thread-CPU measurement is argument-order independent: the
+    faster second operation's block covers the first op's span while both
+    returned values remain per-call costs."""
     clock = _FakeClock()
     monkeypatch.setattr(loop_harness, "time", clock)
-    calls = {"small": 0, "large": 0}
+    small, large, events = _span_ops(
+        clock, field="cpu", first_cost=0.008, second_cost=0.002
+    )
 
-    def small() -> None:
-        calls["small"] += 1
-        clock.now += 0.008
-
-    def large() -> None:
-        calls["large"] += 1
-        clock.now += 0.002
-
-    small_ms, large_ms = min_wall_pair_ms(small, large, samples=2)
+    small_ms, large_ms = min_thread_cpu_pair_ms(small, large, samples=1)
 
     assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
-    assert calls["small"] == 5, calls["small"]
-    # One warmup draw + two calibration draws, then 2 samples x 4 repeats.
-    assert calls["large"] == 11, calls["large"]
+    _assert_pair_blocks_cover_equal_spans(events)
 
 
 def test_ratio_cell_keeps_its_teeth_on_a_stable_dirty_measurement() -> None:
@@ -519,5 +1009,5 @@ def test_ratio_cell_excuses_a_measurement_the_runner_cannot_judge(recwarn) -> No
 
     messages = [str(warning.message) for warning in recwarn]
     assert len(messages) == 1, messages
-    assert "cannot judge a wall ratio" in messages[0]
+    assert "cannot judge a timing ratio" in messages[0]
     assert "4.3x on side 0 (3.0-13.0us)" in messages[0]

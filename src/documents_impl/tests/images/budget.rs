@@ -1,6 +1,7 @@
 //! Input ceilings, option validation, the unique-source budget/cache state
 //! machine, diagnostics, text normalization, and result formatting.
 
+use super::super::retained_allocation::measure_retained;
 use super::fixtures::*;
 use super::*;
 
@@ -500,6 +501,53 @@ fn cached_sources_charge_zero_bytes_and_share_one_arc_payload() {
             "b2: unreadable source".to_string()
         ]
     );
+    assert!(!result.bytes_truncated);
+}
+
+#[test]
+fn html_source_cache_keys_stay_bounded_for_payload_sized_urls() {
+    assert!(
+        std::mem::size_of::<SourceKey>() <= 32,
+        "cache keys must stay fixed-size rather than retain full source identities"
+    );
+    let huge_url = format!("data:image/png,{}", "A".repeat(1024 * 1024));
+    let mut collector = ImagesCollector::new(make_limits(true, 4, 4, 4));
+    let ((), retained) = measure_retained(|| {
+        assert_eq!(
+            collector
+                .admit_placement(
+                    SourceKey::html_url(&huge_url),
+                    placement("first"),
+                    html_origin("image/png"),
+                    bounded_source(vec![b'x'; 4]),
+                )
+                .unwrap(),
+            PlacementOutcome::Emitted
+        );
+        assert_eq!(
+            collector
+                .admit_placement(
+                    SourceKey::html_url(&huge_url),
+                    placement("repeat"),
+                    html_origin("image/png"),
+                    |_| panic!("cache hit must not fetch"),
+                )
+                .unwrap(),
+            PlacementOutcome::Emitted
+        );
+    });
+    assert!(
+        retained.live_bytes < 64 * 1024,
+        "caching a {}-byte data URL retained {} live bytes",
+        huge_url.len(),
+        retained.live_bytes
+    );
+    let result = collector.finish("html");
+    assert_eq!(result.images.len(), 2);
+    assert!(Arc::ptr_eq(
+        result.images[0].data.as_ref().expect("data"),
+        result.images[1].data.as_ref().expect("data")
+    ));
     assert!(!result.bytes_truncated);
 }
 

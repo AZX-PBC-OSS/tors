@@ -39,7 +39,7 @@ import {
   optionalOptions,
   rejection,
 } from "./errors.js";
-import type { FoldMode } from "./functions.js";
+import type { FoldMode } from "./fold.js";
 import { exceedsScalarCap, loneSurrogateScalarIndices } from "./surrogates.js";
 import {
   compiledSpanListOf,

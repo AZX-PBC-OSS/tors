@@ -35,7 +35,7 @@ import {
 } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
-import { refused, test, withHandle } from "./support.mjs";
+import { refused, test, utf16OffsetOfCodePoint, withHandle } from "./support.mjs";
 
 /**
  * The shared cross-surface parity matrix: one canonical JSON document of
@@ -1931,6 +1931,141 @@ test("the limit options are validated fail-closed at compile time", () => {
   );
 });
 
+test("portable spec integers share the u32::MAX parser ceiling across fields", () => {
+  const ceiling = 2 ** 32 - 1;
+  const over = ceiling + 1;
+  const prefix = (value) => ({
+    kind: "prefix",
+    name: "x",
+    prefixes: ["sk-"],
+    min_tail: 1,
+    max_tail: value,
+  });
+  const runMin = (value) => ({
+    kind: "segment",
+    name: "x",
+    segments: [{ kind: "run", charset: "digits", min: value }],
+  });
+  const delimitedMaxPartLen = (value) => ({
+    kind: "segment",
+    name: "x",
+    segments: [
+      {
+        kind: "delimited",
+        delim: "/",
+        charset: "digits",
+        min_part_len: 1,
+        max_part_len: value,
+      },
+    ],
+  });
+
+  for (const rule of [prefix(ceiling), runMin(ceiling), delimitedMaxPartLen(ceiling)]) {
+    withHandle(CompiledRedactor.fromJson(JSON.stringify({ rules: [rule] })), (redactor) => {
+      assert.equal(redactor.scrub("unchanged"), "unchanged");
+    });
+  }
+  for (const [field, rule] of [
+    ["max_tail", prefix(over)],
+    ["min", runMin(over)],
+    ["max_part_len", delimitedMaxPartLen(over)],
+  ]) {
+    const error = refused("invalid_spec", () =>
+      CompiledRedactor.fromJson(JSON.stringify({ rules: [rule] })),
+    );
+    assert.ok(
+      error.message.includes(`${field} must be an integer in 0..=${ceiling}`),
+      error.message,
+    );
+  }
+
+  withHandle(
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [], max_spans: ceiling, max_input_chars: ceiling }),
+    ),
+    (redactor) => {
+      assert.equal(redactor.scrub("ok"), "ok");
+    },
+  );
+  for (const spec of [
+    { rules: [], max_spans: over },
+    { rules: [], max_input_chars: over },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromJson(JSON.stringify(spec)));
+  }
+
+  const narrow = [
+    [
+      "max_sep_bytes",
+      (value) => ({
+        kind: "context",
+        name: "x",
+        phrases: ["id"],
+        value_segments: [{ kind: "run", charset: "digits", min: 1 }],
+        max_sep_bytes: value,
+      }),
+      "max_sep_bytes must be in 1..=32",
+    ],
+    [
+      "max",
+      (value) => ({
+        kind: "segment",
+        name: "x",
+        segments: [
+          {
+            kind: "repeat",
+            item: { kind: "literal", value: "a" },
+            min: 1,
+            max: value,
+          },
+        ],
+      }),
+      "repeat max must be in 1..=16",
+    ],
+    [
+      "min",
+      (value) => ({
+        kind: "segment",
+        name: "x",
+        segments: [
+          {
+            kind: "repeat",
+            item: { kind: "literal", value: "a" },
+            min: value,
+            max: 1,
+          },
+        ],
+      }),
+      "repeat min must be <= max",
+    ],
+  ];
+  for (const [field, build, semantic] of narrow) {
+    const semanticError = refused("invalid_spec", () =>
+      CompiledRedactor.fromJson(JSON.stringify({ rules: [build(ceiling)] })),
+    );
+    assert.ok(semanticError.message.includes(semantic), semanticError.message);
+    const parserError = refused("invalid_spec", () =>
+      CompiledRedactor.fromJson(JSON.stringify({ rules: [build(over)] })),
+    );
+    assert.ok(
+      parserError.message.includes(`${field} must be an integer in 0..=${ceiling}`),
+      parserError.message,
+    );
+  }
+
+  const rounds = refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], max_rounds: ceiling })),
+  );
+  assert.ok(rounds.message.includes("max_rounds must be in 1..=32"), rounds.message);
+  const roundsOver = refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], max_rounds: over })),
+  );
+  assert.ok(
+    roundsOver.message.includes(`max_rounds must be an integer in 0..=${ceiling}`),
+    roundsOver.message,
+  );
+});
+
 test("findSpansFolded reports exact UTF-16 spans in both overlap modes", () => {
   const rules = [
     {
@@ -2841,6 +2976,22 @@ function parityCompile(entry) {
     : CompiledRedactor.fromRules(entry.rules, options);
 }
 
+/** The fixture's canonical scalar-coordinate spans in this package's UTF-16 space. */
+function expectedUtf16Spans(spans, text) {
+  return spans.map((span) => ({
+    ...span,
+    start: utf16OffsetOfCodePoint(text, span.start),
+    end: utf16OffsetOfCodePoint(text, span.end),
+  }));
+}
+
+function assertSpanSlices(spans, slices, text, name) {
+  assert.equal(slices.length, spans.length, `${name}: slice count`);
+  spans.forEach((span, index) => {
+    assert.equal(text.slice(span.start, span.end), slices[index], `${name}[${index}]`);
+  });
+}
+
 test("the redactor agrees with the cross-surface rule parity matrix", () => {
   for (const entry of RULE_PARITY_MATRIX.cases) {
     const { name, text, scrub } = entry;
@@ -2878,7 +3029,11 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
         assert.equal(redactor.contains(text), entry.contains, name);
       }
       if ("spans" in entry) {
-        assert.deepEqual(redactor.findSpans(text), entry.spans, name);
+        const spans = redactor.findSpans(text);
+        assert.deepEqual(spans, expectedUtf16Spans(entry.spans, text), name);
+        if ("span_slices" in entry) {
+          assertSpanSlices(spans, entry.span_slices, text, `${name}: span slices`);
+        }
       }
       if ("labels" in entry) {
         assert.deepEqual(redactor.matchedLabels(text), entry.labels, name);
@@ -2887,16 +3042,24 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
         const report = redactor.scrubReport(text);
         assert.equal(report.text, scrub, name);
         assert.deepEqual(report.counts, entry.report_counts, name);
-        assert.deepEqual(report.spans, entry.spans, name);
+        assert.deepEqual(report.spans, expectedUtf16Spans(entry.spans, text), name);
+        if ("span_slices" in entry) {
+          assertSpanSlices(report.spans, entry.span_slices, text, `${name}: report span slices`);
+        }
       }
       if ("scrub_folded" in entry) {
         assert.equal(redactor.scrubFolded(text, mode), entry.scrub_folded, name);
         assert.equal(redactor.containsFolded(text, mode), entry.contains_folded, name);
-        assert.deepEqual(
-          redactor.findSpansFolded(text, { mode }),
-          entry.spans_folded,
-          name,
-        );
+        const foldedSpans = redactor.findSpansFolded(text, { mode });
+        assert.deepEqual(foldedSpans, expectedUtf16Spans(entry.spans_folded, text), name);
+        if ("spans_folded_slices" in entry) {
+          assertSpanSlices(
+            foldedSpans,
+            entry.spans_folded_slices,
+            text,
+            `${name}: folded span slices`,
+          );
+        }
         if ("labels_folded" in entry) {
           assert.deepEqual(
             redactor.matchedLabelsFolded(text, { mode }),
@@ -3357,6 +3520,71 @@ test("a log:auth_headers_extended builtin masks extended auth shapes with UTF-16
       const [span] = report.spans;
       assert.equal(text.slice(span.start, span.end), "dXNlcjpwYXNz");
       assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
+test("an ambiguous unknown scheme masks its whole value atomically in the compiled redactor", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("auth", "log:auth_headers_extended")]),
+    (redactor) => {
+      const text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+      assert.equal(redactor.scrub(text), "Authorization: ***");
+      assert.deepEqual(redactor.findSpans(text), [
+        { rule: "auth", label: "auth", start: 15, end: 49 },
+      ]);
+      assert.equal(text.slice(15, 49), "AbcdefGhijKlmnop token=SECRETALPHA");
+      assert.equal(
+        redactor.scrub("Authorization: AbcdefGhijKlmnop ***"),
+        "Authorization: *** ***",
+      );
+      assert.deepEqual(redactor.findSpans("Authorization: AbcdefGhijKlmnop ***"), [
+        { rule: "auth", label: "auth", start: 15, end: 31 },
+      ]);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_extended", {
+        allowExact: ["AbcdefGhijKlmnop token=SECRETALPHA"],
+      }),
+    ]),
+    (redactor) => {
+      const text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+      assert.equal(redactor.scrub(text), text);
+      assert.deepEqual(redactor.findSpans(text), []);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_extended", {
+        allowExact: ["token=SECRETALPHA"],
+      }),
+    ]),
+    (redactor) => {
+      const text = "Authorization: AbcdefGhijKlmnop token=SECRETALPHA";
+      assert.equal(redactor.scrub(text), "Authorization: ***");
+      assert.deepEqual(redactor.findSpans(text), [
+        { rule: "auth", label: "auth", start: 15, end: 49 },
+      ]);
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("auth", "log:default")]),
+    (redactor) => {
+      const text =
+        "Authorization: Bearer abc\nX-Authorization: CustomSchemeSignature token=secret";
+      const want = "Authorization: Bearer ***\nX-Authorization: ***";
+      assert.equal(redactor.scrub(text), want);
+      assert.equal(redactor.scrubFolded(text, "renderless"), want);
+      assert.equal(redactor.scrubFolded(want, "renderless"), want);
+      const nested =
+        "Authorization: Bearer X-Authorization: CustomSchemeSignature token=secret";
+      assert.equal(redactor.scrub(nested), "Authorization: Bearer X-Authorization: ***");
+      assert.equal(
+        redactor.scrubFolded(nested, "renderless"),
+        "Authorization: Bearer X-Authorization: ***",
+      );
     },
   );
 });
@@ -3948,17 +4176,26 @@ test("a strict auth allowlist keeps quoted values, parameter lists, and exact ma
     });
     for (const text of [quoted, 'Authorization: CustomScheme "public-a", secret-b']) {
       withHandle(prefix(['CustomScheme "public-']), (redactor) => {
-        assert.equal(redactor.scrub(text), text, `${spec}: ${text}`);
-        assert.equal(redactor.contains(text), false, `${spec}: ${text}`);
-        assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+        const expected = spec === "log:all" ? "Authorization: CustomScheme ***" : text;
+        assert.equal(redactor.scrub(text), expected, `${spec}: ${text}`);
+        assert.equal(redactor.contains(text), spec === "log:all", `${spec}: ${text}`);
+        if (spec !== "log:all") {
+          assert.deepEqual(redactor.findSpans(text), [], `${spec}: ${text}`);
+        }
       });
     }
 
     // A `#auth-param` list is one structured credential, so an exemption that
-    // matches it covers the whole value and never takes it apart.
+    // matches it covers the whole value and never takes it apart. Under
+    // `log:all`, an exempt strict candidate falls back to the non-strict
+    // credential-only span whose subject excludes the scheme.
     const params = "Authorization: CustomScheme public-a=1, secret-b=2";
     withHandle(prefix(["CustomScheme public-"]), (redactor) => {
-      assert.equal(redactor.scrub(params), params, spec);
+      assert.equal(
+        redactor.scrub(params),
+        spec === "log:all" ? "Authorization: CustomScheme ***" : params,
+        spec,
+      );
     });
 
     // A whole-value exemption is atomic in both spellings, even when a prefix
@@ -3973,9 +4210,14 @@ test("a strict auth allowlist keeps quoted values, parameter lists, and exact ma
           }),
         ]),
         (redactor) => {
-          assert.equal(redactor.scrub(text), text, spec);
-          assert.equal(redactor.contains(text), false, spec);
-          assert.deepEqual(redactor.findSpans(text), [], spec);
+          if (spec === "log:all") {
+            assert.equal(redactor.scrub(text), "Authorization: CustomScheme ***", spec);
+            assert.equal(redactor.contains(text), true, spec);
+          } else {
+            assert.equal(redactor.scrub(text), text, spec);
+            assert.equal(redactor.contains(text), false, spec);
+            assert.deepEqual(redactor.findSpans(text), [], spec);
+          }
         },
       );
     }

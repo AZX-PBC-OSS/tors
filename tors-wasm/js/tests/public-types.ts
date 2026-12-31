@@ -11,7 +11,10 @@ import {
   stripControls,
   stripUnstorable,
   unfoldSpans,
+  type AnchorName,
   type AuthHeaderScheme,
+  type BoundaryName,
+  type CharsetName,
   type CompiledSpan,
   type ControlMode,
   type FoldedFindSpansOptions,
@@ -23,15 +26,26 @@ import {
   type KeyCaseFold,
   type KeyMatcherLimitExceededAction,
   type KeyMatcherOptions,
+  type KeyMatchName,
   type LimitExceededAction,
+  type LogRulePreset,
+  type LogRules,
+  type PiiRulePreset,
+  type QuoteModeName,
+  type RedactTargetName,
   type RedactorOptions,
   type RedactorReport,
+  type ReplaceSpec,
   type ScrubLimitOptions,
   type ScrubReportLimitOptions,
+  type SecretRulePreset,
+  type SecretRules,
   type SpanInput,
+  type StripMode,
   type TorsErrorCode,
   type UrlRuleOptions,
   type UrlRuleSpec,
+  type ValidatorName,
 } from "../src/index.js";
 import {
   Replace,
@@ -42,7 +56,31 @@ import {
   type PrefixRuleSpec,
   type RuleAllowlistOptions,
   type RuleSpec,
+  type SegmentSpec,
 } from "../src/builders.js";
+import {
+  ANCHOR_NAMES,
+  BOUNDARY_NAMES,
+  CHARSET_NAMES,
+  CONTROL_MODE_NAMES,
+  CONTROL_REPLACEMENT_NAMES,
+  FOLD_MODE_NAMES,
+  FOLD_WITH_OFFSETS_MODE_NAMES,
+  KEY_CASE_FOLD_NAMES,
+  KEY_MATCH_NAMES,
+  KEY_MATCHER_LIMIT_POLICY_NAMES,
+  LIMIT_POLICY_NAMES,
+  LOG_RULE_PRESET_NAMES,
+  PII_RULE_PRESET_NAMES,
+  QUOTE_MODE_NAMES,
+  REDACT_TARGET_NAMES,
+  REPLACE_MODE_NAMES,
+  RULE_KIND_NAMES,
+  SECRET_RULE_PRESET_NAMES,
+  SEGMENT_KIND_NAMES,
+  STRIP_MODE_NAMES,
+  VALIDATOR_NAMES,
+} from "../src/vocabulary.js";
 
 declare const folded: FoldedText;
 declare const compiled: CompiledSpan;
@@ -58,26 +96,64 @@ void diFolded;
 // Pin the exact closed mode unions and their exact `{"compact_alnum"}` difference:
 // adding or removing a member on either side without updating this contract fails tsc.
 type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
-const _foldModeExact: AssertExact<
-  FoldMode,
-  | "nfkc_invisible"
-  | "nfkc_default_ignorable"
-  | "nfkc_renderless"
-  | "renderless"
-  | "default_ignorable"
-  | "minimal"
-  | "ascii_printable"
+const _charsetNameExact: AssertExact<CharsetName, (typeof CHARSET_NAMES)[number]> = true;
+const _boundaryNameExact: AssertExact<BoundaryName, (typeof BOUNDARY_NAMES)[number]> = true;
+const _validatorNameExact: AssertExact<ValidatorName, (typeof VALIDATOR_NAMES)[number]> = true;
+const _keyMatchNameExact: AssertExact<KeyMatchName, (typeof KEY_MATCH_NAMES)[number]> = true;
+const _anchorNameExact: AssertExact<AnchorName, (typeof ANCHOR_NAMES)[number]> = true;
+const _quoteModeNameExact: AssertExact<QuoteModeName, (typeof QUOTE_MODE_NAMES)[number]> = true;
+const _redactTargetNameExact: AssertExact<
+  RedactTargetName,
+  (typeof REDACT_TARGET_NAMES)[number]
 > = true;
+const _keyCaseFoldExact: AssertExact<KeyCaseFold, (typeof KEY_CASE_FOLD_NAMES)[number]> = true;
+const _logRulePresetExact: AssertExact<
+  LogRulePreset,
+  (typeof LOG_RULE_PRESET_NAMES)[number]
+> = true;
+const _secretRulePresetExact: AssertExact<
+  SecretRulePreset,
+  (typeof SECRET_RULE_PRESET_NAMES)[number]
+> = true;
+const _piiRulePresetExact: AssertExact<
+  PiiRulePreset,
+  (typeof PII_RULE_PRESET_NAMES)[number]
+> = true;
+const _logRulesPresetExact: AssertExact<
+  Extract<LogRules, string>,
+  (typeof LOG_RULE_PRESET_NAMES)[number]
+> = true;
+const _secretRulesPresetExact: AssertExact<
+  Extract<SecretRules, string>,
+  (typeof SECRET_RULE_PRESET_NAMES)[number]
+> = true;
+const _replaceModeExact: AssertExact<
+  Extract<ReplaceSpec, { readonly mode: unknown }>["mode"],
+  (typeof REPLACE_MODE_NAMES)[number]
+> = true;
+const _segmentKindExact: AssertExact<
+  SegmentSpec["kind"],
+  (typeof SEGMENT_KIND_NAMES)[number]
+> = true;
+const _ruleKindExact: AssertExact<RuleSpec["kind"], (typeof RULE_KIND_NAMES)[number]> = true;
+const _limitExceededActionExact: AssertExact<
+  LimitExceededAction,
+  (typeof LIMIT_POLICY_NAMES)[number]
+> = true;
+const _keyMatcherLimitExceededActionExact: AssertExact<
+  KeyMatcherLimitExceededAction,
+  (typeof KEY_MATCHER_LIMIT_POLICY_NAMES)[number]
+> = true;
+const _stripModeExact: AssertExact<StripMode, (typeof STRIP_MODE_NAMES)[number]> = true;
+const _controlModeExact: AssertExact<ControlMode, (typeof CONTROL_MODE_NAMES)[number]> = true;
+const _stripControlsReplacementExact: AssertExact<
+  NonNullable<Parameters<typeof stripControls>[3]>,
+  (typeof CONTROL_REPLACEMENT_NAMES)[number]
+> = true;
+const _foldModeExact: AssertExact<FoldMode, (typeof FOLD_MODE_NAMES)[number]> = true;
 const _foldWithOffsetsModeExact: AssertExact<
   FoldWithOffsetsMode,
-  | "nfkc_invisible"
-  | "nfkc_default_ignorable"
-  | "nfkc_renderless"
-  | "renderless"
-  | "default_ignorable"
-  | "minimal"
-  | "ascii_printable"
-  | "compact_alnum"
+  (typeof FOLD_WITH_OFFSETS_MODE_NAMES)[number]
 > = true;
 const _foldModeExtraExact: AssertExact<
   Exclude<FoldWithOffsetsMode, FoldMode>,
@@ -89,6 +165,27 @@ const _redactorModesSubsetExact: AssertExact<
 > = true;
 // @ts-expect-error -- `compact_alnum` is search-only and not a redactor `FoldMode`.
 const notRedactorMode: FoldMode = "compact_alnum";
+void _charsetNameExact;
+void _boundaryNameExact;
+void _validatorNameExact;
+void _keyMatchNameExact;
+void _anchorNameExact;
+void _quoteModeNameExact;
+void _redactTargetNameExact;
+void _keyCaseFoldExact;
+void _logRulePresetExact;
+void _secretRulePresetExact;
+void _piiRulePresetExact;
+void _logRulesPresetExact;
+void _secretRulesPresetExact;
+void _replaceModeExact;
+void _segmentKindExact;
+void _ruleKindExact;
+void _limitExceededActionExact;
+void _keyMatcherLimitExceededActionExact;
+void _stripModeExact;
+void _controlModeExact;
+void _stripControlsReplacementExact;
 void _foldModeExact;
 void _foldWithOffsetsModeExact;
 void _foldModeExtraExact;

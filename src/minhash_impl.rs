@@ -426,6 +426,53 @@ fn panic_over_budget(shingle_size: usize) -> ! {
     );
 }
 
+/// The outcome of the shingle-collection preamble every MinHash entry point
+/// shares (the wide-window gate, the zero-width/short-stream sentinel
+/// short-circuit, and the streamed distinct-hash collection) before its own
+/// downstream sweep: the classic affine Mersenne min-sweep, the set
+/// cardinality, or the sorted-hash SuperMinHash pass.
+enum DistinctShingles {
+    /// Zero-width input, or a wide-window gate that proves the token stream
+    /// ends before a full window. No HashSet is allocated and no sweep runs.
+    Empty,
+    /// The shape would sweep past [`SHINGLE_SWEEP_BUDGET`], carrying the
+    /// minimum provable token-hash work the caller reports.
+    OverBudget(u128),
+    /// The document's distinct shingle hashes, one insert per full window
+    /// (the dedup-first set every downstream sweep rides).
+    Distinct(HashSet<u64>),
+}
+
+/// The shared preamble: the [`check_wide_window`] gate, the empty-set
+/// short-circuit, and the `shingle_size`-deep sliding-window walk that
+/// hashes every full window under the length-prefixed framing into one
+/// distinct `HashSet<u64>`. Only the live window plus the set is ever
+/// resident -- never the token list. Callers keep their own downstream
+/// sweeps; nothing below this point may re-spell the gate or the window
+/// loop, or a budget refinement has to be mirrored three times again.
+fn collect_distinct_shingles(text: &str, shingle_size: usize) -> DistinctShingles {
+    if shingle_size == 0 {
+        return DistinctShingles::Empty;
+    }
+    match check_wide_window(text, shingle_size) {
+        WideWindowCheck::Empty => return DistinctShingles::Empty,
+        WideWindowCheck::OverBudget(work) => return DistinctShingles::OverBudget(work),
+        WideWindowCheck::Proceed => {}
+    }
+    let mut window: VecDeque<String> = VecDeque::new();
+    let mut distinct: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
+    for token in normalized_word_tokens_stream(text) {
+        window.push_back(token);
+        if window.len() > shingle_size {
+            window.pop_front();
+        }
+        if window.len() == shingle_size {
+            distinct.insert(hash_live_window(&window));
+        }
+    }
+    DistinctShingles::Distinct(distinct)
+}
+
 /// Checked classic MinHash signature: runs the wide-window sentinel and budget
 /// checks in a single retention-free pass so callers (in particular the pyo3
 /// binding) can execute the entire gate and sweep inside one `py.detach`.
@@ -440,26 +487,15 @@ pub(crate) fn checked_signature(
         "num_perm {num_perm} exceeds the core sanity ceiling (2^20; the binding caps at 1024)"
     );
     let mut sig = vec![u64::MAX; num_perm];
-    if num_perm == 0 || shingle_size == 0 {
+    if num_perm == 0 {
         return Ok(sig);
     }
-    match check_wide_window(text, shingle_size) {
-        WideWindowCheck::Empty => return Ok(sig),
-        WideWindowCheck::OverBudget(work) => return Err(work),
-        WideWindowCheck::Proceed => {}
-    }
+    let distinct = match collect_distinct_shingles(text, shingle_size) {
+        DistinctShingles::Empty => return Ok(sig),
+        DistinctShingles::OverBudget(work) => return Err(work),
+        DistinctShingles::Distinct(distinct) => distinct,
+    };
     let coefficients = coefficients(num_perm, seed);
-    let mut window: VecDeque<String> = VecDeque::new();
-    let mut distinct: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
-    for token in normalized_word_tokens_stream(text) {
-        window.push_back(token);
-        if window.len() > shingle_size {
-            window.pop_front();
-        }
-        if window.len() == shingle_size {
-            distinct.insert(hash_live_window(&window));
-        }
-    }
     for x in &distinct {
         for (element, &(a, b)) in sig.iter_mut().zip(&coefficients) {
             let h = mersenne_mod(u128::from(a) * u128::from(*x) + u128::from(b));
@@ -530,26 +566,11 @@ pub fn signature(text: &str, num_perm: usize, shingle_size: usize, seed: u64) ->
 /// `RandomState` like the signature's; only the cardinality escapes, so
 /// the count is deterministic across processes.
 pub fn distinct_shingle_count(text: &str, shingle_size: usize) -> usize {
-    if shingle_size == 0 {
-        return 0;
+    match collect_distinct_shingles(text, shingle_size) {
+        DistinctShingles::Empty => 0,
+        DistinctShingles::OverBudget(_) => panic_over_budget(shingle_size),
+        DistinctShingles::Distinct(seen) => seen.len(),
     }
-    match check_wide_window(text, shingle_size) {
-        WideWindowCheck::Empty => return 0,
-        WideWindowCheck::OverBudget(_) => panic_over_budget(shingle_size),
-        WideWindowCheck::Proceed => {}
-    }
-    let mut window: VecDeque<String> = VecDeque::new();
-    let mut seen: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
-    for token in normalized_word_tokens_stream(text) {
-        window.push_back(token);
-        if window.len() > shingle_size {
-            window.pop_front();
-        }
-        if window.len() == shingle_size {
-            seen.insert(hash_live_window(&window));
-        }
-    }
-    seen.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -703,25 +724,14 @@ pub(crate) fn checked_superminhash_signature(
         num_perm <= 1 << 20,
         "num_perm {num_perm} exceeds the core sanity ceiling (2^20; the binding caps at 1024)"
     );
-    if num_perm == 0 || shingle_size == 0 {
+    if num_perm == 0 {
         return Ok(vec![u64::MAX; num_perm]);
     }
-    match check_wide_window(text, shingle_size) {
-        WideWindowCheck::Empty => return Ok(vec![u64::MAX; num_perm]),
-        WideWindowCheck::OverBudget(work) => return Err(work),
-        WideWindowCheck::Proceed => {}
-    }
-    let mut window: VecDeque<String> = VecDeque::new();
-    let mut distinct: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
-    for token in normalized_word_tokens_stream(text) {
-        window.push_back(token);
-        if window.len() > shingle_size {
-            window.pop_front();
-        }
-        if window.len() == shingle_size {
-            distinct.insert(hash_live_window(&window));
-        }
-    }
+    let distinct = match collect_distinct_shingles(text, shingle_size) {
+        DistinctShingles::Empty => return Ok(vec![u64::MAX; num_perm]),
+        DistinctShingles::OverBudget(work) => return Err(work),
+        DistinctShingles::Distinct(distinct) => distinct,
+    };
     let mut shingles: Vec<u64> = distinct.into_iter().collect();
     shingles.sort_unstable();
     Ok(superminhash_rows(&shingles, num_perm, seed))
@@ -1171,6 +1181,15 @@ mod tests {
         // pyo3 surface rejects both before the core ever sees them).
         assert!(signature("one two three", 0, 3, 0).is_empty());
         assert_eq!(signature("one two three", 4, 0, 0), vec![u64::MAX; 4]);
+        // The zero-width guard on the cardinality and SuperMinHash
+        // surfaces too: no shingles without a window, on every entry
+        // point.
+        assert_eq!(distinct_shingle_count("one two three", 0), 0);
+        assert_eq!(
+            superminhash_signature("one two three", 8, 0, 0),
+            vec![u64::MAX; 8]
+        );
+        assert!(superminhash_signature("one two three", 0, 3, 0).is_empty());
         // A shingle wider than the token stream is the empty set, however
         // huge the width: the sentinel with no window blowup (the window
         // deque is grown, never pre-reserved, so this reserves nothing).
@@ -1265,6 +1284,40 @@ mod tests {
         // the only work paid. (20000 - 5000 + 1) * 5000 = 75,005,000 > 2^26.
         let text = "w ".repeat(20_000);
         let _ = signature(&text, 8, 5_000, 0);
+    }
+
+    #[test]
+    fn sweep_budget_rejects_both_checked_entry_points() {
+        // The same over-budget shape through the checked paths: both
+        // report Err(work) at the gate's cap -- 67,110,000, the same
+        // minimum `sweep_budget_gate_shapes` pins -- so the
+        // shared preamble rejects identically no matter which sweep would
+        // have followed it.
+        let text = "w ".repeat(20_000);
+        assert_eq!(checked_signature(&text, 8, 5_000, 0), Err(67_110_000));
+        assert_eq!(
+            checked_superminhash_signature(&text, 8, 5_000, 0),
+            Err(67_110_000)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "core sanity budget")]
+    fn distinct_shingle_count_over_budget_panics() {
+        // The cardinality surface rides the same preamble, so the same
+        // shape panics with the same named text instead of sweeping.
+        let text = "w ".repeat(20_000);
+        let _ = distinct_shingle_count(&text, 5_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "core sanity budget")]
+    fn superminhash_over_budget_panics() {
+        // And the SuperMinHash public wrapper: one backstop text across
+        // all three entry points (the binding turns each into a
+        // ValueError).
+        let text = "w ".repeat(20_000);
+        let _ = superminhash_signature(&text, 8, 5_000, 0);
     }
 
     #[test]

@@ -1716,7 +1716,7 @@ class TestPageLayout:
         the marshalling's GIL-held fraction is small against it) — and
         the whole read+parse pass must keep the 10ms heartbeat alive in a
         to_thread wrap."""
-        from test_gil_release import _assert_loop_stays_responsive
+        from loop_harness import assert_loop_stays_responsive
 
         data = generate_pdf_layout_pages(500, lines=12)
         path = tmp_path / "layout_500x12.pdf"
@@ -1737,7 +1737,7 @@ class TestPageLayout:
                 for image in entry.images:
                     _ = (image.bbox, image.width_px, image.paint_order)
 
-        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+        asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
 # --- rotated reading frames and table pages --------------------------------------

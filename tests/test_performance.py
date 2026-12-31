@@ -1,7 +1,10 @@
-"""Wall-time proof: tors's native passes versus the expressions they replace,
+"""CPU-time proof: tors's native passes versus the expressions they replace,
 measured in the same process so both sides pay identical machine conditions.
-This is load-fair by construction: a shared-runner slowdown inflates both
-sides together, which is why the threshold can stay tight.
+Calling-thread CPU time (``loop_harness.min_thread_cpu_ms`` /
+``min_thread_cpu_pair_ms``) keeps the readings load-fair by construction: a
+shared-runner slowdown inflates both sides together, while descheduling and
+co-tenant stalls no longer move either side. The historical calibration tables
+below were recorded in wall time; the ratios and thresholds are unchanged.
 
 ``tors.finalize`` vs the pure-Python reference finalize, measured on the dev
 box this test was written on (WSL2, 28 logical cores, ambient load ~3.5, CPython
@@ -68,7 +71,7 @@ min-of-5 after warmup):
     measured loss, ratios 1.07-1.60 across the six cells (e.g. prose 12 MiB 0.61ms vs
     0.45ms; decomposed 12 MiB 3.82ms vs 2.81ms). CPython's UTF-8 decode is a C
     fast-path with no Python-level overhead, and tors marshals its result through the
-    same str construction, so there is no wall-time case for ``decode_utf8`` standalone.
+    same str construction, so there is no CPU-time case for ``decode_utf8`` standalone.
     Its value is the GIL release (pinned in tests/test_gil_release.py), CPython-parity
     guarantees (tests/test_decode_utf8.py), and its role inside ``finalize_utf8``.
     Deliberately recorded, not thresholded away.
@@ -102,18 +105,23 @@ import hmac
 import html
 import itertools
 import json
-import math
 import re
 import secrets
 import string
-import time
 import uuid as stdlib_uuid
 from collections.abc import Callable, Sequence
 
 import pytest
 
 import tors
-from loop_harness import first_clean, first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
+from loop_harness import (
+    assert_growth_within,
+    assert_linear_growth,
+    first_clean,
+    first_clean_ratio,
+    min_thread_cpu_ms,
+    min_thread_cpu_pair_ms,
+)
 from reference import (
     contacts,
     content_object,
@@ -125,7 +133,6 @@ from reference import (
     prose,
     reference_finalize,
     reference_minhash_signature,
-    reference_scrub_log_text,
     reference_scrub_pii,
     scrub_corpus,
 )
@@ -137,10 +144,10 @@ from tors import (
     chunk_hierarchical,
 )
 
-# The timing lane: every test in this module is a measurement cell (wall-time
+# The timing lane: every test in this module is a measurement cell (CPU-time
 # bands and races over multi-MiB corpora), slow and load-sensitive, so CI's
 # matrix legs deselect it (`-m "not timing"`) and one dedicated step on the
-# 3.12 leg runs it (`-m timing`). The wall contracts still gate every push,
+# 3.12 leg runs it (`-m timing`). The CPU contracts still gate every push,
 # once, instead of being paid on every matrix leg. Locally a bare ``pytest``
 # (and ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
@@ -160,28 +167,6 @@ _FAST_CELL_SAMPLES = 7
 _FAST_CELL_MAX = 4 * _MIB
 
 
-def _min_wall_ms(
-    op: Callable[[str | bytes], object],
-    corpus: str | bytes,
-    warmup: int = 1,
-    samples: int = _SAMPLES,
-) -> float:
-    """Min-of-``samples`` wall after warmup. The corpus parameter is ``str |
-    bytes`` because the suite measures both str-in functions (``finalize`` over
-    the reference corpora) and bytes-in functions (the surface over
-    ``corpus_utf8``). ``samples`` is the fast-cell knob: see
-    ``_FAST_CELL_SAMPLES`` for why the 1 MiB native-vs-pure-Python cells draw
-    more samples than the rest."""
-    for _ in range(warmup):
-        op(corpus)
-    best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        op(corpus)
-        best = min(best, time.monotonic() - started)
-    return best * 1000.0
-
-
 def _samples_for(size_bytes: int) -> int:
     """The sample count for a cell of this size: ``_FAST_CELL_SAMPLES`` below
     ``_FAST_CELL_MAX``, ``_SAMPLES`` at or above."""
@@ -195,7 +180,7 @@ def _beats_reference(
     claim: str,
     margin: float = _MARGIN,
 ) -> None:
-    """The comparative wall pin's judged verdict: ``measure`` returns this
+    """The comparative CPU pin's judged verdict: ``measure`` returns this
     window's ``(native_ms, other_ms)`` and the native side must stay under
     ``margin`` x the other side.
 
@@ -220,7 +205,7 @@ def _beats_reference(
             f"(ratio {tors_ms / other_ms:.2f}): {claim}"
         )
 
-    first_clean_ratio(measure, check, samples=3, label=label)
+    first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
 
 
 def _stdlib_b64(raw: bytes) -> str:
@@ -254,8 +239,8 @@ def test_finalize_beats_the_reference_pipeline_on_the_same_corpus(
 
     def measure() -> tuple[float, float]:
         return (
-            _min_wall_ms(tors.finalize, corpus, samples=samples),
-            _min_wall_ms(reference_finalize, corpus, samples=samples),
+            min_thread_cpu_ms(tors.finalize, corpus, samples=samples),
+            min_thread_cpu_ms(reference_finalize, corpus, samples=samples),
         )
 
     _beats_reference(
@@ -279,8 +264,8 @@ def test_b64_encode_bytes_beats_the_stdlib_expression_on_the_same_corpus(
 
     def measure() -> tuple[float, float]:
         return (
-            _min_wall_ms(tors.b64_encode_bytes, corpus, samples=samples),
-            _min_wall_ms(_stdlib_b64, corpus, samples=samples),
+            min_thread_cpu_ms(tors.b64_encode_bytes, corpus, samples=samples),
+            min_thread_cpu_ms(_stdlib_b64, corpus, samples=samples),
         )
 
     _beats_reference(
@@ -303,8 +288,8 @@ def test_finalize_utf8_beats_the_decode_plus_reference_pipeline_on_the_same_corp
 
     def measure() -> tuple[float, float]:
         return (
-            _min_wall_ms(tors.finalize_utf8, corpus, samples=samples),
-            _min_wall_ms(_stdlib_decode_finalize, corpus, samples=samples),
+            min_thread_cpu_ms(tors.finalize_utf8, corpus, samples=samples),
+            min_thread_cpu_ms(_stdlib_decode_finalize, corpus, samples=samples),
         )
 
     _beats_reference(
@@ -322,16 +307,16 @@ def test_finalize_utf8_beats_the_decode_plus_reference_pipeline_on_the_same_corp
 
 @pytest.mark.parametrize("corpus_kind", ["prose", "decomposed", "crlf"])
 @pytest.mark.parametrize("size_bytes", [1 * _MIB, 12 * _MIB], ids=["1MiB", "12MiB"])
-def test_b64_decode_wall_time_vs_the_stdlib_is_measured_not_asserted(
+def test_b64_decode_cpu_time_vs_the_stdlib_is_measured_not_asserted(
     corpus_kind: str, size_bytes: int
 ) -> None:
     """``tors.b64_decode`` vs ``base64.b64decode`` (the b64-encoded corpora from
     ``reference.corpus_b64``), measured and not asserted for the
     same reason as the ``decode_utf8`` case: CPython's ``a2b_base64`` is
     a C fast-path with no Python-level overhead, and tors marshals its result
-    through the same ``PyBytes`` construction, so there is no wall-time case
-    for the standalone decode. Measured on the dev box (ambient load 6.0,
-    min-of-3 after warmup):
+    through the same ``PyBytes`` construction, so there is no CPU-time case
+    for the standalone decode. Measured on the dev box (min-of-3 calling-thread
+    CPU after warmup):
 
         corpus      size   tors        stdlib     tors/stdlib
         prose       1 MiB  0.99ms      0.96ms     1.03
@@ -348,8 +333,8 @@ def test_b64_decode_wall_time_vs_the_stdlib_is_measured_not_asserted(
     12 MiB), the error-path parity contract (tests/test_b64_decode.py), and
     symmetry with ``b64_encode_bytes``. Recorded, not thresholded away."""
     corpus = corpus_b64(corpus_kind, size_bytes)
-    tors_ms = _min_wall_ms(tors.b64_decode, corpus)
-    std_ms = _min_wall_ms(_stdlib_b64_decode, corpus)
+    tors_ms = min_thread_cpu_ms(tors.b64_decode, corpus)
+    std_ms = min_thread_cpu_ms(_stdlib_b64_decode, corpus)
     print(
         f"b64_decode {corpus_kind} {size_bytes // _MIB}MiB: tors {tors_ms:.2f}ms "
         f"stdlib {std_ms:.2f}ms ratio {tors_ms / std_ms:.2f}"
@@ -360,7 +345,7 @@ def test_b64_decode_wall_time_vs_the_stdlib_is_measured_not_asserted(
 def test_html_unescape_beats_the_stdlib_on_entity_bearing_prose(
     size_bytes: int,
 ) -> None:
-    """The wall headline: ``tors.html_unescape`` vs ``html.unescape`` on
+    """The CPU headline: ``tors.html_unescape`` vs ``html.unescape`` on
     the entities corpus (~7% entity density). The stdlib's cost is structural:
     a ``re.sub`` whose every match invokes the Python callback
     ``_replace_charref``, so the native scan wins by ~3x regardless of load
@@ -371,7 +356,7 @@ def test_html_unescape_beats_the_stdlib_on_entity_bearing_prose(
         1 MiB   6.3ms       18.1ms      0.346
         12 MiB  82.5ms      257.9ms     0.320
 
-    Asserted with the same 0.9 margin as the other wall cells. The measured
+    Asserted with the same 0.9 margin as the other CPU cells. The measured
     ratios (0.32-0.35, under the heaviest load window in these tables) leave
     ~2.8x of headroom. The two sides are measured over equal spans and judged
     over up to 3 windows (``_beats_reference``): measured separately at load
@@ -382,7 +367,7 @@ def test_html_unescape_beats_the_stdlib_on_entity_bearing_prose(
     samples = _samples_for(size_bytes)
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: tors.html_unescape(corpus),
             lambda: _stdlib_html_unescape(corpus),
             samples=samples,
@@ -407,10 +392,10 @@ def test_html_unescape_no_ampersand_path_is_measured_not_asserted() -> None:
     copy this path would otherwise pay (1.17ms before it), leaving only the
     scan itself. Recorded, not thresholded away: no caller routes
     megabytes of ampersand-free text through an entity decoder for its speed,
-    and the wall cells that matter are the entity-bearing ones above."""
+    and the CPU cells that matter are the entity-bearing ones above."""
     corpus = prose(12 * _MIB)
-    tors_ms = _min_wall_ms(tors.html_unescape, corpus)
-    std_ms = _min_wall_ms(_stdlib_html_unescape, corpus)
+    tors_ms = min_thread_cpu_ms(tors.html_unescape, corpus)
+    std_ms = min_thread_cpu_ms(_stdlib_html_unescape, corpus)
     print(
         f"html_unescape no-& prose 12MiB: tors {tors_ms:.2f}ms "
         f"stdlib {std_ms:.2f}ms ratio {tors_ms / std_ms:.2f}"
@@ -427,7 +412,7 @@ def _quoted_scrub_chain(text: str) -> str:
 
 @pytest.mark.parametrize("size_bytes", [1 * 1024, 100 * 1024], ids=["1KiB", "100KiB"])
 def test_scrub_pii_beats_the_quoted_chain_on_contact_prose(size_bytes: int) -> None:
-    """The wall headline for the scrub: ``tors.scrub_pii`` (both rules,
+    """The CPU headline for the scrub: ``tors.scrub_pii`` (both rules,
     unsalted) vs the quoted chain over the contacts corpus (one email and
     one human-spelled E.164 number per sentence). The chain's cost is
     structural: two whole-text ``re.sub`` passes whose every match invokes
@@ -439,13 +424,13 @@ def test_scrub_pii_beats_the_quoted_chain_on_contact_prose(size_bytes: int) -> N
         1 KiB    0.003ms     0.019ms     0.13
         100 KiB  0.386ms     2.140ms     0.18
 
-    Asserted with the same 0.9 margin as the other wall cells (~5x of
+    Asserted with the same 0.9 margin as the other CPU cells (~5x of
     headroom). The default-salt spelling measures identically (0.279ms at
     100 KiB): the salt is digest material only, never a scan shape."""
     corpus = contacts(size_bytes)
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(lambda t: tors.scrub_pii(t, salt=""), corpus, samples=samples)
-    chain_ms = _min_wall_ms(_quoted_scrub_chain, corpus, samples=samples)
+    tors_ms = min_thread_cpu_ms(lambda t: tors.scrub_pii(t, salt=""), corpus, samples=samples)
+    chain_ms = min_thread_cpu_ms(_quoted_scrub_chain, corpus, samples=samples)
     assert tors_ms < _MARGIN * chain_ms, (
         f"contacts {size_bytes // 1024}KiB: tors {tors_ms:.3f}ms vs chain "
         f"{chain_ms:.3f}ms (ratio {tors_ms / chain_ms:.2f}): the native double "
@@ -461,10 +446,10 @@ def test_scrub_pii_identity_path_is_measured_not_asserted() -> None:
     measured, and the identity return hands back the input object with
     zero marshalling. The quoted chain pays the same nothing-plus-regex-
     overhead class (~0.1ms), so there is no race to assert here — the
-    wall cells that matter are the contact-bearing ones above."""
+    CPU cells that matter are the contact-bearing ones above."""
     corpus = prose(100 * 1024)
-    tors_ms = _min_wall_ms(tors.scrub_pii, corpus)
-    chain_ms = _min_wall_ms(_quoted_scrub_chain, corpus)
+    tors_ms = min_thread_cpu_ms(tors.scrub_pii, corpus)
+    chain_ms = min_thread_cpu_ms(_quoted_scrub_chain, corpus)
     print(
         f"scrub_pii no-contacts prose 100KiB: tors {tors_ms:.3f}ms "
         f"chain {chain_ms:.3f}ms ratio {tors_ms / chain_ms:.2f}"
@@ -500,16 +485,16 @@ _HASH_MICRO_SAMPLES = 15
     "tors_fn_name", ["md5_hex", "sha1_hex", "sha256_hex", "sha512_hex"]
 )
 @pytest.mark.parametrize("size_bytes", [1024, 12 * _MIB], ids=["1KiB", "12MiB"])
-def test_digest_wall_time_vs_hashlib_is_measured_not_asserted(
+def test_digest_cpu_time_vs_hashlib_is_measured_not_asserted(
     tors_fn_name: str, size_bytes: int
 ) -> None:
     """The digest engines head-to-head at bytes-throughput sizes, measured
     and not asserted, the decode_utf8/b64_decode precedent: hashlib's
     OpenSSL engines (hardware SHA extensions) win or tie at every size
-    where the engine dominates the call. Measured (min-of-3 after warmup,
-    prose corpus bytes; absolute figures move with box and ambient load,
-    the band — sha256 ~1.1-1.2x, sha1 ~1.06-1.11, md5/sha512 dead heats —
-    is the load-stable statement, not any single pair):
+    where the engine dominates the call. Measured (min-of-3 calling-thread
+    CPU after warmup, prose corpus bytes; absolute figures move with the
+    box, the band (sha256 ~1.1-1.2x, sha1 ~1.06-1.11, md5/sha512 dead
+    heats) is the load-stable statement, not any single pair):
 
         algorithm   size    tors        hashlib     tors/hashlib
         md5         1 KiB   ~0.001ms    ~0.001ms    0.88
@@ -526,14 +511,14 @@ def test_digest_wall_time_vs_hashlib_is_measured_not_asserted(
     differentially in tests/test_hash.py), the str convenience, and the
     GIL story told in tests/test_gil_release.py (hashlib releases the GIL
     for 2048+-byte updates, so the honest claim there is uniformity, not a
-    latency win). The wall wins this surface can assert are the
+    latency win). The CPU wins this surface can assert are the
     short-str and hmac cells below, the request-signing sizes where the
     per-call overhead is the cost."""
     raw = corpus_utf8("prose", size_bytes)
     tors_fn = getattr(tors, tors_fn_name)
     stdlib_fn = getattr(hashlib, tors_fn_name.removesuffix("_hex"))
-    tors_ms = _min_wall_ms(tors_fn, raw)
-    std_ms = _min_wall_ms(lambda r: stdlib_fn(r).hexdigest(), raw)
+    tors_ms = min_thread_cpu_ms(tors_fn, raw)
+    std_ms = min_thread_cpu_ms(lambda r: stdlib_fn(r).hexdigest(), raw)
     print(
         f"{tors_fn_name} {size_bytes // 1024}KiB: tors {tors_ms:.3f}ms "
         f"hashlib {std_ms:.3f}ms ratio {tors_ms / std_ms:.2f}"
@@ -542,7 +527,7 @@ def test_digest_wall_time_vs_hashlib_is_measured_not_asserted(
 
 @pytest.mark.parametrize("size_bytes", [128, 512], ids=["128B", "512B"])
 def test_sha256_hex_beats_encode_plus_hashlib_on_short_strings(size_bytes: int) -> None:
-    """The short-str wall win, asserted on ASCII str: hashing a str directly vs the
+    """The short-str CPU win, asserted on ASCII str: hashing a str directly vs the
     expression a hashlib caller must write
     (``hashlib.sha256(s.encode("utf-8")).hexdigest()``), the cache-key /
     ETag / request-ID spelling. tors pays one pyo3 call and the borrowed
@@ -555,8 +540,8 @@ def test_sha256_hex_beats_encode_plus_hashlib_on_short_strings(size_bytes: int) 
     pays the one-time O(input) UTF-8 materialization (see the recorded
     micro-cell below), so the win narrows there."""
     text = prose(4096)[:size_bytes]
-    tors_ms = _min_wall_ms(tors.sha256_hex, text, samples=_HASH_MICRO_SAMPLES)
-    std_ms = _min_wall_ms(
+    tors_ms = min_thread_cpu_ms(tors.sha256_hex, text, samples=_HASH_MICRO_SAMPLES)
+    std_ms = min_thread_cpu_ms(
         lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest(),
         text,
         samples=_HASH_MICRO_SAMPLES,
@@ -578,12 +563,12 @@ def test_sha256_hex_non_ascii_short_str_is_measured_not_asserted() -> None:
     record-only by design: no regression band or ceiling is asserted on
     this shape. What IS
     pinned is value parity (the digest equals the UTF-8-bytes spelling
-    on both sides); the walls are printed so the run's log carries the
+    on both sides); the CPU readings are printed so the run's log carries the
     recorded shape."""
     text = "é" * 512
     assert tors.sha256_hex(text) == hashlib.sha256(text.encode("utf-8")).hexdigest()
-    tors_ms = _min_wall_ms(tors.sha256_hex, text, samples=_HASH_MICRO_SAMPLES)
-    std_ms = _min_wall_ms(
+    tors_ms = min_thread_cpu_ms(tors.sha256_hex, text, samples=_HASH_MICRO_SAMPLES)
+    std_ms = min_thread_cpu_ms(
         lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest(),
         text,
         samples=_HASH_MICRO_SAMPLES,
@@ -600,7 +585,7 @@ def test_sha256_hex_non_ascii_short_str_is_measured_not_asserted() -> None:
 def test_hmac_sha256_hex_beats_the_fastest_stdlib_hmac_spelling(
     key_len: int, data_len: int
 ) -> None:
-    """The request-signing wall win, asserted against the stdlib's
+    """The request-signing CPU win, asserted against the stdlib's
     FASTEST spelling, not the common slow one: ``hmac.digest(key, data,
     "sha256").hex()`` is CPython's optimized one-shot C path (the one the
     docs point performance-sensitive callers at), measured 0.92µs where
@@ -612,10 +597,10 @@ def test_hmac_sha256_hex_beats_the_fastest_stdlib_hmac_spelling(
     exactly this shape: one HMAC per request, overhead-dominated."""
     key = b"k" * key_len
     data = b"d" * data_len
-    tors_ms = _min_wall_ms(
+    tors_ms = min_thread_cpu_ms(
         lambda _: tors.hmac_sha256_hex(key, data), None, samples=_HASH_MICRO_SAMPLES
     )
-    std_ms = _min_wall_ms(
+    std_ms = min_thread_cpu_ms(
         lambda _: hmac.digest(key, data, "sha256").hex(), None, samples=_HASH_MICRO_SAMPLES
     )
     assert tors_ms < _MARGIN * std_ms, (
@@ -626,53 +611,58 @@ def test_hmac_sha256_hex_beats_the_fastest_stdlib_hmac_spelling(
     )
 
 
-@pytest.mark.parametrize("size_bytes", [1024, 100 * 1024], ids=["1KiB", "100KiB"])
-def test_scrub_log_text_beats_the_regex_chain_on_exception_text(size_bytes: int) -> None:
-    """The scrub wall cells, at the two sizes the consumer's error path
-    actually pays: a single failed job scrubs a message and a traceback at
-    up to ~100 KB scale, and the issue's own cost profile for the
-    consumer's four-regex chain was ~20-35µs/KiB (~2-3.4ms at 100 KB).
-
-    Both sides now run the same semantics: the public call and
-    ``reference_scrub_log_text`` each iterate their whole chain to the
-    bounded value fixed point — two whole chains for this corpus (one
-    value-changing round, then the confirming round where the spliced
-    ``***`` values re-match themselves) — so this is a like-for-like
-    comparison, not a single round against a converging one.
-
-    The comparator is the pinned oracle itself (the compiled grammar patterns
-    plus the hand-rolled secret-token scanner in
-    ``tests/reference.py``, the same spellings the differential suite races
-    tors against), so the wall race and the parity harness cross-reference
-    on one oracle. The oracle's Python secret scanner is now the dominant
-    cost on its side, which is why the chain-side numbers sit far above the
-    consumer's old four-regex profile. Measured on the dev box (min-of-7
-    at both sizes — both sit below the 4 MiB fast-cell cutoff — after
-    warmup, ambient load ~15):
-
-        size     tors        chain      tors/chain
-        1 KiB    0.02ms      1.2ms      0.02
-        100 KiB  1.3ms       74ms       0.02
-
-    A ~55x win, asserted with the shared 0.9 margin: the oracle runs two
-    whole chains of Python ``re.sub``/scanner work per call while tors runs
-    two linear memchr/memmem chains + splice under one ``py.detach``. Both
-    cells are fast-cell territory (µs-scale samples at 1 KiB, a
-    millisecond-scale one at 100 KiB) and draw ``_FAST_CELL_SAMPLES``
-    accordingly; even at that scale the margin absorbs a loaded runner
-    many times over. The GIL-release side of the same surface is pinned in
-    tests/test_gil_release.py (the 96 MiB heartbeat cell; the consumer's
-    four-regex chain holds the loop for ~2.5s of a ~2.76s wall at that
-    size, the red side this port exists for)."""
-    corpus = scrub_corpus(size_bytes)
-    tors_ms = _min_wall_ms(tors.scrub_log_text, corpus, samples=_samples_for(size_bytes))
-    chain_ms = _min_wall_ms(
-        reference_scrub_log_text, corpus, samples=_samples_for(size_bytes)
+def test_scrub_log_text_stays_within_the_cpu_ceiling_at_1kib() -> None:
+    """The scrub CPU cell at the small routine error-path size: a 1 KiB
+    exception message is the per-call overhead shape where rebuilding or
+    revalidating rule state on every call would add tens of milliseconds.
+    Measured in this worktree's build (min-of-7 calling-thread CPU after
+    warmup) the corpus scrubs in ~0.044ms, so the 5ms ceiling is a ~110x
+    sanity margin that catches fixed per-call cost while leaving debug and CI
+    builds ample room. Thread CPU ignores scheduler descheduling, so a loaded
+    runner cannot stretch the pass past the ceiling."""
+    corpus = scrub_corpus(1024)
+    cpu_ms = min_thread_cpu_ms(tors.scrub_log_text, corpus, samples=7)
+    assert cpu_ms < 5.0, (
+        f"scrub_log_text 1KiB: {cpu_ms:.3f}ms of calling-thread CPU exceeds "
+        "the 5ms ceiling: the scrub pass regressed or pays fixed per-call cost"
     )
-    assert tors_ms < _MARGIN * chain_ms, (
-        f"scrub_log_text {size_bytes}B: tors {tors_ms:.3f}ms vs chain "
-        f"{chain_ms:.3f}ms (ratio {tors_ms / chain_ms:.3f}): the hand-rolled "
-        "scan+splice lost the wall race it exists to win"
+
+
+def test_scrub_log_text_stays_within_the_cpu_ceiling_at_100kib() -> None:
+    """The scrub CPU cell at the size the consumer's error path actually pays:
+    a single failed job scrubs a message and a traceback at up to ~100 KiB
+    scale. Measured in this worktree's build (min-of-7 calling-thread CPU
+    after warmup) the corpus scrubs in ~2.2ms, so the 60ms ceiling is a
+    ~27x sanity margin that only a complexity regression can reach. Thread
+    CPU ignores scheduler descheduling, so a loaded runner cannot stretch the
+    linear pass past the ceiling; the GIL-release side of the same surface is
+    pinned in tests/test_gil_release.py."""
+    corpus = scrub_corpus(100 * 1024)
+    cpu_ms = min_thread_cpu_ms(tors.scrub_log_text, corpus, samples=7)
+    assert cpu_ms < 60.0, (
+        f"scrub_log_text 100KiB: {cpu_ms:.2f}ms of calling-thread CPU exceeds "
+        "the 60ms ceiling: the scrub pass regressed"
+    )
+
+
+def test_scrub_log_text_grows_linearly_from_16kib_to_64kib() -> None:
+    """The scrub pass is linear in the input, so a 4x input (16 KiB -> 64 KiB)
+    may cost at most 8x of calling-thread CPU. Measured in this worktree's
+    build (min-of-7 equal-span pair) the pair reads ~0.35ms -> ~1.40ms, a
+    ~4.0x ratio, leaving 2x of headroom under the gate."""
+    small = scrub_corpus(16 * 1024)
+    large = scrub_corpus(64 * 1024)
+    small_ms, large_ms = min_thread_cpu_pair_ms(
+        lambda: tors.scrub_log_text(small),
+        lambda: tors.scrub_log_text(large),
+        samples=7,
+    )
+    assert_growth_within(
+        small_ms,
+        large_ms,
+        allowed=8.0,
+        label="scrub_log_text 16KiB -> 64KiB",
+        claim="the scrub pass grew superlinear over a 4x input",
     )
 
 
@@ -697,27 +687,6 @@ def test_strip_unstorable_grows_linearly_with_the_input() -> None:
 _GRAPHEME_SCAN_SMALL_MIB = 3
 _GRAPHEME_SCAN_LARGE_MIB = 12
 _LINEAR_GROWTH_GATE_PER_DOUBLING = 2.5
-
-
-def _assert_linear_growth(
-    small_ms: float,
-    large_ms: float,
-    *,
-    size_factor: float,
-    label: str,
-) -> None:
-    """The single-pass growth gate: the call's cost may rise at most
-    ``_LINEAR_GROWTH_GATE_PER_DOUBLING`` per doubling of the input. Both sides
-    are thread CPU time (``loop_harness.min_thread_cpu_ms``), so a saturated
-    runner cannot inflate either; ``size_factor`` is the large corpus's size
-    over the small one's."""
-    allowed = _LINEAR_GROWTH_GATE_PER_DOUBLING ** math.log2(size_factor)
-    assert large_ms < allowed * small_ms, (
-        f"{label}: the scan grew {small_ms:.2f} -> {large_ms:.2f} ms of CPU over a "
-        f"{size_factor:g}x input ({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x "
-        f"at {_LINEAR_GROWTH_GATE_PER_DOUBLING}x per doubling): the scan is "
-        "superlinear in the input"
-    )
 
 
 @pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
@@ -745,11 +714,12 @@ def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
     make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
     small = make(_GRAPHEME_SCAN_SMALL_MIB * _MIB)
     large = make(_GRAPHEME_SCAN_LARGE_MIB * _MIB)
-    _assert_linear_growth(
+    assert_linear_growth(
         min_thread_cpu_ms(tors.grapheme_count, small, samples=2),
         min_thread_cpu_ms(tors.grapheme_count, large, samples=2),
-        size_factor=_GRAPHEME_SCAN_LARGE_MIB // _GRAPHEME_SCAN_SMALL_MIB,
-        label=f"grapheme_count {corpus_kind}",
+        _GRAPHEME_SCAN_LARGE_MIB // _GRAPHEME_SCAN_SMALL_MIB,
+        _LINEAR_GROWTH_GATE_PER_DOUBLING,
+        f"grapheme_count {corpus_kind}",
     )
 
 
@@ -792,11 +762,12 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
         )
 
     def check(cpus: Sequence[float]) -> None:
-        _assert_linear_growth(
+        assert_linear_growth(
             cpus[0],
             cpus[1],
-            size_factor=size_factor,
-            label=label,
+            size_factor,
+            _LINEAR_GROWTH_GATE_PER_DOUBLING,
+            label,
         )
 
     first_clean_ratio(
@@ -868,11 +839,12 @@ def test_word_bounds_grows_linearly_with_the_input(
         return _word_growth_measure(tors.word_bounds, filter_name, small, large)
 
     def check(cpus: Sequence[float]) -> None:
-        _assert_linear_growth(
+        assert_linear_growth(
             cpus[0],
             cpus[1],
-            size_factor=size_factor,
-            label=label,
+            size_factor,
+            _LINEAR_GROWTH_GATE_PER_DOUBLING,
+            label,
         )
 
     first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
@@ -903,11 +875,12 @@ def test_word_count_grows_linearly_with_the_input(
     small = make(_WORD_SCAN_SMALL_KIB * 1024)
     large = make(_WORD_SCAN_LARGE_KIB * 1024)
     small_ms, large_ms = _word_growth_measure(tors.word_count, filter_name, small, large)
-    _assert_linear_growth(
+    assert_linear_growth(
         small_ms,
         large_ms,
-        size_factor=_WORD_SCAN_LARGE_KIB // _WORD_SCAN_SMALL_KIB,
-        label=f"word_count {filter_name} {corpus_kind}",
+        _WORD_SCAN_LARGE_KIB // _WORD_SCAN_SMALL_KIB,
+        _LINEAR_GROWTH_GATE_PER_DOUBLING,
+        f"word_count {filter_name} {corpus_kind}",
     )
 
 
@@ -929,11 +902,12 @@ def test_word_bounds_and_word_count_stay_linear_behind_a_trailing_whitespace_gap
         return _word_growth_measure(operation, "alphanumeric", small, large)
 
     def check(cpus: Sequence[float]) -> None:
-        _assert_linear_growth(
+        assert_linear_growth(
             cpus[0],
             cpus[1],
-            size_factor=len(large) / len(small),
-            label=label,
+            len(large) / len(small),
+            _LINEAR_GROWTH_GATE_PER_DOUBLING,
+            label,
         )
 
     first_clean_ratio(measure, check, samples=3, label=label, unit="ms CPU")
@@ -953,16 +927,17 @@ def test_the_linear_growth_gate_convicts_a_rescan_per_cluster() -> None:
 
     small, large = "a" * (64 * 1024), "a" * (256 * 1024)
     with pytest.raises(AssertionError, match="superlinear in the input"):
-        _assert_linear_growth(
+        assert_linear_growth(
             min_thread_cpu_ms(rescan_per_cluster, small, samples=1, warmup=0),
             min_thread_cpu_ms(rescan_per_cluster, large, samples=1, warmup=0),
-            size_factor=len(large) // len(small),
-            label="the per-cluster rescan",
+            len(large) // len(small),
+            _LINEAR_GROWTH_GATE_PER_DOUBLING,
+            "the per-cluster rescan",
         )
 
 
 # ---------------------------------------------------------------------------
-# The utf8_byte_len wall cells: tors.utf8_byte_len(s) vs
+# The utf8_byte_len CPU cells: tors.utf8_byte_len(s) vs
 # len(s.encode("utf-8")), the expression it replaces. The full measured
 # lane table (ambient load ~10-18 on the calibration box, macOS, 16 cores,
 # min-of-7 after warmup unless noted):
@@ -1049,8 +1024,8 @@ def test_utf8_byte_len_beats_the_encode_expression_on_both_winnable_lanes(
     below, never asserted."""
     corpus = prose(size_bytes) if corpus_kind == "ascii" else decomposed(size_bytes)
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(tors.utf8_byte_len, corpus, samples=samples)
-    enc_ms = _min_wall_ms(lambda s: len(s.encode("utf-8")), corpus, samples=samples)
+    tors_ms = min_thread_cpu_ms(tors.utf8_byte_len, corpus, samples=samples)
+    enc_ms = min_thread_cpu_ms(lambda s: len(s.encode("utf-8")), corpus, samples=samples)
     assert tors_ms < _MARGIN * enc_ms, (
         f"utf8_byte_len {corpus_kind} {size_bytes // 1024}KiB: tors {tors_ms * 1000:.2f}µs vs "
         f"encode {enc_ms * 1000:.2f}µs (ratio {tors_ms / enc_ms:.3f}): the count lost more "
@@ -1070,7 +1045,7 @@ def test_utf8_byte_len_ascii_calls_stay_o1_at_12mib() -> None:
     nonascii-cached race leg (the cached lane would regress to the
     materialization class)."""
     corpus = prose(12 * _MIB)
-    tors_us = _min_wall_ms(tors.utf8_byte_len, corpus, samples=_FAST_CELL_SAMPLES) * 1000
+    tors_us = min_thread_cpu_ms(tors.utf8_byte_len, corpus, samples=_FAST_CELL_SAMPLES) * 1000
     assert tors_us < 5.0, (
         f"utf8_byte_len ASCII 12MiB took {tors_us:.2f}µs, outside the O(1) call band "
         "(measured ~0.13µs flat across sizes, ceiling 5µs); the borrow stopped being "
@@ -1090,9 +1065,10 @@ def test_utf8_byte_len_fresh_object_lanes_are_measured_not_asserted() -> None:
     (borrow, not hand-rolled arithmetic), and the reason the asserted
     cells above carry only the lanes that are structurally winnable."""
     one_kib = prose(1024)
-    tors_us = _min_wall_ms(tors.utf8_byte_len, one_kib, samples=_FAST_CELL_SAMPLES) * 1000
+    tors_us = min_thread_cpu_ms(tors.utf8_byte_len, one_kib, samples=_FAST_CELL_SAMPLES) * 1000
     enc_us = (
-        _min_wall_ms(lambda s: len(s.encode("utf-8")), one_kib, samples=_FAST_CELL_SAMPLES) * 1000
+        min_thread_cpu_ms(lambda s: len(s.encode("utf-8")), one_kib, samples=_FAST_CELL_SAMPLES)
+        * 1000
     )
     print(f"utf8_byte_len ASCII 1KiB: tors {tors_us:.2f}µs encode {enc_us:.2f}µs (dead heat)")
     # The cold lanes need a FRESH object per timed call, so the copies are
@@ -1102,7 +1078,7 @@ def test_utf8_byte_len_fresh_object_lanes_are_measured_not_asserted() -> None:
     size = 1 * _MIB
     cold_copies = iter([decomposed(size) for _ in range(_FAST_CELL_SAMPLES)])
     cold_us = (
-        _min_wall_ms(
+        min_thread_cpu_ms(
             lambda _: len(next(cold_copies).encode("utf-8")),
             "",
             warmup=0,
@@ -1112,7 +1088,7 @@ def test_utf8_byte_len_fresh_object_lanes_are_measured_not_asserted() -> None:
     )
     fresh_copies = iter([decomposed(size) for _ in range(_FAST_CELL_SAMPLES)])
     first_us = (
-        _min_wall_ms(
+        min_thread_cpu_ms(
             lambda _: tors.utf8_byte_len(next(fresh_copies)),
             "",
             warmup=0,
@@ -1127,7 +1103,7 @@ def test_utf8_byte_len_fresh_object_lanes_are_measured_not_asserted() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The utf16_byte_len wall cells (the interop twin):
+# The utf16_byte_len CPU cells (the interop twin):
 # tors.utf16_byte_len(s) vs len(s.encode("utf-16-le")), the expression it
 # replaces. CROSS-ARCH lane table (the calibration box, arm64 NEON, and
 # the CI 3.12 leg, x86-64 SSE2-baseline — the chunk loop auto-vectorizes
@@ -1197,8 +1173,8 @@ def test_utf16_byte_len_beats_the_encode_expression_on_the_warm_lanes(
     measured and recorded in the cell below, never asserted."""
     corpus = prose(size_bytes) if corpus_kind == "ascii" else decomposed(size_bytes)
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(tors.utf16_byte_len, corpus, samples=samples)
-    enc_ms = _min_wall_ms(lambda s: len(s.encode("utf-16-le")), corpus, samples=samples)
+    tors_ms = min_thread_cpu_ms(tors.utf16_byte_len, corpus, samples=samples)
+    enc_ms = min_thread_cpu_ms(lambda s: len(s.encode("utf-16-le")), corpus, samples=samples)
     margin = _MARGIN if corpus_kind == "ascii" else _UTF16_CROSS_ARCH_MARGIN
     assert tors_ms < margin * enc_ms, (
         f"utf16_byte_len {corpus_kind} {size_bytes // 1024}KiB: tors {tors_ms * 1000:.2f}µs vs "
@@ -1219,7 +1195,7 @@ def test_utf16_byte_len_warm_ascii_calls_stay_in_the_fast_path_band_at_12mib() -
     constant-factor scan change is bench-visible, not cell-caught, and
     this cell does not pretend otherwise."""
     corpus = prose(12 * _MIB)
-    tors_ms = _min_wall_ms(tors.utf16_byte_len, corpus, samples=_SAMPLES)
+    tors_ms = min_thread_cpu_ms(tors.utf16_byte_len, corpus, samples=_SAMPLES)
     assert tors_ms < 4.0, (
         f"utf16_byte_len ASCII 12MiB took {tors_ms * 1000:.0f}µs, outside the fast-path "
         "band (measured ~0.4ms arm64 / ~1.5-2.5ms x86-baseline, ceiling 4.0ms); the "
@@ -1242,7 +1218,7 @@ def test_utf16_byte_len_fresh_object_first_call_is_measured_not_asserted() -> No
     size = 1 * _MIB
     cold_copies = iter([decomposed(size) for _ in range(_FAST_CELL_SAMPLES)])
     cold_us = (
-        _min_wall_ms(
+        min_thread_cpu_ms(
             lambda _: len(next(cold_copies).encode("utf-16-le")),
             "",
             warmup=0,
@@ -1252,7 +1228,7 @@ def test_utf16_byte_len_fresh_object_first_call_is_measured_not_asserted() -> No
     )
     fresh_copies = iter([decomposed(size) for _ in range(_FAST_CELL_SAMPLES)])
     first_us = (
-        _min_wall_ms(
+        min_thread_cpu_ms(
             lambda _: tors.utf16_byte_len(next(fresh_copies)),
             "",
             warmup=0,
@@ -1332,7 +1308,7 @@ def test_chunk_hierarchical_custom_no_match_is_scan_cost_not_per_char_structures
     pass. The reference stays CPython's own ``in``, a C-speed scan of the
     same text, because the class of regression this cell guards (an
     unconditional per-codepoint structure or scan built before the budget is
-    even examined) shows up as wall time against exactly that reference.
+    even examined) shows up as CPU time against exactly that reference.
     With the char_count ASCII fast path the count lane itself drops to
     ~0.1ms at 12 MiB, so the measured ratio against ``in`` is ~0.05 (count
     pass only; ~2 when the scan still ran on top; ~700x when eager
@@ -1353,8 +1329,8 @@ def test_chunk_hierarchical_custom_no_match_is_scan_cost_not_per_char_structures
     ceiling for the same reason.)
     """
     q = "q" * (12 * _MIB)
-    tors_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 12 * _MIB, ["xyz"]), q)
-    scan_ms = _min_wall_ms(lambda s: "xyz" in s, q)
+    tors_ms = min_thread_cpu_ms(lambda s: chunk_hierarchical(s, 12 * _MIB, ["xyz"]), q)
+    scan_ms = min_thread_cpu_ms(lambda s: "xyz" in s, q)
     assert tors_ms < 8.0 * scan_ms, (
         f"chunk_hierarchical no-match 12MiB took {tors_ms:.1f}ms against an "
         f"{scan_ms:.1f}ms bare scan ({tors_ms / scan_ms:.0f}x); the lazily-built "
@@ -1385,8 +1361,8 @@ def test_chunk_hierarchical_custom_no_match_skips_the_grapheme_walk_on_non_ascii
     unconditionally -- the ASCII fast path masks that regression on
     single-byte corpora, which is why this cell runs decomposed text."""
     corpus = decomposed(12 * _MIB)
-    tors_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, len(s), ["xyz"]), corpus)
-    scan_ms = _min_wall_ms(lambda s: "xyz" in s, corpus)
+    tors_ms = min_thread_cpu_ms(lambda s: chunk_hierarchical(s, len(s), ["xyz"]), corpus)
+    scan_ms = min_thread_cpu_ms(lambda s: "xyz" in s, corpus)
     assert tors_ms < 8.0 * scan_ms, (
         f"chunk_hierarchical no-match non-ASCII 12MiB took {tors_ms:.1f}ms against "
         f"an {scan_ms:.1f}ms bare scan ({tors_ms / scan_ms:.0f}x); the grapheme "
@@ -1432,8 +1408,8 @@ def test_chunk_hierarchical_whole_document_budget_pays_no_level_walks() -> None:
     """
     corpus = prose(12 * _MIB)
     assert "#" not in corpus, "the heading-free scope line requires a '#' byte-free corpus"
-    tors_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, len(s)), corpus)
-    scan_ms = _min_wall_ms(lambda s: "xyz" in s, corpus)
+    tors_ms = min_thread_cpu_ms(lambda s: chunk_hierarchical(s, len(s)), corpus)
+    scan_ms = min_thread_cpu_ms(lambda s: "xyz" in s, corpus)
     assert tors_ms < 8.0 * scan_ms, (
         f"chunk_hierarchical whole-document default 12MiB took {tors_ms:.1f}ms "
         f"against an {scan_ms:.1f}ms bare scan ({tors_ms / scan_ms:.0f}x); "
@@ -1459,8 +1435,8 @@ def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -
       budgets): 1 MiB ~2.3ms, 2 MiB ~4.9ms (2.1x), 4 MiB
       ~11.1ms (2.3x), 8 MiB ~19.4ms (1.75x -- the last doubling rides
       cache effects; the ceiling is 3.0x per doubling). Each adjacent
-      pair is measured over the SAME wall (the smaller document repeated to
-      the larger one's span): the 2 MiB side alone is a ~4-5ms draw, so a
+      pair is measured over the SAME calling-thread CPU span (the smaller
+      document repeated to the larger one's span): the 2 MiB side alone is a ~4-5ms draw, so a
       separated pair let one co-tenant stall set the whole ratio (a loaded
       box read 4.2ms -> 14.9ms, 3.5x against this 3.0x ceiling, with no code
       change), and the judged verdict (``first_clean_ratio``) takes the
@@ -1479,21 +1455,18 @@ def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -
     corpora = {size: (section * (size // len(section) + 1))[:size] for size in sized}
 
     def measure() -> list[float]:
-        walls: list[float] = []
+        cpus: list[float] = []
         for small, large in itertools.pairwise(sized):
-            small_ms, large_ms = min_wall_pair_ms(
+            small_ms, large_ms = min_thread_cpu_pair_ms(
                 lambda c=corpora[small]: chunk_hierarchical(c, len(c)),
                 lambda c=corpora[large]: chunk_hierarchical(c, len(c)),
             )
-            walls.extend([small_ms, large_ms])
-        return walls
+            cpus.extend([small_ms, large_ms])
+        return cpus
 
-    def check(walls: list[float]) -> None:
-        small_ms, large_ms = walls
-        assert large_ms < 3.0 * small_ms, (
-            f"chunk_hierarchical heading-dense adjacent pair took {small_ms:.1f}ms "
-            f"-> {large_ms:.1f}ms ({large_ms / small_ms:.1f}x); the heading "
-            "level's cost went superlinear"
+    def check(cpus: list[float]) -> None:
+        assert_linear_growth(
+            cpus[0], cpus[1], 2, 3.0, "the heading-dense chunking pin"
         )
 
     first_clean_ratio(measure, check, samples=3, label="the heading-dense chunking pin")
@@ -1535,7 +1508,7 @@ def test_chunk_hierarchical_default_hierarchy_is_its_own_segmentation_walks() ->
     corpus = prose(12 * _MIB)
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 100),
             lambda: tors.word_count(corpus) + tors.sentence_count(corpus),
         )
@@ -1567,7 +1540,7 @@ def test_chunk_hierarchical_default_hierarchy_builds_only_the_levels_the_budget_
     corpus = prose(12 * _MIB)
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 2000),
             lambda: chunk_hierarchical(corpus, 2000, ["\n\n"]),
         )
@@ -1581,9 +1554,9 @@ def test_chunk_hierarchical_default_hierarchy_builds_only_the_levels_the_budget_
 
 
 def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt() -> None:
-    """The dedup contract at slot construction, load-fair ratios (both
-    sides in equal-span pairs, min-of-3 after warmup): duplicate entries
-    in a custom separator list are collapsed when the slot list is
+    """The dedup contract at slot construction, measured in thread CPU
+    (both sides in equal-span pairs, min-of-3 after warmup): duplicate
+    entries in a custom separator list are collapsed when the slot list is
     built -- a second ``None`` never re-splices the default hierarchy, a
     repeated literal never re-pays its scan -- so ``[None] * 8`` must
     cost one spliced hierarchy and ``[" "] * 8`` one literal level, not
@@ -1593,29 +1566,32 @@ def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt(
     a duplicate -- the find_map only reaches one after its original
     returned None for that window, so a budget whose every window is
     answered by the first copy can never see the duplicates. Measured
-    (min-of-3 after warmup; 6 MiB prose): ``[None]`` ~350ms vs ``[None] * 8`` ~355ms
-    (ratio ~1.0), ``[" "]`` ~170ms vs ``[" "] * 8`` ~170ms (ratio
-    1.0) with the dedup in the built extension -- the same ``[" "]``
-    pair measures ~1.7x (~150ms vs ~258ms) without the dedup, the
-    seven extra duplicate scans and cut vectors the descent re-paid.
-    The eager spelling measured ~8x here outright (the ``[None]`` pair
-    1347.1ms vs 169.2ms on the pre-dedup build), and the
-    ``[" "] * 100`` spelling was a 1.69 GiB peak OOM shape
-    (``[None] * 100`` its splice twin) without them. The
-    structural teeth wall time cannot see -- that a duplicate after a
+    (min-of-3 after warmup in thread CPU; 6 MiB prose): ``[None]``
+    ~240ms vs ``[None] * 8`` ~240ms (ratio ~1.0), ``[" "]`` ~130ms vs
+    ``[" "] * 8`` ~130ms (ratio 1.0) with the dedup in the built
+    extension -- the same ``[" "]`` pair measured ~1.7x (~150ms vs
+    ~258ms wall) without the dedup, the seven extra duplicate scans and
+    cut vectors the descent re-paid. The eager spelling measured ~8x
+    here outright (the ``[None]`` pair 1347.1ms vs 169.2ms on the
+    pre-dedup build), and the ``[" "] * 100`` spelling was a 1.69 GiB
+    peak OOM shape (``[None] * 100`` its splice twin) without them. The
+    structural teeth thread CPU cannot see -- that a duplicate after a
     consulted level adds no builds at all -- are the Rust seam pins
     (the build_seam LEVELS_BUILT counts in
-    src/chunk_hierarchical_impl.rs). Equal-span pairs plus
-    ``first_clean_ratio`` keep a co-tenant stall on one side from
-    masquerading as a dedup regression."""
+    src/chunk_hierarchical_impl.rs). Thread CPU is the measurement
+    instrument rather than wall because the pair is single-threaded CPU
+    work: a saturated runner stretches the wall and skews the equal-span
+    repeat calibration, while thread CPU excludes descheduling, so the
+    ratio reads the work alone (the dedup-loss red side still lands at
+    ~1.7x CPU as well as wall)."""
     corpus = prose(6 * _MIB)
 
     def measure() -> list[float]:
-        lone_none_ms, eight_none_ms = min_wall_pair_ms(
+        lone_none_ms, eight_none_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 8, [None]),
             lambda: chunk_hierarchical(corpus, 8, [None] * 8),
         )
-        lone_space_ms, eight_space_ms = min_wall_pair_ms(
+        lone_space_ms, eight_space_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 8, [" "]),
             lambda: chunk_hierarchical(corpus, 8, [" "] * 8),
         )
@@ -1635,15 +1611,16 @@ def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt(
 
 def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budgets() -> None:
     """The ``[None] * 100`` dedup contract at the budget the docs disclose
-    (the README's and api.md's "~0.5 ms at a 2000-codepoint budget over
-    6 MiB of prose, the paragraph walk alone" parenthetical): at a
-    paragraph-scale budget every window is answered by the first paragraph
+    (docs/api.md and docs/performance.md's "~0.75 ms of thread CPU at a
+    2000-codepoint budget over 6 MiB of prose, the paragraph walk alone"
+    parenthetical): at a paragraph-scale budget every window is answered by
+    the first paragraph
     slot, so the 99 duplicate splices are never consulted at all (the
     find_map dominance argument: the first slot supplying a cut wins) and
     the ``*100`` spelling must cost exactly the lone spelling: one spliced
-    hierarchy, one paragraph walk. Measured (min-of-3 after warmup, 6 MiB
-    prose, the box this cell was written on: Linux, 32 logical cores,
-    ambient load ~5): ~0.50 ms for both spellings, ratio 1.00-1.01.
+    hierarchy, one paragraph walk. Measured (min-of-3 after warmup in
+    thread CPU, 6 MiB prose): ~0.75 ms for both spellings, ratio
+    0.94-0.98 (wall-read ~0.84 ms on the same box).
 
     That same dominance argument is the @2000 leg's limit:
     a lost dedup is invisible at this budget, because the duplicate slots
@@ -1656,38 +1633,41 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
     down to the raw cut, so the find_map walks past every slot and each
     duplicate splice re-pays the three walks; with the dedup disabled,
     that scratch build measured the ``*100`` spelling at ~3.6 s against
-    ~48 ms (ratio ~75x) at this exact leg, where the pristine tree
-    measures ~48 ms for both spellings (ratio ~1.0). The ``*100`` scale
+    ~48 ms wall (ratio ~75x) at this exact leg, where the pristine tree
+    measures ~33-35 ms thread CPU for both spellings (ratio ~1.0). The ``*100`` scale
     (not the sibling's ``*8``) is the docs' own OOM shape: the pre-dedup
     eager spelling measured 17.2 s and +3,120 MiB of peak RSS at 6 MiB.
     The 1 MiB corpus (not the sibling's 6) keeps the leg at ~0.2 s of
     measurement while the disabled-dedup red side still lands at ~75x.
 
     Budgets: the @2000 leg takes the docs-claim ratio (1.3x, ~1.3x above
-    the worst measured ratio) plus an absolute 2.5 ms ceiling (~5x above
-    the measured 0.50 ms, CI-load headroom; the regression this leg is
-    positioned to catch (levels built eagerly again, every duplicate
+    the worst measured ratio) plus an absolute 2.5 ms ceiling (~3.3x above
+    the measured 0.75 ms thread CPU, CI-load headroom; the regression this
+    leg is positioned to catch (levels built eagerly again, every duplicate
     paying its walks up front, the 17.2 s class) blows through it by
     ~7000x). The descending leg takes the sibling cell's 1.5x margin.
-    The @2000 wall is the paragraph walk, so a paragraph-scanner retune
+    The @2000 cost is the paragraph walk, so a paragraph-scanner retune
     moves the ceiling's headroom, not the ratio legs (both sides pay the
     same walk).
 
-    Load robustness (tests/loop_harness.py): each leg uses an equal-span
-    pair, and the cell passes on the first clean window (up to 3); one
-    asymmetrically-preempted window no longer fails the cell on a shared
-    runner, and the dedup-loss red side still fails in every window. The
-    absolute ceiling stays under ``first_clean``, so ratio arbitration cannot
-    excuse it."""
+    Load robustness (tests/loop_harness.py): both legs are single-threaded
+    CPU work measured in thread CPU via ``min_thread_cpu_pair_ms``, with
+    the faster side repeated to equal spans and min-of-3 after warmup, so
+    a saturated runner's descheduling cannot move either side or skew the
+    repeat calibration (the wall-read equal-span pair failed at ambient
+    load 40-60 when the calibration chose asymmetric repeats and the
+    longer window absorbed the preemption). Thread CPU is load-independent
+    and the dedup-loss red side still fails in every window; ``first_clean``
+    remains as the pass-on-first-clean retry discipline."""
     corpus = prose(6 * _MIB)
     small = prose(1 * _MIB)
 
     def measure() -> tuple[float, float, float, float]:
-        lone_ms, hundred_ms = min_wall_pair_ms(
+        lone_ms, hundred_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(corpus, 2000, [None]),
             lambda: chunk_hierarchical(corpus, 2000, [None] * 100),
         )
-        lone8_ms, hundred8_ms = min_wall_pair_ms(
+        lone8_ms, hundred8_ms = min_thread_cpu_pair_ms(
             lambda: chunk_hierarchical(small, 8, [None]),
             lambda: chunk_hierarchical(small, 8, [None] * 100),
         )
@@ -1703,7 +1683,7 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
         )
         assert hundred_ms < 2.5, (
             f"chunk_hierarchical [None]*100 @2000 6MiB took {hundred_ms:.2f}ms, over the "
-            "absolute ceiling (measured ~0.50ms, ceiling 2.5ms with ~5x load headroom); "
+            "absolute ceiling (measured ~0.75ms thread CPU, ceiling 2.5ms); "
             "duplicates are being built eagerly instead of deduped at slot construction"
         )
         assert hundred8_ms < 1.5 * lone8_ms, (
@@ -1728,7 +1708,7 @@ def test_chunk_by_words_is_its_own_word_walk() -> None:
     corpus = prose(12 * _MIB)
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: chunk_by_words(corpus, 200),
             lambda: tors.word_count(corpus),
         )
@@ -1749,7 +1729,7 @@ def test_chunk_by_sentences_is_its_own_sentence_walk() -> None:
     corpus = prose(12 * _MIB)
 
     def measure() -> tuple[float, float]:
-        return min_wall_pair_ms(
+        return min_thread_cpu_pair_ms(
             lambda: chunk_by_sentences(corpus, 10),
             lambda: tors.sentence_count(corpus),
         )
@@ -1871,22 +1851,11 @@ def test_chunk_by_lines_absolute_band_holds() -> None:
 # before and still does: 1.1us vs 1.3us).
 
 
-def _min_wall_us_fn(op: Callable[[], object], samples: int = 25, warmup: int = 3) -> float:
-    """Min-of-``samples`` wall in MICROSECONDS for a no-argument call: the
-    random family's calls take no corpus argument (they generate their own
-    output), so this is the family's local spelling of the module's
-    ``_min_wall_ms`` shape (the ``test_grounded_performance.py``
-    microsecond-cell precedent). 25 samples: a microsecond-scale sample is
-    one scheduler hit away from its worst run, so both sides of a race need
-    many more draws than the millisecond cells' 3-7 to find their floor."""
-    for _ in range(warmup):
-        op()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        op()
-        best = min(best, time.monotonic() - started)
-    return best * 1e6
+# Microsecond-scale generator cells draw more samples (and warmup calls): a
+# sub-millisecond sample is one scheduler hit away from its worst run, so both
+# sides of a race need more draws than the millisecond cells to find their floor.
+_GENERATOR_SAMPLES = 25
+_GENERATOR_WARMUP = 3
 
 
 @pytest.mark.parametrize(
@@ -1905,8 +1874,22 @@ def test_random_hex_absolute_band(length: int, ceiling_us: float) -> None:
     The stdlib ratio printed below is context, not an assertion:
     byte-fill+encode (``secrets.token_hex``) is a different engine class
     that legitimately wins the bulk race."""
-    tors_us = _min_wall_us_fn(lambda: tors.random_hex(length))
-    stdlib_us = _min_wall_us_fn(lambda: secrets.token_hex(length // 2))
+    tors_us = (
+        min_thread_cpu_ms(
+            lambda: tors.random_hex(length),
+            samples=_GENERATOR_SAMPLES,
+            warmup=_GENERATOR_WARMUP,
+        )
+        * 1000.0
+    )
+    stdlib_us = (
+        min_thread_cpu_ms(
+            lambda: secrets.token_hex(length // 2),
+            samples=_GENERATOR_SAMPLES,
+            warmup=_GENERATOR_WARMUP,
+        )
+        * 1000.0
+    )
     print(
         f"random_hex({length}): tors {tors_us:.1f}us vs secrets.token_hex "
         f"{stdlib_us:.1f}us ({tors_us / stdlib_us:.2f}x) [context: the engine-class "
@@ -1935,8 +1918,22 @@ def test_random_b64url_absolute_band(length: int, ceiling_us: float) -> None:
     stdlib ratio is context (``secrets.token_urlsafe`` byte-fills and
     encodes, a different — and at bulk sizes, faster — engine class whose
     final character is constrained)."""
-    tors_us = _min_wall_us_fn(lambda: tors.random_b64url(length))
-    stdlib_us = _min_wall_us_fn(lambda: secrets.token_urlsafe((3 * length) // 4))
+    tors_us = (
+        min_thread_cpu_ms(
+            lambda: tors.random_b64url(length),
+            samples=_GENERATOR_SAMPLES,
+            warmup=_GENERATOR_WARMUP,
+        )
+        * 1000.0
+    )
+    stdlib_us = (
+        min_thread_cpu_ms(
+            lambda: secrets.token_urlsafe((3 * length) // 4),
+            samples=_GENERATOR_SAMPLES,
+            warmup=_GENERATOR_WARMUP,
+        )
+        * 1000.0
+    )
     print(
         f"random_b64url({length}): tors {tors_us:.1f}us vs secrets.token_urlsafe "
         f"{stdlib_us:.1f}us ({tors_us / stdlib_us:.2f}x) [context: the engine-class "
@@ -1958,8 +1955,18 @@ def test_uuid4_keeps_parity_or_better_with_the_stdlib_constructor() -> None:
     the stdlib floor wobbles more than the byte codecs' (object
     construction), and the cell's teeth are class regressions (a per-call
     engine rebuild, an extra syscall)."""
-    tors_us = _min_wall_us_fn(tors.uuid4)
-    stdlib_us = _min_wall_us_fn(stdlib_uuid.uuid4)
+    tors_us = (
+        min_thread_cpu_ms(
+            tors.uuid4, samples=_GENERATOR_SAMPLES, warmup=_GENERATOR_WARMUP
+        )
+        * 1000.0
+    )
+    stdlib_us = (
+        min_thread_cpu_ms(
+            stdlib_uuid.uuid4, samples=_GENERATOR_SAMPLES, warmup=_GENERATOR_WARMUP
+        )
+        * 1000.0
+    )
     assert tors_us < 2.0 * stdlib_us, (
         f"tors.uuid4: {tors_us:.1f}us vs uuid.uuid4 {stdlib_us:.1f}us "
         f"({tors_us / stdlib_us:.2f}x): the native pass lost more than the "
@@ -1993,7 +2000,14 @@ def test_the_no_stdlib_comparator_generators_absolute_bands_hold() -> None:
     - ``uuid7()`` measured ~0.9us. Ceiling 25us (~28x): catches a per-call
       engine-class regression (a rebuilt ChaCha, a second syscall), not
       tunings."""
-    b62_us = _min_wall_us_fn(lambda: tors.random_b62(22))
+    b62_us = (
+        min_thread_cpu_ms(
+            lambda: tors.random_b62(22),
+            samples=_GENERATOR_SAMPLES,
+            warmup=_GENERATOR_WARMUP,
+        )
+        * 1000.0
+    )
     assert b62_us < 15.0, (
         f"random_b62(22) took {b62_us:.1f}us, outside the absolute band "
         "(floor ~4.2us, ceiling 15us; a lost block buffer — one syscall "
@@ -2001,14 +2015,26 @@ def test_the_no_stdlib_comparator_generators_absolute_bands_hold() -> None:
         "per-char number and must fail this cell); the block-buffered "
         "sampler regressed"
     )
-    string_us = _min_wall_us_fn(lambda: tors.random_string(22, "ab"))
+    string_us = (
+        min_thread_cpu_ms(
+            lambda: tors.random_string(22, "ab"),
+            samples=_GENERATOR_SAMPLES,
+            warmup=_GENERATOR_WARMUP,
+        )
+        * 1000.0
+    )
     assert string_us < 15.0, (
         f"random_string(22, 'ab') took {string_us:.1f}us, outside the "
         "absolute band (floor ~4.1us, ceiling 15us; a lost block buffer "
         "measures ~19-26us and must fail this cell); the block-buffered "
         "sampler regressed"
     )
-    uuid7_us = _min_wall_us_fn(tors.uuid7)
+    uuid7_us = (
+        min_thread_cpu_ms(
+            tors.uuid7, samples=_GENERATOR_SAMPLES, warmup=_GENERATOR_WARMUP
+        )
+        * 1000.0
+    )
     assert uuid7_us < 25.0, (
         f"uuid7() took {uuid7_us:.1f}us, outside the absolute band (measured "
         "~0.9us, ceiling 25us); the one-syscall-plus-format pass regressed"
@@ -2021,7 +2047,7 @@ def test_the_no_stdlib_comparator_generators_absolute_bands_hold() -> None:
 # regression (the native pass within 2x of the pure-Python bigint loop).
 # The _GCM_WALL_MARGIN precedent: the assertion pins the relationship,
 # not a close race.
-_MINHASH_WALL_MARGIN = 0.5
+_MINHASH_CPU_MARGIN = 0.5
 
 
 @pytest.mark.parametrize(
@@ -2036,7 +2062,7 @@ def test_minhash_signature_beats_the_pure_python_oracle_on_the_doc_ladder(
     per (shingle, permutation) pair, O(shingles x 128) interpreted
     iterations -- which is the point: it is the expression a caller
     without tors would run, and the measured ~160-175x gap is the native
-    pass's wall-time case. The oracle draws a single sample (its wall is
+    pass's CPU-time case. The oracle draws a single sample (its CPU is
     deterministic work at 3ms-2.8s across the ladder, and noise only
     ever adds time, making the single sample conservative for the
     denominator); tors draws the size-appropriate min-of-N (7 under
@@ -2044,11 +2070,13 @@ def test_minhash_signature_beats_the_pure_python_oracle_on_the_doc_ladder(
     a regression that brings the native pass within 2x of pure Python
     while no realistic load asymmetry can flake it at ~37x headroom."""
     corpus = prose(size_bytes)
-    tors_ms = _min_wall_ms(tors.minhash_signature, corpus, samples=_samples_for(size_bytes))
-    started = time.perf_counter()
-    reference_minhash_signature(corpus)
-    oracle_ms = (time.perf_counter() - started) * 1000.0
-    assert tors_ms < _MINHASH_WALL_MARGIN * oracle_ms, (
+    tors_ms = min_thread_cpu_ms(
+        tors.minhash_signature, corpus, samples=_samples_for(size_bytes)
+    )
+    oracle_ms = min_thread_cpu_ms(
+        reference_minhash_signature, corpus, samples=1, warmup=0
+    )
+    assert tors_ms < _MINHASH_CPU_MARGIN * oracle_ms, (
         f"prose {size_bytes // 1024}KiB: tors {tors_ms:.2f}ms vs oracle "
         f"{oracle_ms:.1f}ms (ratio {tors_ms / oracle_ms:.4f}): the native "
         "tokenize+shingle+hash+sweep pass lost more than the margin to the "
@@ -2067,7 +2095,7 @@ def _stdlib_content_hash(obj: object) -> str:
 @pytest.mark.parametrize(
     "size_bytes", [64 * 1024, 1 * _MIB, 12 * _MIB], ids=["64KiB", "1MiB", "12MiB"]
 )
-def test_content_hash_wall_time_vs_the_stdlib_is_measured_not_asserted(
+def test_content_hash_cpu_time_vs_the_stdlib_is_measured_not_asserted(
     size_bytes: int,
 ) -> None:
     """``tors.content_hash`` vs the full stdlib spelling over the records
@@ -2086,7 +2114,7 @@ def test_content_hash_wall_time_vs_the_stdlib_is_measured_not_asserted(
         1 MiB    3.38ms      3.37ms     1.00
         12 MiB   41.87ms     41.79ms    1.00
 
-    Every cell a dead heat (0.97-1.00): no wall win to assert, and none
+    Every cell a dead heat (0.97-1.00): no CPU win to assert, and none
     pretended at -- the value is the GIL release (the stdlib holds the
     loop for ``json.dumps`` + ``str.encode``, ~the whole wall, inline
     ratio 1.00-1.02 vs tors's 0.45-0.60, pinned in tests/test_gil_release.
@@ -2098,15 +2126,15 @@ def test_content_hash_wall_time_vs_the_stdlib_is_measured_not_asserted(
     obj = content_object(size_bytes)
     assert tors.content_hash(obj) == _stdlib_content_hash(obj)  # parity at the measured size
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(tors.content_hash, obj, samples=samples)
-    std_ms = _min_wall_ms(_stdlib_content_hash, obj, samples=samples)
+    tors_ms = min_thread_cpu_ms(tors.content_hash, obj, samples=samples)
+    std_ms = min_thread_cpu_ms(_stdlib_content_hash, obj, samples=samples)
     print(
         f"content_hash {size_bytes // 1024}KiB: tors {tors_ms:.2f}ms "
         f"stdlib {std_ms:.2f}ms ratio {tors_ms / std_ms:.2f}"
     )
 
 
-# --- The batch-charset validator wall race ---------------------------------------
+# --- The batch-charset validator CPU race -----------------------------------------
 #
 # The batch-only design's premise, raced against the expression it replaces:
 # the per-item anchored-regex loop an enqueue path spells around identifier
@@ -2148,12 +2176,12 @@ def test_first_invalid_charset_beats_the_per_item_regex_loop_on_the_same_batch(
     the crossover is already at single-digit item counts (measured ~0.5
     at a 10-item batch)."""
     items = _ident_items(count)
-    tors_ms = _min_wall_ms(
+    tors_ms = min_thread_cpu_ms(
         lambda its: tors.first_invalid_charset(its, first=_IDENT_FIRST, rest=_IDENT_REST),
         items,
         samples=_FAST_CELL_SAMPLES,
     )
-    re_ms = _min_wall_ms(
+    re_ms = min_thread_cpu_ms(
         lambda its: all(_IDENT_RE.match(item) for item in its), items, samples=_FAST_CELL_SAMPLES
     )
     assert tors_ms < _MARGIN * re_ms, (

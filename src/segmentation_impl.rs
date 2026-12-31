@@ -261,7 +261,7 @@ pub(crate) fn is_non_whitespace_segment(segment: &str) -> bool {
 /// pair. The exhaustive ASCII pin in the tests below holds the two spellings
 /// together.
 #[inline]
-fn is_ascii_unicode_whitespace(b: u8) -> bool {
+pub(crate) fn is_ascii_unicode_whitespace(b: u8) -> bool {
     matches!(b, b'\t'..=b'\r' | b' ')
 }
 
@@ -537,7 +537,7 @@ pub(crate) fn real_word_segments(text: &str) -> impl Iterator<Item = &str> {
 /// substitution all off). This simpler, independent implementation is kept
 /// `#[cfg(test)]`-only as the reference oracle proving the defaults
 /// reproduce it exactly.
-#[cfg(test)]
+#[cfg(all(test, feature = "retrieval"))]
 pub(crate) fn lowercased_word_tokens(text: &str) -> Vec<String> {
     real_word_segments(text).map(str::to_lowercase).collect()
 }
@@ -1348,6 +1348,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "retrieval")]
     #[test]
     fn the_real_word_rule_is_shared_by_the_term_frequency_consumers() {
         // Three segments: two words and a whitespace-only VT run. Every

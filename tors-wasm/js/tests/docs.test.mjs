@@ -1,6 +1,7 @@
 /**
- * Executable tests for the worked examples in `docs/wasm.md` and `tors-wasm/js/README.md`,
- * matching the discipline of `tests/test_docs_examples.py`.
+ * Executable tests for the worked examples in `docs/wasm.md`, `tors-wasm/js/README.md`,
+ * and the canonical scrub contracts in `docs/api.md`, matching the discipline of
+ * `tests/test_docs_examples.py`.
  *
  * Every example is executed against the built `@azx-pbc/tors` package to verify its real
  * runtime behavior and outputs without coupling tests to markdown prose or comment spacing.
@@ -13,6 +14,7 @@ import {
   CompiledRedactor,
   LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
+  PII_RULES_STRUCTURED,
   foldWithOffsets,
   hasVisibleInk,
   scrubLogText,
@@ -35,6 +37,11 @@ test("docs built-in scrubbers return their documented outputs", () => {
   assert.equal(scrubLogText("x://u:p&pwd=a/b&x@h"), "x://u:***@h");
   assert.equal(scrubSecrets("AKIAIOSFODNN7EXAMPLE"), "AKIA~d46f248e6407");
   assert.equal(scrubPii("george@example.com"), "@example.com~3efaacf93a33");
+  assert.equal(
+    scrubPii("4111111111111111", PII_RULES_STRUCTURED),
+    "cc~3be2868c8a98",
+    "structured PII families are opt-in through PII_RULES_STRUCTURED",
+  );
   const token = scrubSecrets("AKIAIOSFODNN7EXAMPLE");
   assert.equal(
     scrubLogText(`Authorization: Bearer ${token}`, "all"),
@@ -284,11 +291,18 @@ test("docs URI-query header boundaries, correlation tails, and status diagnostic
     }
   }
   for (const name of ["proxy-authorization", "proxy_authorization", "authorization"]) {
-    const text = `GET https://x/v1?${name}=tok_secret rejected`;
-    const expected = `GET https://x/v1?${name}=*** rejected`;
-    for (const rules of [["auth_headers_strict"], "all"]) {
-      assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
-      assert.equal(scrubLogText(expected, rules), expected, `${name} fixed point`);
+    for (const [text, expected] of [
+      [`GET https://x/v1?${name}=tok_secret rejected`, `GET https://x/v1?${name}=***`],
+      [`GET https://x/v1?${name}=CustomScheme SECRETVALUE`, `GET https://x/v1?${name}=***`],
+      [
+        `GET https://x/v1?${name}=Bearer tok123 rejected`,
+        `GET https://x/v1?${name}=Bearer *** rejected`,
+      ],
+    ]) {
+      for (const rules of [["auth_headers_strict"], "all"]) {
+        assert.equal(scrubLogText(text, rules), expected, `${name} in ${JSON.stringify(rules)}`);
+        assert.equal(scrubLogText(expected, rules), expected, `${name} fixed point`);
+      }
     }
   }
   for (const [text, rules, expected] of [
@@ -405,6 +419,23 @@ test("docs escaped-whitespace owner and status-tail lane examples match runtime 
     ],
   ]) {
     assert.equal(scrubLogText(text, rules), expected, `${text} under ${JSON.stringify(rules)}`);
+  }
+});
+
+test("docs non-strict unknown-scheme status diagnostics match runtime behavior", () => {
+  const cases = [
+    ["Authorization: CustomScheme tok123 :: 401", "Authorization: CustomScheme *** :: 401"],
+    ['Authorization: CustomScheme "tok123" :: 401', "Authorization: CustomScheme *** :: 401"],
+    ["Authorization: CustomScheme k1, k2 :: 401", "Authorization: CustomScheme *** :: 401"],
+    [
+      '{"Authorization": "CustomScheme tok123 :: 401"}',
+      '{"Authorization": "CustomScheme ***"}',
+    ],
+  ];
+  for (const rules of [["auth_headers"], ["auth_headers_extended"]]) {
+    for (const [text, expected] of cases) {
+      assert.equal(scrubLogText(text, rules), expected, `${text} under ${JSON.stringify(rules)}`);
+    }
   }
 });
 
@@ -765,8 +796,8 @@ test("docs auth_headers_strict single-credential and staged examples match runti
 });
 
 test("docs auth_headers_strict unknown-scheme fail-closed examples match runtime behavior", () => {
-  // The unknown-scheme boundary and padded token68 disclosures from
-  // `docs/wasm.md` and the README: a bare comma-OWS list and a bare first
+  // The unknown-scheme boundary and padded token68 disclosures from the
+  // canonical scrub grammar in `docs/api.md`: a bare comma-OWS list and a bare first
   // token's non-anchor field mask whole, while comma-only values, record-tail
   // commas, the known-scheme comma boundary, repr quotes, and query `&` keep
   // their documented shapes.
@@ -1100,7 +1131,7 @@ test("docs fold-then-detect and stripInvisible examples match runtime behavior",
   assert.equal(stripInvisible("a é\u200bb"), "a éb");
   refused("invalid_mode", () => stripInvisible("a é\u200bb", "ascii_printable"));
 
-  // The README's lone-surrogate examples.
+  // The lone-surrogate examples.
   assert.equal(hasVisibleInk("\ud800"), false);
   assert.equal(stripInvisible("a\ud800b", "renderless"), "ab");
   assert.equal(hasVisibleInk("\ufffd"), true);
@@ -1115,7 +1146,7 @@ test("docs stripControls examples match runtime behavior", () => {
     stripControls("log\u0085\u2028\u202elinewash", "nonprintable"),
     "log linewash",
   );
-  // The README's Scrub-section examples, verified against the same runtime.
+  // Additional stripControls boundary examples, verified against the same runtime.
   assert.equal(stripControls("render\u001b[31mred\u0000text"), "render [31mred text");
   assert.equal(stripControls("render\u001b[31mred", "c0", true), "renderred");
   assert.equal(stripControls("log\u0085\u202e\u00a0wash", "nonprintable"), "log wash");
@@ -1244,7 +1275,7 @@ test("docs key-matcher segmentation examples match runtime behavior", () => {
 });
 
 test("docs key-matcher case-fold examples match runtime behavior", () => {
-  // The README and `docs/wasm.md` fold examples, through the built package.
+  // The `docs/wasm.md` fold examples, through the built package.
   withHandle(CompiledKeyMatcher.fromKeys(["passwd", "api_key"], { caseFold: "unicode" }), (folded) => {
     assert.equal(folded.matchingKey("x.paſswd"), "passwd");
     assert.equal(folded.matchingKey("api_Key"), "api_key");
@@ -1276,7 +1307,7 @@ test("docs key-matcher case-fold examples match runtime behavior", () => {
 });
 
 test("docs key-matcher limit examples match runtime behavior", () => {
-  // `docs/wasm.md` and the README's capped examples, through the built package.
+  // The `docs/wasm.md` capped examples, through the built package.
   withHandle(CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 8 }), (capped) => {
     assert.equal(capped.isSensitive("x.token"), true);
     refused("input_limit_exceeded", () =>
@@ -1500,6 +1531,87 @@ test("docs maxRounds examples match runtime behavior", () => {
     (doubler) => {
       const error = refused("round_limit_exceeded", () => doubler.scrub("a"));
       assert.match(error.message, /still changing after 2 rounds \(rule "double" in stage 0\)/);
+    },
+  );
+});
+
+test("docs unknown-scheme frame and fused allowlist examples match runtime behavior", () => {
+  for (const rules of [undefined, ["auth_headers_extended"], ["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText("Authorization: AWS4-HMAC-SHA256 tok123", rules),
+      "Authorization: AWS4-HMAC-SHA256 ***",
+    );
+    assert.equal(scrubLogText("Authorization: ABCD4-HMAC-SHA256 tok123", rules), "Authorization: ***");
+    assert.equal(scrubLogText("Authorization: AbcdefGhijKlmnop status=200", rules), "Authorization: ***");
+    assert.equal(
+      scrubLogText("Authorization: CustomSchemeSignature token=secret status=200", rules),
+      "Authorization: *** status=200",
+    );
+  }
+  for (const rules of [undefined, ["auth_headers_extended"]]) {
+    assert.equal(
+      scrubLogText("Authorization: CustomSchemeSignature tok123 :: 401", rules),
+      "Authorization: *** :: 401",
+    );
+    assert.equal(
+      scrubLogText("Authorization: CustomScheme token=secret status=200", rules),
+      "Authorization: CustomScheme *** status=200",
+    );
+    assert.equal(
+      scrubLogText('"Authorization: "CustomScheme SECRETALPHA123"', rules),
+      '"Authorization: "CustomScheme ***"',
+    );
+    assert.equal(
+      scrubLogText('{"msg": "Authorization: \\"CustomScheme SECRET123\\""}', rules),
+      '{"msg": "Authorization: \\"CustomScheme ***\\""}',
+    );
+  }
+  for (const rules of [["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText("Authorization: CustomScheme token=secret status=200", rules),
+      "Authorization: *** status=200",
+    );
+    assert.equal(
+      scrubLogText('"Authorization: "CustomScheme SECRETALPHA123"', rules),
+      '"Authorization: ***"',
+    );
+    assert.equal(
+      scrubLogText('{"msg": "Authorization: \\"CustomScheme SECRET123\\""}', rules),
+      '{"msg": "Authorization: \\"***\\""}',
+    );
+  }
+  for (const rules of [["auth_headers_extended"], ["auth_headers_strict"], "all"]) {
+    assert.equal(
+      scrubLogText('{"msg": "Authorization: \\"Bearer SECRET123\\""}', rules),
+      '{"msg": "Authorization: \\"Bearer ***"}',
+    );
+  }
+
+  const text = "Authorization: CustomScheme public-a=1, secret-b=2";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:auth_headers_strict", {
+        allowPrefixes: ["CustomScheme public-"],
+      }),
+    ]),
+    (strict) => {
+      assert.equal(strict.scrub(text), text);
+      assert.deepEqual(strict.scrubReport(text), { text, counts: {}, spans: [] });
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("auth", "log:all", {
+        allowPrefixes: ["CustomScheme public-"],
+      }),
+    ]),
+    (fused) => {
+      assert.equal(fused.scrub(text), "Authorization: CustomScheme ***");
+      assert.deepEqual(fused.scrubReport(text), {
+        text: "Authorization: CustomScheme ***",
+        counts: { auth: 1 },
+        spans: [{ start: 28, end: 50, rule: "auth", label: "auth" }],
+      });
     },
   );
 });

@@ -2,6 +2,7 @@
 //! corpora, evidence lanes, edge peeling, normalisation and precision guards,
 //! exact byte and Unicode scalar offsets, and differential strip parity.
 
+use super::super::furniture::{numeric_slot_comparisons, reset_numeric_slot_comparisons};
 use crate::documents_impl::{
     FurnitureBand, FurnitureError, FurnitureEvidence, FurnitureFingerprint, FurnitureOptions,
     FurnitureParity, FurniturePattern, FurnitureReport, FurnitureStripBand, detect_page_furniture,
@@ -16,6 +17,63 @@ const UNIQUE_WORDS: &[&str] = &[
 
 fn unique_line(prefix: &str, index: usize) -> String {
     format!("{prefix} {}", UNIQUE_WORDS[index])
+}
+
+fn dense_numeric_line(values: &[u64]) -> String {
+    let mut line = String::from("row");
+    for value in values {
+        line.push(' ');
+        line.push_str(&value.to_string());
+    }
+    line
+}
+
+fn dense_numeric_template(slots: usize) -> String {
+    let mut template = String::from("row");
+    for _ in 0..slots {
+        template.push_str(" #");
+    }
+    template
+}
+
+fn dense_numeric_pages_with_values(
+    page_count: usize,
+    occurrence_pages: &[usize],
+    values_per_occurrence: &[Vec<u64>],
+) -> Vec<String> {
+    assert_eq!(occurrence_pages.len(), values_per_occurrence.len());
+    (0..page_count)
+        .map(
+            |page_index| match occurrence_pages.iter().position(|&page| page == page_index) {
+                Some(position) => dense_numeric_line(&values_per_occurrence[position]),
+                None => unique_line("Front line", page_index),
+            },
+        )
+        .collect()
+}
+
+fn dense_numeric_pages(
+    page_count: usize,
+    slots: usize,
+    occurrence_pages: &[usize],
+    transition_slots: &[usize],
+) -> Vec<String> {
+    assert_eq!(
+        occurrence_pages.len().saturating_sub(1),
+        transition_slots.len()
+    );
+    let mut values = vec![0u64; slots];
+    let values_per_occurrence: Vec<Vec<u64>> = occurrence_pages
+        .iter()
+        .enumerate()
+        .map(|(position, _)| {
+            if position > 0 {
+                values[transition_slots[position - 1]] += 1;
+            }
+            values.clone()
+        })
+        .collect();
+    dense_numeric_pages_with_values(page_count, occurrence_pages, &values_per_occurrence)
 }
 
 fn default_options() -> FurnitureOptions {
@@ -1904,6 +1962,169 @@ fn run_lane_requires_at_least_four_pages_for_non_parity_run() {
     assert_eq!(header.parity, FurnitureParity::All);
     assert_eq!(header.evidence, FurnitureEvidence::Run);
     assert_eq!(header.pages, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn dense_numeric_lines_prefer_lower_tracked_slot_on_evidence_tie() {
+    const SLOTS: usize = 64;
+    let owned = dense_numeric_pages(12, SLOTS, &[0, 2, 4, 6, 7, 9, 11], &[5, 5, 5, 10, 10, 10]);
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options());
+    let pattern = pattern_for(
+        &report,
+        FurnitureBand::Header,
+        0,
+        &dense_numeric_template(SLOTS),
+    );
+    assert_eq!(pattern.fingerprint, FurnitureFingerprint::NumericTemplate);
+    assert_eq!(pattern.sample, dense_numeric_line(&vec![0; SLOTS]));
+    assert_eq!(pattern.pages, vec![0, 2, 4, 6, 7, 9, 11]);
+    assert_eq!(pattern.parity, FurnitureParity::Odd);
+    assert_eq!(pattern.evidence, FurnitureEvidence::Quorum);
+    assert_close(pattern.coverage, 7.0 / 12.0);
+    assert_eq!(report.lines().len(), 7);
+    for (line, expected) in report.line_expectations() {
+        assert_eq!(expected.content, owned[line.page_index]);
+    }
+}
+
+#[test]
+fn dense_numeric_lines_prefer_longer_run_on_retained_count_tie() {
+    const SLOTS: usize = 64;
+    let owned = dense_numeric_pages(12, SLOTS, &[0, 2, 4, 6, 8, 9], &[5, 10, 10, 10, 5]);
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options().with_min_pages(2));
+    let pattern = pattern_for(
+        &report,
+        FurnitureBand::Header,
+        0,
+        &dense_numeric_template(SLOTS),
+    );
+    assert_eq!(pattern.pages, vec![0, 2, 4, 6, 8, 9]);
+    assert_eq!(pattern.parity, FurnitureParity::Odd);
+    assert_eq!(pattern.evidence, FurnitureEvidence::Quorum);
+    assert_close(pattern.coverage, 6.0 / 12.0);
+}
+
+#[test]
+fn dense_numeric_lines_retain_every_qualifying_run() {
+    const SLOTS: usize = 96;
+    let folios = [10u64, 11, 12, 13, 1, 2, 3, 4];
+    let values_per_occurrence: Vec<Vec<u64>> = folios
+        .iter()
+        .map(|&folio| {
+            let mut values = vec![0u64; SLOTS];
+            values[20] = folio;
+            values
+        })
+        .collect();
+    let occurrence_pages: Vec<usize> = (0..folios.len()).collect();
+    let owned =
+        dense_numeric_pages_with_values(folios.len(), &occurrence_pages, &values_per_occurrence);
+    let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let report = detect_page_furniture(&pages, default_options().with_min_ratio(0.75));
+    let pattern = pattern_for(
+        &report,
+        FurnitureBand::Header,
+        0,
+        &dense_numeric_template(SLOTS),
+    );
+    assert_eq!(
+        pattern.sample,
+        dense_numeric_line(&values_per_occurrence[0])
+    );
+    assert_eq!(pattern.pages, occurrence_pages);
+    assert_eq!(pattern.parity, FurnitureParity::All);
+    assert_eq!(pattern.evidence, FurnitureEvidence::Quorum);
+    assert_close(pattern.coverage, 1.0);
+    assert_eq!(report.lines().len(), folios.len());
+}
+
+#[test]
+fn dense_numeric_template_slot_comparisons_scale_linearly_with_slots() {
+    const PAGES: usize = 48;
+    let mut measured = Vec::new();
+    for slots in [16usize, 96] {
+        let line = dense_numeric_line(&vec![0; slots]);
+        let owned: Vec<String> = (0..PAGES).map(|_| line.clone()).collect();
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+        reset_numeric_slot_comparisons();
+        let report = detect_page_furniture(
+            &pages,
+            FurnitureOptions::default()
+                .with_header_lines(1)
+                .with_footer_lines(1),
+        );
+        let comparisons = numeric_slot_comparisons();
+
+        assert_eq!(report.patterns().len(), 1);
+        assert_eq!(
+            report.patterns()[0].fingerprint,
+            FurnitureFingerprint::Exact
+        );
+        assert_eq!(report.lines().len(), PAGES);
+        let budget = (PAGES - 1) * slots;
+        assert!(
+            comparisons >= PAGES - 1,
+            "dense numeric fixture must exercise slot comparisons, got {comparisons}"
+        );
+        assert!(
+            comparisons <= budget * 2,
+            "numeric slot comparisons grew superlinearly: {comparisons} for {slots} slots \
+             over {PAGES} pages (linear budget {budget})"
+        );
+        measured.push((slots, comparisons.max(1)));
+    }
+    let (small_slots, small_comparisons) = measured[0];
+    let (large_slots, large_comparisons) = measured[1];
+    assert!(
+        large_comparisons * small_slots <= small_comparisons * large_slots * 2,
+        "numeric slot comparison work did not scale linearly across dense templates: \
+         {small_slots} slots -> {small_comparisons}, {large_slots} slots -> {large_comparisons}"
+    );
+}
+
+#[test]
+fn dense_numeric_invalid_transitions_avoid_quadratic_slot_scans() {
+    const PAGES: usize = 48;
+    for slots in [16usize, 96] {
+        let occurrence_pages: Vec<usize> = (0..PAGES).collect();
+        let values_per_occurrence: Vec<Vec<u64>> = (0..PAGES)
+            .map(|page_index| {
+                let mut values = vec![0u64; slots];
+                values[slots / 2..].fill(page_index as u64);
+                values
+            })
+            .collect();
+        let owned =
+            dense_numeric_pages_with_values(PAGES, &occurrence_pages, &values_per_occurrence);
+        let pages: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+        reset_numeric_slot_comparisons();
+        let report = detect_page_furniture(
+            &pages,
+            FurnitureOptions::default()
+                .with_header_lines(1)
+                .with_footer_lines(0),
+        );
+        let comparisons = numeric_slot_comparisons();
+
+        assert!(report.patterns().is_empty());
+        assert!(report.lines().is_empty());
+        assert!(
+            comparisons >= PAGES - 1,
+            "dense invalid transitions must exercise slot comparisons, got {comparisons}"
+        );
+        assert!(
+            comparisons <= (PAGES - 1) * slots,
+            "multiple changing high slots caused quadratic comparison work: {comparisons} \
+             for {slots} slots over {PAGES} pages"
+        );
+    }
 }
 
 #[test]

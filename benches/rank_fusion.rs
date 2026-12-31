@@ -49,9 +49,7 @@ fn bench_rank_fuse(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("total_entries", total),
             &lists,
-            |bench, lists| {
-                bench.iter(|| rank_fuse(black_box(lists), 60, black_box(total / 2), None))
-            },
+            |bench, lists| bench.iter(|| rank_fuse(black_box(lists), 60, None)),
         );
     }
     group.finish();
@@ -70,9 +68,7 @@ fn bench_weighted_rank_fuse(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("total_entries", total),
             &lists,
-            |bench, lists| {
-                bench.iter(|| rank_fuse(black_box(lists), 60, black_box(total / 2), Some(&weights)))
-            },
+            |bench, lists| bench.iter(|| rank_fuse(black_box(lists), 60, Some(&weights))),
         );
     }
     group.finish();

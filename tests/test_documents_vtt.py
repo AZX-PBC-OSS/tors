@@ -1255,7 +1255,7 @@ def test_committed_vtt_fuzz_seeds_replay_through_document_structure() -> None:
 
 @pytest.mark.timing
 def test_transcript_parsing_and_conversion_release_the_gil_on_a_multi_mib_input() -> None:
-    from test_gil_release import _assert_loop_stays_responsive
+    from loop_harness import assert_loop_stays_responsive
 
     cue = (
         "00:00:01.000 --> 00:00:02.000\n"
@@ -1271,4 +1271,4 @@ def test_transcript_parsing_and_conversion_release_the_gil_on_a_multi_mib_input(
         assert resolved is Format.VTT
         assert markdown
 
-    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+    asyncio.run(assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))

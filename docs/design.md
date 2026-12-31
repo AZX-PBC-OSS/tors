@@ -40,8 +40,12 @@ capture — so an invalid spec fails once, at build time, instead of on
 every call. Second, the compiled form is what makes the strict per-stage
 pipeline (candidates, allowlist/validator filter, overlap resolution, one
 splice) a fixed operation for declarative rules. Bounded cold-path factors
-come only from the builtin log rules' memoized anchor handoffs (O(N log N)),
-certified tail memos' sorted-spill lookup, the cookie wrapper line index's
+come only from the builtin log rules' memoized anchor and multi-step handoff
+chains (O(N log N)), certified tail memos' sorted-spill lookup, two verified
+bare fail-closed record-suffix ranges, the shared two-slot verified prose-tail
+bank (clean endpoints and negative-rejection
+ranges), the cookie wrapper
+line index's
 sorted-spill lookup (`WrapperLineIndex` spills `plain_spans` to a sorted `Vec`
 and `encoded` to a `BTreeMap`, with logarithmic lookups past inline capacity),
 deferred `api_key` owner/fallback
@@ -55,9 +59,11 @@ lookup; deeper escapes fail closed). Strict-tail banks retain four keys per
 probe context; beyond that, the original tail walk is the conservative
 fallback, so strictly linear time is not claimed for that saturation case.
 Each stage knows its automaton and its run bounds up front. The builtin log
-scrub's URI-query header boundary walk and narrow whitespace-flanked
-`:: <HTTP status 100..=599>` diagnostic walk are forward-only linear scans with
-bounded stack state, and active-owner `[?&]api_key=` conninfo delegation
+scrub's URI-query header boundary walk (recognized schemes and correlation
+tokens stop at URI-query whitespace and record boundaries, while unknown
+schemes and opaque values fail closed through a closed quote, a structural
+closer, `&`, a logfmt field, or end of record) and narrow whitespace-flanked `:: <HTTP status 100..=599>` diagnostic
+walk are forward-only linear scans with bounded stack state, and active-owner `[?&]api_key=` conninfo delegation
 advances one monotonic cursor with one bounded owner-extent scan. Clean no-edit
 fixed points that take a rule-free `Cow::Borrowed` path allocate nothing,
 including these walks and unbracketed conninfo scans; companion strict+legacy

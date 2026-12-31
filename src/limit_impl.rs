@@ -19,10 +19,20 @@ use crate::redactor_error::{RedactorError, Result};
 ///
 /// Every fail-closed scrub answer clones this replacement, so an unbounded one
 /// would be an unbounded per-call allocation the caller's own limit was
-/// supposed to prevent. The value matches the compiled spec's whole budget: a
-/// replacement that could not fit a compiled spec cannot be a sane standalone answer
-/// either.
-pub(crate) const MAX_OVERFLOW_REPLACEMENT_BYTES: usize = 64 * 1024;
+/// supposed to prevent. The value is the compiled spec's whole budget
+/// ([`crate::redactor_error::MAX_SPEC_BYTES`]): a replacement that could not fit
+/// a compiled spec cannot be a sane standalone answer either.
+pub(crate) const MAX_OVERFLOW_REPLACEMENT_BYTES: usize = crate::redactor_error::MAX_SPEC_BYTES;
+
+/// The largest integer a redaction binding's parser accepts, from a portable
+/// spec field or an input cap: `u32::MAX`, so 64-bit hosts and `wasm32` accept
+/// exactly the same documents and limits. Narrower per-field semantic caps
+/// stay in the engine.
+pub const MAX_BINDING_INTEGER: usize = u32::MAX as usize;
+
+/// The spellings [`LimitPolicy`] accepts, in documentation order. Shared by
+/// the bindings' refusal messages and the parity tables exported to TypeScript.
+pub const LIMIT_POLICY_NAMES: [&str; 2] = ["throw", "redact"];
 
 /// What a scan does when it exceeds a configured limit.
 ///

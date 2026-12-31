@@ -1,6 +1,7 @@
 //! PPTX PresentationML package extraction: presentation order, slide
 //! provenance, grouped-shape preorder traversal, and selected-part behaviour.
 
+use super::super::super::pptx_images::slide_xml_passes;
 use super::fixtures::*;
 use super::*;
 
@@ -374,6 +375,57 @@ fn pptx_follows_slide_id_list_order_and_extracts_provenance() {
     )
     .unwrap();
     assert_include_bytes_parity(&result, &meta);
+}
+
+#[test]
+fn pptx_deferred_slide_metadata_reaches_images_before_title_and_across_csld_elements() {
+    let slide = format!(
+        "<?xml version=\"1.0\"?><p:sld xmlns:p=\"{PPTX_P_NS}\" xmlns:a=\"{PPTX_A_NS}\" \
+         xmlns:r=\"{PPTX_R_NS}\" xmlns:v=\"{PPTX_V_NS}\">\
+         <p:cSld name=\"First\"><p:spTree>{}</p:spTree></p:cSld>\
+         <p:cSld name=\"Final\"><p:spTree>{}{}</p:spTree></p:cSld>\
+         </p:sld>",
+        picture_xml("rIdA", " descr=\"First alt\""),
+        picture_xml("rIdB", " descr=\"Second alt\""),
+        title_shape("title", "Late Title"),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdA", PPTX_IMAGE_REL, "../media/a.png"),
+                ("rIdB", PPTX_IMAGE_REL, "../media/b.png"),
+            ],
+        )],
+        &[("ppt/media/a.png", 0, &img), ("ppt/media/b.png", 0, &img)],
+    );
+    let result = document_images(
+        &deck,
+        Some("deferred.pptx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .unwrap();
+    let locations: Vec<Option<&str>> = result
+        .images
+        .iter()
+        .map(|image| image.location.as_deref())
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            Some("ppt/slides/slide1.xml#rIdA"),
+            Some("ppt/slides/slide1.xml#rIdB"),
+        ]
+    );
+    for image in &result.images {
+        assert_eq!(image.section_label.as_deref(), Some("Final"));
+        assert_eq!(image.heading.as_deref(), Some("Late Title"));
+    }
 }
 
 #[test]
@@ -894,6 +946,232 @@ fn pptx_caps_slide_metadata_and_marks_text_truncated() {
 }
 
 #[test]
+fn pptx_deferred_metadata_carries_text_cut_for_images_before_capped_metadata() {
+    let long_name = "n".repeat(DEFAULT_STRUCTURE_FIELD_CHARS + 1);
+    let long_title = "t".repeat(DEFAULT_STRUCTURE_FIELD_CHARS + 1);
+    let cases = [
+        (
+            "name cut",
+            long_name.as_str(),
+            "Short title",
+            long_name[..long_name.len() - 1].to_string(),
+            "Short title".to_string(),
+        ),
+        (
+            "title cut",
+            "Short name",
+            long_title.as_str(),
+            "Short name".to_string(),
+            long_title[..long_title.len() - 1].to_string(),
+        ),
+    ];
+    let img = png(2, 2);
+    for (label, name, title, expected_label, expected_heading) in cases {
+        let slide = slide_xml(
+            Some(name),
+            &format!(
+                "{}{}",
+                picture_xml("rIdPic", ""),
+                title_shape("title", title)
+            ),
+        );
+        let deck = pptx_package(
+            &presentation_xml(&["rIdSlide1"]),
+            &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+            &[("ppt/slides/slide1.xml", &slide)],
+            &[(
+                "ppt/slides/_rels/slide1.xml.rels",
+                &[("rIdPic", PPTX_IMAGE_REL, "../media/pic.png")],
+            )],
+            &[("ppt/media/pic.png", 0, &img)],
+        );
+        let result = document_images(
+            &deck,
+            Some("capped-deferred.pptx"),
+            None,
+            &DocumentImagesOptions::default(),
+        )
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert!(result.text_truncated, "{label}");
+        let image = &result.images[0];
+        assert_eq!(
+            image.section_label.as_deref(),
+            Some(expected_label.as_str()),
+            "{label}"
+        );
+        assert_eq!(
+            image.heading.as_deref(),
+            Some(expected_heading.as_str()),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn pptx_early_stop_preserves_slide_metadata_resolved_after_the_stopped_image() {
+    let slide = slide_xml(
+        Some("Stopped deck"),
+        &format!(
+            "{}{}{}",
+            picture_xml("rIdFirst", ""),
+            picture_xml("rIdSecond", ""),
+            title_shape("ctrTitle", "Late Title")
+        ),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdFirst", PPTX_IMAGE_REL, "../media/pic.png"),
+                ("rIdSecond", PPTX_IMAGE_REL, "../media/pic.png"),
+            ],
+        )],
+        &[("ppt/media/pic.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default().with_max_images(1);
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("stopped.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("stopped.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let result = result.unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(result.images.len(), 1, "{label}");
+        let image = &result.images[0];
+        assert_eq!(
+            image.location.as_deref(),
+            Some("ppt/slides/slide1.xml#rIdFirst"),
+            "{label}"
+        );
+        assert_eq!(
+            image.section_label.as_deref(),
+            Some("Stopped deck"),
+            "{label}"
+        );
+        assert_eq!(image.heading.as_deref(), Some("Late Title"), "{label}");
+        assert!(result.entries_truncated, "{label}");
+        assert!(!result.bytes_truncated, "{label}");
+        assert!(!result.text_truncated, "{label}");
+    }
+}
+
+#[test]
+fn pptx_early_stop_still_refuses_unresolved_entities_later_in_the_slide() {
+    let slide = slide_xml(
+        Some("Broken"),
+        &format!(
+            "{}{}{}",
+            picture_xml("rIdFirst", ""),
+            picture_xml("rIdSecond", ""),
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Late\"/><p:cNvSpPr/>\
+             <p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>\
+             <a:p><a:r><a:t>&bogus;</a:t></a:r></a:p></p:txBody></p:sp>",
+        ),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdFirst", PPTX_IMAGE_REL, "../media/pic.png"),
+                ("rIdSecond", PPTX_IMAGE_REL, "../media/pic.png"),
+            ],
+        )],
+        &[("ppt/media/pic.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default().with_max_images(1);
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(&deck, Some("broken.pptx"), None, &options),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("broken.pptx"),
+                None,
+                &options,
+            ),
+        ),
+    ] {
+        let err = result.expect_err(&format!(
+            "{label}: malformed trailing slide XML must refuse despite the placement cap"
+        ));
+        assert!(matches!(err, DocumentError::Convert(_)), "{label}: {err}");
+        assert!(err.to_string().contains("entity"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn pptx_malformed_xml_refusal_wins_over_earlier_placement_attribute_error() {
+    let slide = slide_xml(
+        Some("Broken"),
+        &format!(
+            "{}{}",
+            picture_xml("rIdPic", " descr=\"one\" DESCR=\"two\""),
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Body\"/><p:cNvSpPr/>\
+             <p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>\
+             <a:p><a:r><a:t>&bogus;</a:t></a:r></a:p></p:txBody></p:sp>",
+        ),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[("rIdPic", PPTX_IMAGE_REL, "../media/pic.png")],
+        )],
+        &[("ppt/media/pic.png", 0, &img)],
+    );
+    for (label, result) in [
+        (
+            "bytes",
+            document_images(
+                &deck,
+                Some("precedence.pptx"),
+                None,
+                &DocumentImagesOptions::default(),
+            ),
+        ),
+        (
+            "reader",
+            document_images_reader(
+                &mut std::io::Cursor::new(&deck),
+                deck.len() as u64,
+                Some("precedence.pptx"),
+                None,
+                &DocumentImagesOptions::default(),
+            ),
+        ),
+    ] {
+        let err = result.expect_err(&format!("{label}: the slide must refuse"));
+        assert!(matches!(err, DocumentError::Convert(_)), "{label}: {err}");
+        assert!(err.to_string().contains("entity"), "{label}: {err}");
+    }
+}
+
+#[test]
 fn pptx_requires_presentation_and_slide_roots_and_resolvable_slides() {
     let options = DocumentImagesOptions::default();
     let mut bad_presentation = standard_pptx_entries("<notPresentation/>");
@@ -1079,6 +1357,137 @@ fn pptx_slide_id_and_metadata_attributes_require_their_namespaces() {
             .expect("qualified slide metadata reads"),
         (Some("Real".to_string()), Some("ShapeTitle".to_string()))
     );
+}
+
+#[test]
+fn pptx_alternate_content_suppresses_metadata_and_images_of_skipped_branches() {
+    let body_shape = "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Body\"/><p:cNvSpPr/>\
+         <p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>\
+         <a:p><a:r><a:t>Body</a:t></a:r></a:p></p:txBody></p:sp>";
+    let alternate = |choice: &str, fallback: &str| {
+        format!(
+            "<mc:AlternateContent \
+             xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\
+             <mc:Choice Requires=\"x\">{choice}</mc:Choice>\
+             <mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+        )
+    };
+    let slide = slide_xml(
+        Some("Alternates"),
+        &format!(
+            "{}{}",
+            alternate(
+                body_shape,
+                &format!(
+                    "{}{}",
+                    title_shape("title", "Suppressed Title"),
+                    picture_xml("rIdSuppressed", " descr=\"Suppressed\"")
+                )
+            ),
+            alternate(
+                "<future:rendering xmlns:future=\"urn:future\"/>",
+                &format!(
+                    "{}{}",
+                    title_shape("ctrTitle", "Legacy Title"),
+                    picture_xml("rIdLegacy", " descr=\"Legacy alt\"")
+                )
+            ),
+        ),
+    );
+    let img = png(2, 2);
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1"]),
+        &[("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml")],
+        &[("ppt/slides/slide1.xml", &slide)],
+        &[(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &[
+                ("rIdSuppressed", PPTX_IMAGE_REL, "../media/shared.png"),
+                ("rIdLegacy", PPTX_IMAGE_REL, "../media/shared.png"),
+            ],
+        )],
+        &[("ppt/media/shared.png", 0, &img)],
+    );
+    let result = document_images(
+        &deck,
+        Some("alternate-metadata.pptx"),
+        None,
+        &DocumentImagesOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(result.images.len(), 1);
+    let image = &result.images[0];
+    assert_eq!(
+        image.location.as_deref(),
+        Some("ppt/slides/slide1.xml#rIdLegacy")
+    );
+    assert_eq!(image.section_label.as_deref(), Some("Alternates"));
+    assert_eq!(image.heading.as_deref(), Some("Legacy Title"));
+    assert_eq!(image.alt_text.as_deref(), Some("Legacy alt"));
+}
+
+#[test]
+fn pptx_streams_each_slide_xml_once() {
+    let img = png(2, 2);
+    let filler = "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Filler\"/><p:cNvSpPr/>\
+         <p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>\
+         <a:p><a:r><a:t>filler</a:t></a:r></a:p></p:txBody></p:sp>";
+    let image_free = slide_xml(Some("Image-free"), &filler.repeat(2048));
+    let with_image = slide_xml(
+        Some("With image"),
+        &format!(
+            "{}{}",
+            picture_xml("rIdPic", ""),
+            title_shape("title", "Deferred title")
+        ),
+    );
+    let deck = pptx_package(
+        &presentation_xml(&["rIdSlide1", "rIdSlide2"]),
+        &[
+            ("rIdSlide1", PPTX_SLIDE_REL, "slides/slide1.xml"),
+            ("rIdSlide2", PPTX_SLIDE_REL, "slides/slide2.xml"),
+        ],
+        &[
+            ("ppt/slides/slide1.xml", &image_free),
+            ("ppt/slides/slide2.xml", &with_image),
+        ],
+        &[(
+            "ppt/slides/_rels/slide2.xml.rels",
+            &[("rIdPic", PPTX_IMAGE_REL, "../media/pic.png")],
+        )],
+        &[("ppt/media/pic.png", 0, &img)],
+    );
+    let options = DocumentImagesOptions::default();
+    let before = slide_xml_passes();
+    let from_bytes = document_images(&deck, Some("passes.pptx"), None, &options).unwrap();
+    assert_eq!(
+        slide_xml_passes() - before,
+        2,
+        "each slide XML must be streamed once"
+    );
+    let before = slide_xml_passes();
+    let from_reader = document_images_reader(
+        &mut std::io::Cursor::new(&deck),
+        deck.len() as u64,
+        Some("passes.pptx"),
+        None,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(
+        slide_xml_passes() - before,
+        2,
+        "each slide XML must be streamed once through the reader entry point"
+    );
+    assert_eq!(from_bytes, from_reader);
+    assert_eq!(from_bytes.images.len(), 1);
+    let image = &from_bytes.images[0];
+    assert_eq!(
+        image.location.as_deref(),
+        Some("ppt/slides/slide2.xml#rIdPic")
+    );
+    assert_eq!(image.section_label.as_deref(), Some("With image"));
+    assert_eq!(image.heading.as_deref(), Some("Deferred title"));
 }
 
 #[test]
