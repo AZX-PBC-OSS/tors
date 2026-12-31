@@ -634,6 +634,48 @@ def test_the_rank_fuse_aio_boundary_ratio_binds_the_advisory_band(
         assert measurement.subject_calls == 4 and measurement.control_calls == 0
 
 
+def test_the_score_fuse_aio_ceiling_headroom_keeps_first_clean_exit(
+    monkeypatch,
+) -> None:
+    """The score_fuse aio twin's pinned parameter combination, with canned
+    samples (no wall-clock measurement): ``ratio_budget=0.80`` with
+    ``band_ratio_top=0.74``, ``band_top_s=0.170``, ``abs_ceiling_s=0.400``,
+    ``samples=4``. The 0.400s ceiling keeps a ratio-clean sample whose gap
+    sits in the documented 100-170ms by-design band clean (0.11s gap at
+    ratio 0.48 of a 0.23s wall), so the verdict exits on the first sample
+    instead of marking it dirty against the shared 100ms default.
+
+    red (the teeth): the same parameter shape still convicts when the gap
+    crosses the advisory ratio bound (0.20s of a 0.23s wall reads ratio 0.87,
+    past max(0.80, 1.15 x 0.74) = 0.851) after every one of the 4 samples is
+    dirty, with the 0.95 CPU share keeping the starvation excuse disarmed."""
+
+    def run_score_twin_verdict() -> None:
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: asyncio.sleep(0),
+                ratio_budget=0.80,
+                samples=4,
+                band_top_s=0.170,
+                band_ratio_top=0.74,
+                abs_ceiling_s=0.400,
+            )
+        )
+
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.11, 0.23, 0.20, 0.95, 0.0), samples=4
+    )
+    run_score_twin_verdict()
+    assert measurement.subject_calls == 1 and measurement.control_calls == 0
+
+    measurement = _patch_canned_measurement(
+        monkeypatch, (0.20, 0.23, 0.19, 0.95, 0.0), samples=4
+    )
+    with pytest.raises(AssertionError, match="magnitude bound"):
+        run_score_twin_verdict()
+    assert measurement.subject_calls == 4 and measurement.control_calls == 0
+
+
 def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
     """``min_thread_cpu_ms`` reads the thread clock, not the wall clock:
     time descheduled advances only the wall, while four times the on-CPU work

@@ -912,7 +912,10 @@ class TestScoreFuseAioTwins:
         # with the twin's own by-design band (under 4 x 170ms = 680ms of
         # load-scaled gap AND under max(0.80, 1.15 x 0.74) = 0.851 of
         # ratio), consulting the idle-loop control for a CPU-starved
-        # runner before raising.
+        # runner before raising. The 0.400s ceiling (4x the shared 100ms
+        # pin) sits above the documented 100-170ms band top, matching the
+        # rank_fuse twin so a ratio-clean sample in that band exits clean
+        # on the first sample instead of reading as a ceiling miss.
         lists = _scored_lists_workload(200_000)
         import tors.aio  # the single-node-isolation contract: no sibling-import side effect
 
@@ -923,6 +926,7 @@ class TestScoreFuseAioTwins:
                 samples=4,
                 band_top_s=_AIO_BAND_GAP_TOP_S,
                 band_ratio_top=_AIO_BAND_RATIO_TOP,
+                abs_ceiling_s=0.400,
                 subject="the score_fuse aio twin",
                 regression=(
                     "the score_fuse pass lost its detach (held under the GIL) "
