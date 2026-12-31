@@ -6,10 +6,12 @@ cookie headers, OAuth frames, serialized header arrays/quoted lists, and
 fold-obfuscated frames) rather than mirroring scanner branches. The properties
 assert observable contracts only: generated canaries never survive a claiming
 selection, malformed suffixes stay fail-closed, one-call and converged scans
-are fixed points, adding a rule or fold lane never re-exposes a canary,
+are fixed points, converged output stays stable under a single-round public
+lane or preset pass, adding a rule or fold lane never re-exposes a canary,
 line-local frames scrub line by line, benign records survive, arbitrary
 Unicode and lone surrogates terminate with valid UTF-8 output, output growth
-stays bounded, and span reports keep ordered in-bounds UTF-16-valid geometry.
+stays bounded, span reports keep ordered in-bounds UTF-16-valid geometry, and
+resolved spans splice to the scrubbed text with an agreeing scrub_report.
 
 Line independence is scoped to single-line frames and the rule lanes whose
 documented frames stop at real newlines. Excluded contract classes are
@@ -31,7 +33,13 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+import scrub_support
 import tors
+from scrub_support import (
+    assert_one_round_stable,
+    assert_span_splice,
+    one_round_redactor,
+)
 from tors import FoldMode, RedactorSpan, Rule
 
 ALL_FOLD_MODES: tuple[FoldMode, ...] = get_args(FoldMode)
@@ -1168,6 +1176,68 @@ def validate_spans(
         previous_end = end
 
 
+PRESET_SELECTIONS: tuple[tuple[str, RuleSelection], ...] = (
+    ("log:default", DEFAULT_SELECTION),
+    ("log:all", ALL_SELECTION),
+)
+
+DETERMINISTIC_ONE_ROUND_FRAMES: dict[str, str] = {
+    "uri_userinfo": f"postgres://user:{DETERMINISTIC_CANARY}@db.internal/app",
+    "pg_detail_lines": (
+        f"ok\nDETAIL:  Key (id)=({DETERMINISTIC_CANARY}) exists.\nnext"
+    ),
+    "auth_headers": f"Authorization: Bearer {DETERMINISTIC_CANARY}",
+    "cookie_headers": f"Cookie: sid={DETERMINISTIC_CANARY}; Path=/",
+    "oauth_tokens": f"?access_token={DETERMINISTIC_CANARY}&next=1",
+    "jwt_tokens": (
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        f"{DETERMINISTIC_CANARY}"
+    ),
+    "presigned_url_sigs": (
+        "https://bucket.s3.amazonaws.com/obj?"
+        f"X-Amz-Signature={DETERMINISTIC_CANARY}"
+    ),
+    "uri_query_creds": f"GET /v1?password={DETERMINISTIC_CANARY}&next=1",
+    "uri_query_creds_extended": f"GET /v1?api_key={DETERMINISTIC_CANARY}&next=1",
+    "libpq_conninfo_creds": (
+        f"host=db password='{DETERMINISTIC_CANARY}' user=app"
+    ),
+    "secret_tokens": (
+        "-----BEGIN PRIVATE KEY-----\n"
+        f"{DETERMINISTIC_CANARY}\n"
+        "-----END PRIVATE KEY-----"
+    ),
+    "pem_key_truncated": (
+        f"-----BEGIN PRIVATE KEY-----\n{DETERMINISTIC_CANARY}"
+    ),
+    "uri_userinfo_full": f"https://{DETERMINISTIC_CANARY}@host.example/app",
+    "bare_bearer": f"Bearer {DETERMINISTIC_CANARY}",
+    "uri_query_creds_bare": f"token={DETERMINISTIC_CANARY}&next=1",
+    "auth_headers_extended": f"Authorization: Bearer {DETERMINISTIC_CANARY}",
+    "uri_userinfo_passwordless": (
+        f"https://{DETERMINISTIC_CANARY}@host.example/app"
+    ),
+    "auth_headers_strict": f"Authorization: CustomScheme {DETERMINISTIC_CANARY}",
+    "bare_bearer_strict": f"Bearer {DETERMINISTIC_CANARY}",
+    "api_key_headers": f"x-api-key: {DETERMINISTIC_CANARY}",
+}
+
+DETERMINISTIC_PRESET_ONE_ROUND_FRAMES: tuple[tuple[str, str], ...] = (
+    ("log:default", f"Authorization: Bearer {DETERMINISTIC_CANARY}"),
+    ("log:all", f"x-api-key: {DETERMINISTIC_CANARY}"),
+)
+
+
+def assert_claimed_one_round_stable(text: str, canary: str, selection_name: str) -> str:
+    """Assert the selection claims the canary and is stable in one round."""
+    converged = assert_one_round_stable(text, selection_name)
+    assert canary not in converged, (
+        f"{selection_name}: planted canary survived converged output for "
+        f"{text!r}: {converged!r}"
+    )
+    return converged
+
+
 @given(frame=plain_frame_strategy())
 @settings(max_examples=40, derandomize=True)
 def test_generated_canaries_never_survive_claiming_selections(frame: Frame) -> None:
@@ -1338,6 +1408,65 @@ def test_converged_folded_scrub_is_idempotent(case: tuple[Frame, FoldMode]) -> N
         f"converged scrub_folded({mode!r}) is not idempotent for {frame.text!r}: "
         f"{output!r} then {again!r}"
     )
+
+
+@given(frame=plain_frame_strategy())
+@settings(max_examples=30, derandomize=True)
+def test_single_lane_one_round_is_stable_on_converged_claiming_frames(
+    frame: Frame,
+) -> None:
+    assert len(frame.rules) == 1, frame.rules
+    assert_claimed_one_round_stable(frame.text, frame.canary, f"log:{frame.rules[0]}")
+
+
+@given(frame=plain_frame_strategy())
+@settings(max_examples=30, derandomize=True)
+def test_preset_one_round_is_stable_on_converged_claiming_frames(frame: Frame) -> None:
+    exercised: list[str] = []
+    for selection_name, rules in PRESET_SELECTIONS:
+        if rules not in frame.claiming:
+            continue
+        assert_claimed_one_round_stable(frame.text, frame.canary, selection_name)
+        exercised.append(selection_name)
+    assert exercised, f"no preset claimed frame {frame.text!r}"
+
+
+@pytest.mark.parametrize("lane", ALL_RULE_NAMES)
+def test_deterministic_single_lane_one_round_stability_is_claiming(lane: str) -> None:
+    text = DETERMINISTIC_ONE_ROUND_FRAMES[lane]
+    assert_claimed_one_round_stable(text, DETERMINISTIC_CANARY, f"log:{lane}")
+
+
+@pytest.mark.parametrize(
+    ("selection_name", "text"),
+    DETERMINISTIC_PRESET_ONE_ROUND_FRAMES,
+    ids=[name for name, _text in DETERMINISTIC_PRESET_ONE_ROUND_FRAMES],
+)
+def test_deterministic_preset_one_round_stability_is_claiming(
+    selection_name: str, text: str
+) -> None:
+    assert_claimed_one_round_stable(text, DETERMINISTIC_CANARY, selection_name)
+
+
+def test_one_round_stability_rejects_a_surviving_canary() -> None:
+    with pytest.raises(AssertionError, match="planted canary survived"):
+        assert_claimed_one_round_stable(
+            f"Authorization: Bearer {DETERMINISTIC_CANARY}",
+            DETERMINISTIC_CANARY,
+            "log:cookie_headers",
+        )
+
+
+def test_one_round_stability_rejects_a_mutating_second_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mutating = tors.CompiledRedactor([Rule.literals("mutate", ["***"], replace="MUTATED")])
+    monkeypatch.setattr(scrub_support, "one_round_redactor", lambda selection: mutating)
+    with pytest.raises(AssertionError, match="changed converged output"):
+        assert_one_round_stable(
+            f"Authorization: Bearer {DETERMINISTIC_CANARY}",
+            "log:auth_headers",
+        )
 
 
 def cascade_redactor(max_rounds: int) -> tors.CompiledRedactor:
@@ -1608,6 +1737,105 @@ def test_single_stage_one_round_span_reports_are_ordered_bounded_and_non_overlap
     validate_spans(text, folded, require_non_overlap=True)
     unresolved_folded = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
     validate_spans(text, unresolved_folded, require_non_overlap=False)
+
+
+@given(
+    frame=plain_frame_strategy(),
+    prefix=st.sampled_from(("😀", "中", "é", "🔐")),
+    suffix=st.sampled_from(("😀", "中", "é", "🔐")),
+)
+@settings(max_examples=30, derandomize=True)
+def test_single_stage_resolved_span_splice_and_report_agree_with_scrub(
+    frame: Frame, prefix: str, suffix: str
+) -> None:
+    text = f"{prefix}{frame.text}{suffix}"
+    redactor = compiled_redactor(frame.rules, max_rounds=1)
+    spans = assert_span_splice(text, redactor)
+    assert spans, f"claiming frame produced no resolved spans: {text!r}"
+    assert frame.canary not in redactor.scrub(text), (
+        f"claiming frame left its canary in place: {text!r}"
+    )
+
+
+def test_dropped_pg_detail_line_span_splice_and_report_agree_with_drop() -> None:
+    text = f"ok\nDETAIL:  Key (id)=({DETERMINISTIC_CANARY}) exists.\nnext"
+    redactor = one_round_redactor("pg_detail_lines")
+    spans = assert_span_splice(text, redactor, replacement="")
+    assert spans, "DETAIL line produced no resolved span"
+    assert redactor.scrub(text) == "ok\n\nnext"
+
+
+class CorruptedRedactor:
+    """Delegates to a real redactor while corrupting one observed surface."""
+
+    def __init__(
+        self,
+        inner: tors.CompiledRedactor,
+        *,
+        scrub: str | None = None,
+        spans: list[RedactorSpan] | None = None,
+        report: dict[str, object] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._scrub = scrub
+        self._spans = spans
+        self._report = report
+
+    def find_spans(
+        self, text: str, *, resolve_overlaps: bool = True
+    ) -> list[RedactorSpan]:
+        if self._spans is not None:
+            return self._spans
+        return self._inner.find_spans(text, resolve_overlaps=resolve_overlaps)
+
+    def scrub(self, text: str) -> str:
+        if self._scrub is not None:
+            return self._scrub
+        return self._inner.scrub(text)
+
+    def scrub_report(self, text: str) -> dict[str, object]:
+        if self._report is not None:
+            return self._report
+        return self._inner.scrub_report(text)
+
+
+def test_span_splice_and_report_consistency_rejects_corrupted_data() -> None:
+    text = f"Authorization: Bearer {DETERMINISTIC_CANARY}"
+    redactor = compiled_redactor(selection("auth_headers"), max_rounds=1)
+    spans = redactor.find_spans(text)
+    scrubbed = redactor.scrub(text)
+    report = redactor.scrub_report(text)
+    assert_span_splice(text, redactor)
+
+    with pytest.raises(AssertionError, match="splicing resolved spans"):
+        assert_span_splice(
+            text, CorruptedRedactor(redactor, scrub=f"{scrubbed}!")
+        )
+    with pytest.raises(AssertionError, match="splicing resolved spans"):
+        assert_span_splice(text, CorruptedRedactor(redactor, spans=[]))
+    shifted = [{**spans[0], "start": spans[0]["start"] + 1}, *spans[1:]]
+    with pytest.raises(AssertionError, match="splicing resolved spans"):
+        assert_span_splice(text, CorruptedRedactor(redactor, spans=shifted))
+    with pytest.raises(AssertionError, match="scrub_report text"):
+        assert_span_splice(
+            text,
+            CorruptedRedactor(redactor, report={**report, "text": f"{scrubbed}!"}),
+        )
+    with pytest.raises(AssertionError, match="scrub_report spans"):
+        assert_span_splice(
+            text,
+            CorruptedRedactor(
+                redactor, report={**report, "spans": spans[:-1]}
+            ),
+        )
+    wrong_counts = {
+        rule: count + 1 for rule, count in report["counts"].items()
+    }
+    with pytest.raises(AssertionError, match="scrub_report counts"):
+        assert_span_splice(
+            text,
+            CorruptedRedactor(redactor, report={**report, "counts": wrong_counts}),
+        )
 
 
 def test_span_offsets_are_codepoint_indices_for_non_overlapping_spans() -> None:

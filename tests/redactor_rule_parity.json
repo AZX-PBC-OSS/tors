@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, redactor-level options, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in tests/redactor_parity.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, a namespace preset builtin with its allowlist, a `url` rule with its scheme and host lists, or a round and limit option; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive`, a `literals` set's `case_insensitive` and `literals`, a `url` rule's `schemes` and `allow_hosts`, and `max_rounds`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; offsets are canonical Unicode-scalar indices, and the UTF-16 WASM/JS consumers translate them over the case text before comparing), optional `span_slices` (the exact source slice each span covers), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, optional `spans_folded_slices`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A case may instead expect a runtime refusal: `runtime_error` names the code every scanning method must answer, while `report_error` names the code the report and span methods must answer when the limit policy lets the two scrubs return `scrub` and `scrub_folded` instead. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, redactor-level options, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in tests/redactor_parity.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, a namespace preset builtin with its allowlist, a `url` rule with its scheme and host lists, or a round and limit option; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive`, a `literals` set's `case_insensitive` and `literals`, a `url` rule's `schemes` and `allow_hosts`, and `max_rounds`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; offsets are canonical Unicode-scalar indices, and the UTF-16 WASM/JS consumers translate them over the case text before comparing), optional `span_slices` (the exact source slice each span covers), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, optional `spans_folded_slices`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A case may instead expect a runtime refusal: `runtime_error` names the code every scanning method must answer, while `report_error` names the code the report and span methods must answer when the limit policy lets the two scrubs return `scrub` and `scrub_folded` instead. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal. The one-round-log-* cases pin one-pass observations with max_rounds 1 for every log:<lane> builtin plus log:default and log:all over claiming inputs, each carrying its resolved spans, span slices, and report counts so every surface proves the selected lane fires in one pass.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -5255,6 +5255,563 @@
         "𝐅𝐎𝐋𝐃\u200bSECRET"
       ],
       "labels_folded": ["Folded Marker"]
+    },
+    {
+      "name": "one-round-log-uri_userinfo",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:uri_userinfo"
+        }
+      ],
+      "text": "postgres://user:SECRETPW123@db/app",
+      "max_rounds": 1,
+      "scrub": "postgres://user:***@db/app",
+      "spans": [
+        {
+          "start": 16,
+          "end": 27,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["SECRETPW123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-pg_detail_lines",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:pg_detail_lines",
+          "replace": {"mode": "drop"}
+        }
+      ],
+      "text": "ok\nDETAIL:  Key (id)=(SECRETROW) exists.\nnext",
+      "max_rounds": 1,
+      "scrub": "ok\n\nnext",
+      "spans": [
+        {
+          "start": 3,
+          "end": 40,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["DETAIL:  Key (id)=(SECRETROW) exists."],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-auth_headers",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:auth_headers"
+        }
+      ],
+      "text": "Authorization: Bearer TOPSECRET123",
+      "max_rounds": 1,
+      "scrub": "Authorization: Bearer ***",
+      "spans": [
+        {
+          "start": 22,
+          "end": 34,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-cookie_headers",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:cookie_headers"
+        }
+      ],
+      "text": "Cookie: session=TOPSECRET123; theme=dark",
+      "max_rounds": 1,
+      "scrub": "Cookie: ***",
+      "spans": [
+        {
+          "start": 8,
+          "end": 40,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["session=TOPSECRET123; theme=dark"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-oauth_tokens",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:oauth_tokens"
+        }
+      ],
+      "text": "?access_token=TOPSECRET123&x=1",
+      "max_rounds": 1,
+      "scrub": "?access_token=***&x=1",
+      "spans": [
+        {
+          "start": 14,
+          "end": 26,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-jwt_tokens",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:jwt_tokens"
+        }
+      ],
+      "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FKW3YtV9 end",
+      "max_rounds": 1,
+      "scrub": "token *** end",
+      "spans": [
+        {
+          "start": 6,
+          "end": 98,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FKW3YtV9"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-presigned_url_sigs",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:presigned_url_sigs"
+        }
+      ],
+      "text": "?sig=TOPSECRET123&x=1",
+      "max_rounds": 1,
+      "scrub": "?sig=***&x=1",
+      "spans": [
+        {
+          "start": 5,
+          "end": 17,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-uri_query_creds",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:uri_query_creds"
+        }
+      ],
+      "text": "?password=TOPSECRET123&page=2",
+      "max_rounds": 1,
+      "scrub": "?password=***&page=2",
+      "spans": [
+        {
+          "start": 10,
+          "end": 22,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-uri_query_creds_extended",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:uri_query_creds_extended"
+        }
+      ],
+      "text": "?oauth_token=TOPSECRET123&next=1",
+      "max_rounds": 1,
+      "scrub": "?oauth_token=***&next=1",
+      "spans": [
+        {
+          "start": 13,
+          "end": 25,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-libpq_conninfo_creds",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:libpq_conninfo_creds"
+        }
+      ],
+      "text": "host=db password=TOPSECRET123 user=u",
+      "max_rounds": 1,
+      "scrub": "host=db password=*** user=u",
+      "spans": [
+        {
+          "start": 17,
+          "end": 29,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-secret_tokens",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:secret_tokens"
+        }
+      ],
+      "text": "aws AKIAIOSFODNN7EXAMPLE end",
+      "max_rounds": 1,
+      "scrub": "aws *** end",
+      "spans": [
+        {
+          "start": 4,
+          "end": 24,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["AKIAIOSFODNN7EXAMPLE"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-pem_key_truncated",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:pem_key_truncated"
+        }
+      ],
+      "text": "failed parsing -----BEGIN RSA PRIVATE KEY-----\nSECRETKEYMATERIAL123",
+      "max_rounds": 1,
+      "scrub": "failed parsing ***",
+      "spans": [
+        {
+          "start": 15,
+          "end": 67,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["-----BEGIN RSA PRIVATE KEY-----\nSECRETKEYMATERIAL123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-uri_userinfo_full",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:uri_userinfo_full"
+        }
+      ],
+      "text": "https://user:TOPSECRET123@host",
+      "max_rounds": 1,
+      "scrub": "https://***@host",
+      "spans": [
+        {
+          "start": 8,
+          "end": 25,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["user:TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-bare_bearer",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:bare_bearer"
+        }
+      ],
+      "text": "Bearer abc123secret",
+      "max_rounds": 1,
+      "scrub": "Bearer ***",
+      "spans": [
+        {
+          "start": 7,
+          "end": 19,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["abc123secret"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-uri_query_creds_bare",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:uri_query_creds_bare"
+        }
+      ],
+      "text": "access_token=TOPSECRET123&x=1",
+      "max_rounds": 1,
+      "scrub": "access_token=***&x=1",
+      "spans": [
+        {
+          "start": 13,
+          "end": 25,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-auth_headers_extended",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:auth_headers_extended"
+        }
+      ],
+      "text": "Authorization: CustomScheme token=TOPSECRET123 status=200",
+      "max_rounds": 1,
+      "scrub": "Authorization: CustomScheme *** status=200",
+      "spans": [
+        {
+          "start": 28,
+          "end": 46,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["token=TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-uri_userinfo_passwordless",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:uri_userinfo_passwordless"
+        }
+      ],
+      "text": "postgres://TOPSECRET123@db/app",
+      "max_rounds": 1,
+      "scrub": "postgres://***@db/app",
+      "spans": [
+        {
+          "start": 11,
+          "end": 23,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-auth_headers_strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:auth_headers_strict"
+        }
+      ],
+      "text": "Authorization: Bearer TOPSECRET123 db prose",
+      "max_rounds": 1,
+      "scrub": "Authorization: Bearer *** db prose",
+      "spans": [
+        {
+          "start": 22,
+          "end": 34,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-bare_bearer_strict",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:bare_bearer_strict"
+        }
+      ],
+      "text": "Bearer 1234567890",
+      "max_rounds": 1,
+      "scrub": "Bearer ***",
+      "spans": [
+        {
+          "start": 7,
+          "end": 17,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["1234567890"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-api_key_headers",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:api_key_headers"
+        }
+      ],
+      "text": "x-api-key: TOPSECRET123",
+      "max_rounds": 1,
+      "scrub": "x-api-key: ***",
+      "spans": [
+        {
+          "start": 11,
+          "end": 23,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-default",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:default"
+        }
+      ],
+      "text": "Authorization: Bearer Cookie: sid=TOPSECRET123",
+      "max_rounds": 1,
+      "scrub": "Authorization: Bearer Cookie: ***",
+      "spans": [
+        {
+          "start": 30,
+          "end": 46,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["sid=TOPSECRET123"],
+      "report_counts": {"one_round": 1},
+      "contains": true,
+      "labels": ["one_round"]
+    },
+    {
+      "name": "one-round-log-all",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "one_round",
+          "builtin": "log:all"
+        }
+      ],
+      "text": "https://u:p@h\\nDETAIL:secret",
+      "max_rounds": 1,
+      "scrub": "https://******",
+      "spans": [
+        {
+          "start": 8,
+          "end": 13,
+          "rule": "one_round",
+          "label": "one_round"
+        },
+        {
+          "start": 13,
+          "end": 28,
+          "rule": "one_round",
+          "label": "one_round"
+        }
+      ],
+      "span_slices": ["u:p@h", "\\nDETAIL:secret"],
+      "report_counts": {"one_round": 2},
+      "contains": true,
+      "labels": ["one_round"]
     }
   ],
   "refusals": [

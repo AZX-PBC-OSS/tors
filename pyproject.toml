@@ -152,7 +152,10 @@ markers = [
     # The sweep lane: the exhaustive structural parity battery in
     # tests/test_json_repair_parity.py (L<=6 over the structural alphabet;
     # one test builds its sweep inputs only when it runs, deferred from
-    # collection). It is extension-parity against the json_repair oracle.
+    # collection; extension-parity against the json_repair oracle) and the
+    # three exhaustive scrub sweeps in tests/test_scrub_log_text_parity.py
+    # (the [?&pwd=@] grid, the quoted password value sweep, and the OAuth
+    # escape sweep, each pinning exact executed and claiming cell counts).
     # Python-version-independent, so CI runs it once in the `test-heavy` job
     # instead of on all three matrix legs; locally `pytest` (and `make test`)
     # run everything, marker or not.
@@ -177,10 +180,10 @@ select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
 known-first-party = [
     "tors",
     "reference",
-    "strict_auth_reference",
     "documents",
     "docs_examples",
     "loop_harness",
+    "scrub_support",
     "workflow_yaml",
     "truncate_corpus",
 ]

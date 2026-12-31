@@ -51,24 +51,26 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import advisory_band_verdict, gap_and_wall_during, gap_was_starved
+from loop_harness import assert_loop_stays_responsive
 from reference import reference_score_fuse
 
-# The aio twin's shared advisory-verdict inputs (loop_harness's
-# ``advisory_band_verdict``): the by-design GIL-held pair walk's band and
-# its ratio top (0.74), with the twin's final ratio budget (0.85). The
-# workload is the 200k shape (the sync cell's enlargement recalibration:
-# the 100k walls straddle the 10ms ping floor on the fast 32-core box,
-# where the ratio is the sub-ping artifact -- 0.54-1.10 measured -- and
-# no budget can hold); the band top is the dev box's 200k blocked-ms
-# worst (~0.74 x its 230ms wall = 170ms; the 32-core box's measured top
-# at 200k is 32.6ms). The gate's bound: 4 x 170ms = 680ms of gap (load-scaled
-# unconditionally by 1/share for ratio cells under the saturation floor) AND
-# max(0.85, 1.15 x 0.74) = 0.851 of ratio; a GIL-signature strike at/above
-# either raises, except the shared control exception: when every strike is
-# CPU-starved under the saturation share floor, inside the load-scaled gap
-# band, and the idle-loop control also cannot beat the smallest strike.
-_AIO_FINAL_RATIO_BUDGET = 0.85
+# The aio twin's shared advisory-verdict inputs (tests/loop_harness.py's
+# ``assert_loop_stays_responsive``): the by-design GIL-held pair walk's band
+# and its ratio top (0.74), with the twin's pinned clean ratio budget
+# (0.80). The workload is the 200k shape (the sync cell's enlargement
+# recalibration: the 100k walls straddle the 10ms ping floor on the fast
+# 32-core box, where the ratio is the sub-ping artifact -- 0.54-1.10
+# measured -- and no budget can hold); the band top is the dev box's 200k
+# blocked-ms worst (~0.74 x its 230ms wall = 170ms; the 32-core box's
+# measured top at 200k is 32.6ms). The gate's bound: 4 x 170ms = 680ms of
+# gap (load-scaled unconditionally by 1/share for ratio cells under the
+# saturation floor) AND max(0.80, 1.15 x 0.74) = 0.851 of ratio -- the
+# twin's pre-existing advisory ratio bound, unchanged; a GIL-signature
+# strike at/above either raises, except the shared control exception: when
+# every strike is CPU-starved under the saturation share floor, inside the
+# load-scaled gap band, and the idle-loop control also cannot beat the
+# smallest strike.
+_AIO_RATIO_BUDGET = 0.80
 _AIO_BAND_GAP_TOP_S = 0.170
 _AIO_BAND_RATIO_TOP = 0.74
 
@@ -898,84 +900,40 @@ class TestScoreFuseAioTwins:
         # where the ratio is the sub-ping artifact; on the dev box the
         # 200k walls run 85-230ms and the walk + the heavier per-entry
         # pair extraction sit under the budget with ~1.1x margin at the
-        # worst observed window). Pass-on-first-clean over 4 samples.
-        #
-        # The final judgment consults the missed window's loop-thread
-        # scheduler account and process-CPU account -- the 2026-10 CI flake
-        # class (this cell read 99-100% blocked in every sample on diffs
-        # with no code change exactly when the runner matrix saturated: six
-        # legs + fuzz-smoke on one box, the whole process descheduled, the
-        # plain pass-on-first-clean retry exhausted). The same starvation
-        # signature covers the subtler under-load shape the suite's own
-        # x20 gate found: a detached worker hogging the process's scheduled
-        # time starves the heartbeat thread's WAKEUPS while burning CPU --
-        # the loop thread's runqueue wait (schedstat) separates
-        # runnable-but-unrun (the runner's, excused) from futex-blocked
-        # (the GIL's, convicted -- then the shared advisory verdict below
-        # arbitrates: in-band strikes are the advisory band stretching,
-        # out-of-band strikes raise unless the load-scaled gap band,
-        # saturation share floor, and idle-loop control exception excuse a
-        # CPU-starved runner).
+        # worst observed window). Pass-on-first-clean over 4 samples;
+        # the shared verdict owns every all-samples-dirty tier, exactly
+        # the shared cells' own arbitration -- the 2026-10 CI flake class
+        # (this cell read 99-100% blocked in every sample on diffs with
+        # no code change exactly when the runner matrix saturated) is the
+        # runner-starvation signature (the loop thread's runqueue wait,
+        # schedstat, separating runnable-but-unrun from futex-blocked,
+        # with the rate-normalized process-CPU account behind it), and
+        # the advisory-band gate then covers only strikes CONSISTENT
+        # with the twin's own by-design band (under 4 x 170ms = 680ms of
+        # load-scaled gap AND under max(0.80, 1.15 x 0.74) = 0.851 of
+        # ratio), consulting the idle-loop control for a CPU-starved
+        # runner before raising. The 0.400s ceiling (4x the shared 100ms
+        # pin) sits above the documented 100-170ms band top, matching the
+        # rank_fuse twin so a ratio-clean sample in that band exits clean
+        # on the first sample instead of reading as a ceiling miss.
         lists = _scored_lists_workload(200_000)
         import tors.aio  # the single-node-isolation contract: no sibling-import side effect
 
-        async def run() -> None:
-            for _ in range(4):
-                worst_gap, wall, *_ = await gap_and_wall_during(
-                    lambda: tors.aio.score_fuse(lists)
-                )
-                if worst_gap / wall <= 0.80:
-                    return
-            worst_gap, wall, gap_cpu, cpu_share, gap_wait = await gap_and_wall_during(
-                lambda: tors.aio.score_fuse(lists)
-            )
-            if worst_gap / wall <= 0.85:
-                return
-            # The starvation discriminator, the shared harness's own
-            # (loop_harness.py's ``gap_was_starved``, the same verdict
-            # the shared cells run -- kept identical so the twin cannot
-            # diverge from it on the same account tuple):
-            # the loop thread's own runqueue wait (a window it spent
-            # runnable-but-unrun is the runner's, whatever the worker
-            # burned) and, FALLING THROUGH to it whenever the runqueue
-            # account is non-negative but under the 0.25 share, the
-            # rate-normalized process-CPU account (a GIL-held window burns
-            # the process's OWN share of the machine; a descheduled window
-            # burns ~none).
-            if gap_was_starved((worst_gap, wall, gap_cpu, cpu_share, gap_wait)):
-                print(
-                    f"the aio twin blocked {worst_gap * 1e3:.0f}ms of a "
-                    f"{wall * 1e3:.0f}ms call ({worst_gap / wall:.0%}) but the "
-                    f"missed window carries the runner's starvation signature "
-                    f"(runqueue wait {gap_wait * 1e3:.0f}ms of the "
-                    f"{worst_gap * 1e3:.0f}ms gap, the process burned "
-                    f"{gap_cpu * 1e3:.0f}ms of CPU): not a detach regression -- "
-                    "excused as runner starvation "
-                    "(tests/loop_harness.py, gap_was_starved)"
-                )
-                return
-            # The shared advisory verdict (loop_harness's
-            # ``advisory_band_verdict`` -- the same verdict the shared and
-            # dense cells run): the magnitude gate covers only strikes
-            # CONSISTENT with the twin's own by-design band (under 4 x 170ms
-            # = 680ms of load-scaled gap AND under max(0.85, 1.15 x 0.74) =
-            # 0.851 of ratio), while a ratio-failing strike on a
-            # CPU-starved box (every strike under the saturation share floor
-            # and inside the load-scaled gap band) consults the idle-loop
-            # control before raising, matching the shared cells exactly.
-            await advisory_band_verdict(
-                "the score_fuse aio twin",
-                [(worst_gap, wall, gap_cpu, cpu_share, gap_wait)],
-                samples=1,
-                excused=0,
-                ratio_budget=_AIO_FINAL_RATIO_BUDGET,
+        asyncio.run(
+            assert_loop_stays_responsive(
+                lambda: tors.aio.score_fuse(lists),
+                ratio_budget=_AIO_RATIO_BUDGET,
+                samples=4,
                 band_top_s=_AIO_BAND_GAP_TOP_S,
                 band_ratio_top=_AIO_BAND_RATIO_TOP,
-                regression="the score_fuse pass lost its detach (held under "
-                "the GIL) or the pair walk blew past its measured band",
+                abs_ceiling_s=0.400,
+                subject="the score_fuse aio twin",
+                regression=(
+                    "the score_fuse pass lost its detach (held under the GIL) "
+                    "or the pair walk blew past its measured band"
+                ),
             )
-
-        asyncio.run(run())
+        )
 
 
 # ---------------------------------------------------------------------------
