@@ -26,6 +26,78 @@
       "must_not_contain": ["p w"],
       "must_preserve": ["host='db host' password=", " user=u"],
       "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "libpq-single-quote-doubled-masks-value",
+      "domain": "conninfo",
+      "operation": "scrub_log_text",
+      "spec": ["libpq_conninfo_creds"],
+      "input": "host=db password='it''s a sec%%ret' user=u",
+      "options": {},
+      "expected_text": "host=db password=*** user=u",
+      "must_not_contain": ["it''s a sec%%ret", "sec%%ret"],
+      "must_preserve": ["host=db password=", " user=u"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "libpq-single-quote-backslash-escapes-mask-value",
+      "domain": "conninfo",
+      "operation": "scrub_log_text",
+      "spec": ["libpq_conninfo_creds"],
+      "input": "host=db password='pa\\'ss\\\\sec%%ret' user=u",
+      "options": {},
+      "expected_text": "host=db password=*** user=u",
+      "must_not_contain": ["pa\\'ss", "sec%%ret"],
+      "must_preserve": ["host=db password=", " user=u"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "libpq-double-quote-doubling-masks-value",
+      "domain": "conninfo",
+      "operation": "scrub_log_text",
+      "spec": ["libpq_conninfo_creds"],
+      "input": "host=db password=\"a\"\"b sec%%ret\" user=u",
+      "options": {},
+      "expected_text": "host=db password=*** user=u",
+      "must_not_contain": ["a\"\"b", "sec%%ret"],
+      "must_preserve": ["host=db password=", " user=u"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "libpq-quoted-value-keeps-closing-parenthesis",
+      "domain": "conninfo",
+      "operation": "scrub_log_text",
+      "spec": ["libpq_conninfo_creds"],
+      "input": "dict(password='sec%%ret')",
+      "options": {},
+      "expected_text": "dict(password=***)",
+      "must_not_contain": ["sec%%ret"],
+      "must_preserve": ["dict(password=", ")"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "libpq-spaced-equals-mixed-case-masks",
+      "domain": "conninfo",
+      "operation": "scrub_log_text",
+      "spec": ["libpq_conninfo_creds"],
+      "input": "host=db PASSWORD = 'TOP%%SECRET42' user=u",
+      "options": {},
+      "expected_text": "host=db PASSWORD = *** user=u",
+      "must_not_contain": ["TOP%%SECRET42", "SECRET42"],
+      "must_preserve": ["host=db PASSWORD = ", " user=u"],
+      "surfaces": ["rust", "python", "node"]
+    },
+    {
+      "id": "libpq-double-quote-backslash-escapes-mask-value",
+      "domain": "conninfo",
+      "operation": "scrub_log_text",
+      "spec": ["libpq_conninfo_creds"],
+      "input": "host=db password=\"pa\\\"ss\\\\TOP%%SECRET42\" user=u",
+      "options": {},
+      "expected_text": "host=db password=*** user=u",
+      "must_not_contain": ["TOP%%SECRET42", "SECRET42"],
+      "must_preserve": ["host=db password=", " user=u"],
+      "surfaces": ["rust", "python", "node"]
     }
   ],
   "reserved_ids": []

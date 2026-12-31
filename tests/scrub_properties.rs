@@ -7,25 +7,28 @@
 //! headers) rather than mirroring scanner branches. The properties assert
 //! observable contracts only: generated canaries never survive a claiming
 //! selection, malformed suffixes stay fail-closed, one-call / converged scans
-//! are fixed points, adding a rule or fold lane never re-exposes a canary,
+//! are fixed points, converged output stays stable under a single-round public
+//! lane or preset pass, adding a rule or fold lane never re-exposes a canary,
 //! line-local frames scrub line by line, benign records survive, arbitrary
 //! Unicode and printability masks terminate with valid UTF-8, output growth
-//! stays bounded, and span reports keep ordered in-bounds UTF-16-valid
-//! geometry.
+//! stays bounded, span reports keep ordered in-bounds UTF-16-valid geometry,
+//! and resolved spans splice to the scrubbed text with an agreeing
+//! scrub_report.
 //!
 //! Fixed seed, bounded cases, and disabled failure persistence keep the target
 //! deterministic and free of untracked regression files in the PR lane.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, RngSeed, TestCaseError};
 use tors::fold_impl::{self, Mode, PrintabilityMask, StripMode};
 use tors::redactor_impl::{
     Boundary, BuiltinRule, CompiledRedactor, CompiledRedactorOptions, LimitPolicy,
-    RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, SpanInfo,
+    RedactorErrorKind, Replace, Report, RuleSpec, RuleSpecKind, SpanInfo,
 };
-use tors::scrub_impl::{LOG_RULES_ALL_NAMES, RuleSet, scrub_log_text};
+use tors::scrub_impl::{LOG_RULES_ALL_NAMES, LogRule, RuleSet, scrub_log_text};
 
 const PROPERTY_CASES: u32 = 40;
 
@@ -875,6 +878,138 @@ fn validate_spans(text: &str, spans: &[SpanInfo], require_non_overlap: bool) -> 
     Ok(())
 }
 
+fn single_lane_of(rules: RuleSet) -> (LogRule, &'static str) {
+    let mut matching = LOG_RULES_ALL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| RuleSet::from_name(name) == Some(rules));
+    let name = matching.next().expect("frame rules name one log lane");
+    assert!(
+        matching.next().is_none(),
+        "expected exactly one log lane for {rules:?}"
+    );
+    let log_rule = LogRule::from_name(name).expect("published log lane name parses");
+    (log_rule, name)
+}
+
+fn one_round_redactor(builtin: BuiltinRule) -> CompiledRedactor {
+    let replace = if matches!(builtin, BuiltinRule::Log(LogRule::PgDetailLines)) {
+        Replace::Drop
+    } else {
+        Replace::Literal("***".to_owned())
+    };
+    let spec = RuleSpec {
+        name: "one_round".to_owned(),
+        label: None,
+        priority: 0,
+        stage: 0,
+        validator: None,
+        allow_prefixes: Vec::new(),
+        allow_exact: Vec::new(),
+        allow_case_insensitive: false,
+        replace: Some(replace),
+        kind: RuleSpecKind::Builtin { builtin },
+    };
+    CompiledRedactor::compile(vec![spec], None, None).expect("one-round builtin compiles")
+}
+
+fn assert_one_round_stable(
+    text: &str,
+    canary: &str,
+    rules: RuleSet,
+    label: &str,
+    redactor: &CompiledRedactor,
+) -> Result<String, String> {
+    let converged = scrub_log_text(text, rules).into_owned();
+    let again = scrub_log_text(&converged, rules);
+    if again.as_ref() != converged {
+        return Err(format!(
+            "{label}: scrub_log_text is not a fixed point on {converged:?} for {text:?}: got {:?}",
+            again.as_ref()
+        ));
+    }
+    if converged.contains(canary) {
+        return Err(format!(
+            "{label}: planted canary {canary:?} survived converged output {converged:?} for {text:?}"
+        ));
+    }
+    let once = redactor
+        .scrub(&converged)
+        .map_err(|error| format!("{label}: one-round pass failed on {converged:?}: {error}"))?;
+    if once.as_ref() != converged {
+        return Err(format!(
+            "{label}: one-round pass changed converged output {converged:?} to {:?} for {text:?}",
+            once.as_ref()
+        ));
+    }
+    Ok(converged)
+}
+
+fn check_span_splice_and_report<F>(
+    text: &str,
+    spans: &[SpanInfo],
+    scrubbed: &str,
+    report: &Report,
+    replacement_for: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) -> Option<&'static str>,
+{
+    let char_count = text.chars().count();
+    let mut byte_offsets: Vec<usize> = text.char_indices().map(|(offset, _)| offset).collect();
+    byte_offsets.push(text.len());
+    let mut spliced = String::new();
+    let mut cursor = 0usize;
+    for span in spans {
+        if !(cursor <= span.start && span.start < span.end && span.end <= char_count) {
+            return Err(format!(
+                "span {:?} is empty, unordered, or out of bounds for {text:?}",
+                (span.start, span.end)
+            ));
+        }
+        let replacement = replacement_for(&span.rule)
+            .ok_or_else(|| format!("no replacement configured for rule {:?}", span.rule))?;
+        spliced.push_str(&text[byte_offsets[cursor]..byte_offsets[span.start]]);
+        spliced.push_str(replacement);
+        cursor = span.end;
+    }
+    spliced.push_str(&text[byte_offsets[cursor]..]);
+    if spliced != scrubbed {
+        return Err(format!(
+            "splicing resolved spans gave {spliced:?}, scrub gave {scrubbed:?}"
+        ));
+    }
+    if report.text != scrubbed {
+        return Err(format!(
+            "scrub_report text {:?} differs from scrub {scrubbed:?}",
+            report.text
+        ));
+    }
+    if report.spans.as_slice() != spans {
+        return Err(format!(
+            "scrub_report spans {:?} differ from find_spans {spans:?}",
+            report.spans
+        ));
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for span in spans {
+        *counts.entry(span.rule.as_str()).or_insert(0) += 1;
+    }
+    let mut report_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (rule, count) in &report.counts {
+        if report_counts.insert(rule.as_str(), *count).is_some() {
+            return Err(format!("scrub_report counts repeat rule {rule:?}"));
+        }
+    }
+    if report_counts != counts {
+        return Err(format!(
+            "scrub_report counts {:?} differ from span counts {:?}",
+            report.counts, counts
+        ));
+    }
+    Ok(())
+}
+
 fn arbitrary_unicode_strategy() -> impl Strategy<Value = String> {
     let interesting = prop::sample::select(&[
         'a', 'Z', '0', ' ', '\n', '\t', '\0', '\u{0007}', '\u{200B}', '\u{FEFF}', '\u{FFFD}',
@@ -1229,6 +1364,43 @@ proptest! {
     }
 
     #[test]
+    fn single_lane_one_round_is_stable_on_converged_claiming_frames(
+        frame in plain_frame_strategy(),
+    ) {
+        let (log_rule, name) = single_lane_of(frame.rules);
+        let label = format!("log:{name}");
+        let redactor = one_round_redactor(BuiltinRule::Log(log_rule));
+        assert_one_round_stable(
+            &frame.text,
+            &frame.canary,
+            frame.rules,
+            &label,
+            &redactor,
+        )
+        .map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn preset_one_round_is_stable_on_converged_claiming_frames(
+        frame in plain_frame_strategy(),
+    ) {
+        let mut exercised = 0usize;
+        for (label, rules) in [
+            ("log:default", RuleSet::DEFAULT),
+            ("log:all", RuleSet::ALL),
+        ] {
+            if !frame.claiming.contains(&rules) {
+                continue;
+            }
+            exercised += 1;
+            let redactor = one_round_redactor(BuiltinRule::LogPreset(rules));
+            assert_one_round_stable(&frame.text, &frame.canary, rules, label, &redactor)
+                .map_err(TestCaseError::fail)?;
+        }
+        prop_assert!(exercised > 0, "no preset claimed frame {:?}", frame.text);
+    }
+
+    #[test]
     fn adding_a_rule_never_reintroduces_a_scrubbed_canary(
         frame in plain_frame_strategy(),
         extra in prop::sample::select(all_rule_selections()),
@@ -1462,6 +1634,50 @@ proptest! {
             .find_spans_folded(&frame.text, mode, mode.folds_fullstop(), None, false)
             .map_err(|error| TestCaseError::fail(format!("{error}")))?;
         validate_spans(&frame.text, &unresolved_folded, false).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn single_stage_resolved_span_splice_and_report_agree_with_scrub(
+        frame in (
+            plain_frame_strategy(),
+            prop::sample::select(&["😀", "中", "é", "🔐"]),
+            prop::sample::select(&["😀", "中", "é", "🔐"]),
+        ).prop_map(|(mut frame, prefix, suffix)| {
+            frame.text = format!("{prefix}{}{suffix}", frame.text);
+            frame
+        }),
+    ) {
+        let (log_rule, name) = single_lane_of(frame.rules);
+        let redactor = one_round_redactor(BuiltinRule::Log(log_rule));
+        let text = frame.text.as_str();
+        let spans = redactor
+            .find_spans(text, true)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        prop_assert!(
+            !spans.is_empty(),
+            "claiming frame produced no resolved spans for {:?}",
+            frame.text
+        );
+        let scrubbed = redactor
+            .scrub(text)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        prop_assert!(
+            !scrubbed.contains(&frame.canary),
+            "claiming frame left its canary in place for {:?}",
+            frame.text
+        );
+        let report = redactor
+            .scrub_report(text)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        let replacement = if name == "pg_detail_lines" {
+            ""
+        } else {
+            "***"
+        };
+        check_span_splice_and_report(text, &spans, scrubbed.as_ref(), &report, |rule| {
+            (rule == "one_round").then_some(replacement)
+        })
+        .map_err(TestCaseError::fail)?;
     }
 
     // Line independence is scoped to single-line frames and the rule lanes
@@ -2161,4 +2377,196 @@ fn printability_mask_lets_renderless_folding_reveal_a_split_token() {
         .expect("unmasked folded scrub runs");
     assert!(unmasked.contains('\u{FFFD}'), "{unmasked:?}");
     assert!(!unmasked.contains("***"), "{unmasked:?}");
+}
+
+fn deterministic_one_round_text(lane: &str) -> (String, &'static str) {
+    const CANARY: &str = "abcd1234567890abcdef";
+    let text = match lane {
+        "uri_userinfo" => format!("postgres://user:{CANARY}@db.internal/app"),
+        "pg_detail_lines" => {
+            format!("ok\nDETAIL:  Key (id)=({CANARY}) exists.\nnext")
+        }
+        "auth_headers" => format!("Authorization: Bearer {CANARY}"),
+        "cookie_headers" => format!("Cookie: sid={CANARY}; Path=/"),
+        "oauth_tokens" => format!("?access_token={CANARY}&next=1"),
+        "jwt_tokens" => {
+            format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.{CANARY}")
+        }
+        "presigned_url_sigs" => {
+            format!("https://bucket.s3.amazonaws.com/obj?X-Amz-Signature={CANARY}")
+        }
+        "uri_query_creds" => format!("GET /v1?password={CANARY}&next=1"),
+        "uri_query_creds_extended" => {
+            format!("GET /v1?api_key={CANARY}&next=1")
+        }
+        "libpq_conninfo_creds" => {
+            format!("host=db password='{CANARY}' user=app")
+        }
+        "secret_tokens" => {
+            format!("-----BEGIN PRIVATE KEY-----\n{CANARY}\n-----END PRIVATE KEY-----")
+        }
+        "pem_key_truncated" => format!("-----BEGIN PRIVATE KEY-----\n{CANARY}"),
+        "uri_userinfo_full" => format!("https://{CANARY}@host.example/app"),
+        "bare_bearer" => format!("Bearer {CANARY}"),
+        "uri_query_creds_bare" => format!("token={CANARY}&next=1"),
+        "auth_headers_extended" => format!("Authorization: Bearer {CANARY}"),
+        "uri_userinfo_passwordless" => format!("https://{CANARY}@host.example/app"),
+        "auth_headers_strict" => format!("Authorization: CustomScheme {CANARY}"),
+        "bare_bearer_strict" => format!("Bearer {CANARY}"),
+        "api_key_headers" => format!("x-api-key: {CANARY}"),
+        other => panic!("missing deterministic one-round frame for lane {other}"),
+    };
+    (text, CANARY)
+}
+
+#[test]
+fn deterministic_single_lanes_are_one_round_stable_and_claiming() {
+    for name in LOG_RULES_ALL_NAMES {
+        let (text, canary) = deterministic_one_round_text(name);
+        let rules = RuleSet::from_name(name).expect("published log lane name parses");
+        let builtin =
+            BuiltinRule::Log(LogRule::from_name(name).expect("published log lane name parses"));
+        let redactor = one_round_redactor(builtin);
+        let label = format!("log:{name}");
+        assert_one_round_stable(&text, canary, rules, &label, &redactor)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+#[test]
+fn deterministic_presets_are_one_round_stable_and_claiming() {
+    let canary = "abcd1234567890abcdef";
+    for (label, rules, text) in [
+        (
+            "log:default",
+            RuleSet::DEFAULT,
+            format!("Authorization: Bearer {canary}"),
+        ),
+        ("log:all", RuleSet::ALL, format!("x-api-key: {canary}")),
+    ] {
+        let redactor = one_round_redactor(BuiltinRule::LogPreset(rules));
+        assert_one_round_stable(&text, canary, rules, label, &redactor)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+#[test]
+fn dropped_pg_detail_line_span_splice_and_report_agree_with_drop() {
+    let canary = "abcd1234567890abcdef";
+    let text = format!("ok\nDETAIL:  Key (id)=({canary}) exists.\nnext");
+    let redactor = one_round_redactor(BuiltinRule::Log(LogRule::PgDetailLines));
+    let spans = redactor.find_spans(&text, true).expect("spans run");
+    assert!(!spans.is_empty(), "DETAIL line produced no resolved span");
+    let scrubbed = redactor.scrub(&text).expect("scrub runs").into_owned();
+    assert_eq!(scrubbed, "ok\n\nnext");
+    let report = redactor.scrub_report(&text).expect("report runs");
+    check_span_splice_and_report(&text, &spans, &scrubbed, &report, |rule| {
+        (rule == "one_round").then_some("")
+    })
+    .expect("dropped span splice and report agree");
+}
+
+#[test]
+fn one_round_stability_rejects_surviving_canaries_and_mutating_passes() {
+    let canary = "abcd1234567890abcdef";
+    let text = format!("Authorization: Bearer {canary}");
+    let cookie_redactor = one_round_redactor(BuiltinRule::Log(LogRule::CookieHeaders));
+    let error = assert_one_round_stable(
+        &text,
+        canary,
+        RuleSet::COOKIE_HEADERS,
+        "log:cookie_headers",
+        &cookie_redactor,
+    )
+    .expect_err("a surviving canary is rejected");
+    assert!(error.contains("planted canary"), "{error}");
+
+    let mutating = CompiledRedactor::compile(
+        vec![literal_rule(
+            "mutate",
+            0,
+            "***",
+            Some(Replace::Literal("MUTATED".to_owned())),
+        )],
+        None,
+        None,
+    )
+    .expect("literal rule compiles");
+    let error = assert_one_round_stable(
+        &text,
+        canary,
+        RuleSet::AUTH_HEADERS,
+        "log:auth_headers",
+        &mutating,
+    )
+    .expect_err("a mutating one-round pass is rejected");
+    assert!(
+        error.contains("one-round pass changed converged output"),
+        "{error}"
+    );
+}
+
+#[test]
+fn span_splice_and_report_consistency_rejects_corrupted_data() {
+    let text = "Authorization: Bearer abcd1234567890abcdef";
+    let redactor = one_round_redactor(BuiltinRule::Log(LogRule::AuthHeaders));
+    let spans = redactor.find_spans(text, true).expect("spans run");
+    let scrubbed = redactor.scrub(text).expect("scrub runs").into_owned();
+    let report = redactor.scrub_report(text).expect("report runs");
+    let replacement_for = |rule: &str| (rule == "one_round").then_some("***");
+    check_span_splice_and_report(text, &spans, &scrubbed, &report, replacement_for)
+        .expect("consistent data passes");
+
+    let corrupted = format!("{scrubbed}!");
+    let error = check_span_splice_and_report(text, &spans, &corrupted, &report, replacement_for)
+        .expect_err("corrupted spliced text is rejected");
+    assert!(error.contains("splicing resolved spans"), "{error}");
+
+    let error = check_span_splice_and_report(text, &[], &scrubbed, &report, replacement_for)
+        .expect_err("dropped spans are rejected");
+    assert!(error.contains("splicing resolved spans"), "{error}");
+
+    let mut shifted = spans.clone();
+    shifted[0].start += 1;
+    let error = check_span_splice_and_report(text, &shifted, &scrubbed, &report, replacement_for)
+        .expect_err("shifted spans are rejected");
+    assert!(error.contains("splicing resolved spans"), "{error}");
+
+    let mut report_dropped_span = report.clone();
+    report_dropped_span.spans.clear();
+    let error = check_span_splice_and_report(
+        text,
+        &spans,
+        &scrubbed,
+        &report_dropped_span,
+        replacement_for,
+    )
+    .expect_err("a dropped report span is rejected");
+    assert!(error.contains("scrub_report spans"), "{error}");
+
+    let mut report_shifted_span = report.clone();
+    report_shifted_span.spans[0].start += 1;
+    let error = check_span_splice_and_report(
+        text,
+        &spans,
+        &scrubbed,
+        &report_shifted_span,
+        replacement_for,
+    )
+    .expect_err("a shifted report span is rejected");
+    assert!(error.contains("scrub_report spans"), "{error}");
+
+    let mut wrong_counts = report.clone();
+    wrong_counts.counts = vec![("one_round".to_owned(), 2)];
+    let error =
+        check_span_splice_and_report(text, &spans, &scrubbed, &wrong_counts, replacement_for)
+            .expect_err("mismatched per-rule counts are rejected");
+    assert!(error.contains("scrub_report counts"), "{error}");
+
+    let mut wrong_report_text = report.clone();
+    wrong_report_text.text.push('!');
+    let error =
+        check_span_splice_and_report(text, &spans, &scrubbed, &wrong_report_text, replacement_for)
+            .expect_err("a report text mismatch is rejected");
+    assert!(error.contains("scrub_report text"), "{error}");
 }

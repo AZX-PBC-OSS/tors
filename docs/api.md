@@ -1184,10 +1184,13 @@ Named-rule log and exception-text scrubbing, input-linear scans with
 O(N log N) memoized anchor handoffs, and splice under one `py.detach`: the
 scrub a worker applies to
 `str(exc)`/`repr(exc)`/rendered tracebacks before any of it reaches a log
-line, a span, or an exported attribute, byte-identical to the bounded fixed
-point of the reference grammar — pinned by a
-differential
-harness that races tors against that reference (see
+line, a span, or an exported attribute. Every call converges to a bounded
+fixed point, and the contract is pinned independently on each surface (the
+Rust core, the Python extension, and the WASM/Node package) through the
+shared contract corpus (`tests/contracts/redaction/`), the cross-surface
+rule parity matrix (`tests/redactor_rule_parity.json`), and model-free
+properties in Rust and Python for credential absence, one-round stability,
+and fixed points (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
 
@@ -1980,7 +1983,10 @@ Twenty names, one closed set:
   the remaining value masks (`Authorization: *** trailing` becomes
   `Authorization: *** ***`).
 
-  The auth-header frame owner is shared by the lanes and the reference oracle.
+  The auth-header frame owner is shared by the lanes, and the same decision
+  is pinned on every surface by the shared contract corpus
+  (`tests/contracts/redaction/`) and the cross-surface rule parity matrix
+  (`tests/redactor_rule_parity.json`).
   A quote immediately after a delimiter that matches an adjacent wrapper quote is
   a genuine empty wrapper only when the post-quote tail is clean or delegates to
   an active anchor; otherwise it is the value's own quote opener. So
