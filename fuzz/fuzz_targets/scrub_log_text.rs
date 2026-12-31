@@ -279,11 +279,11 @@ fuzz_target!(|s: &str| {
     // ordered multi-rule pipeline (DETAIL deletions eat later passes'
     // anchors; a masked value's tail can arm a later occurrence), so an
     // exact-shape twin is a second full implementation of the chain — the
-    // thing that breaks as the fuzzer explores. The shape contract is the
-    // pytest battery's differential against tests/reference.py's chain
-    // model; THIS lane asserts what needs no model: a plain credential
-    // value never survives, under every template spelling, whatever the
-    // passes do to the surrounding text.
+    // thing that breaks as the fuzzer explores. The exact masked shapes are
+    // pinned by the shared contract corpus (tests/contracts/redaction) and
+    // the independent scrub suites; THIS lane asserts what needs no model: a
+    // plain credential value never survives, under every template spelling,
+    // whatever the passes do to the surrounding text.
     let secret = format!(
         "{}{}",
         "s3cret",

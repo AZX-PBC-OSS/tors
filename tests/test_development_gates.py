@@ -718,6 +718,146 @@ def test_cargo_deny_command_parser_fails_closed(words: list[str], expected: str)
         _parse_cargo_deny_command(words, context="make deny")
 
 
+def _parse_clippy_command(line: str, *, context: str) -> str:
+    """Read one cargo clippy invocation, failing closed on blank, truncated, or
+    shell-composed lines that the exact Makefile/CI parity cannot compare."""
+    stripped = line.strip()
+    words = stripped.split()
+    assert words[:2] == ["cargo", "clippy"] and len(words) > 2, (
+        f"{context}: unreadable cargo clippy line {line!r}"
+    )
+    assert not any(
+        word in {"&&", "||", ";", "|", "&", ">", ">>", "<", "`"} for word in words
+    ), f"{context}: unreadable cargo clippy line {line!r}"
+    return stripped
+
+
+def _ci_lint_clippy_commands() -> list[str]:
+    """The cargo clippy steps of ci.yml's lint job, failing closed when the lint
+    job or a clippy step can be skipped or a step body cannot be read as clippy
+    commands."""
+    lint_job = workflow_job(_CI_WORKFLOW, "lint")
+    assert "if" not in lint_job and "continue-on-error" not in lint_job, (
+        "ci.yml:lint job must fail closed; a job condition could skip every "
+        "clippy lane and continue-on-error could hide their failures"
+    )
+    commands: list[str] = []
+    for step in job_steps(lint_job, context="ci.yml:lint"):
+        name = step.get("name")
+        named_clippy = isinstance(name, str) and "clippy" in name.lower()
+        run = step.get("run")
+        if not isinstance(run, str):
+            assert not named_clippy, (
+                f"ci.yml:lint: clippy step {name!r} has no string 'run' body"
+            )
+            continue
+        lines = [
+            line.strip()
+            for line in uncommented_lines(run).splitlines()
+            if line.strip()
+        ]
+        if not named_clippy and not any(
+            line.split()[:2] == ["cargo", "clippy"] for line in lines
+        ):
+            continue
+        assert "if" not in step and "continue-on-error" not in step, (
+            "ci.yml:lint: cargo clippy step must fail closed; a condition could skip "
+            "the lane and continue-on-error could hide its failure"
+        )
+        assert lines, f"ci.yml:lint: clippy step {name!r} runs no commands"
+        commands.extend(
+            _parse_clippy_command(line, context="ci.yml:lint") for line in lines
+        )
+    assert commands, "ci.yml:lint runs no cargo clippy commands"
+    return commands
+
+
+def _make_lint_clippy_commands() -> list[str]:
+    """The cargo clippy lines `make lint` would run, from a dry run (nothing
+    executes, so this stays fast and touches nothing)."""
+    done = subprocess.run(
+        [shutil.which("make") or "make", "--no-print-directory", "-n", "lint"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    commands = [
+        _parse_clippy_command(line, context="make lint")
+        for line in done.stdout.splitlines()
+        if line.strip().split()[:2] == ["cargo", "clippy"]
+    ]
+    assert commands, "make lint runs no cargo clippy commands"
+    return commands
+
+
+def _assert_clippy_parity(local: list[str], ci: list[str], *, context: str) -> None:
+    """Both sides must run the same cargo clippy lanes in the same order: the
+    fuzz lane is deliberately last so fast core failures surface first."""
+    assert len(local) == len(ci), (
+        f"{context}: {len(local)} cargo clippy lanes vs {len(ci)} in ci.yml:lint"
+    )
+    for number, (local_command, ci_command) in enumerate(zip(local, ci, strict=True)):
+        assert local_command == ci_command, (
+            f"{context}: cargo clippy lane {number} runs {local_command!r}, "
+            f"ci.yml:lint runs {ci_command!r}"
+        )
+
+
+def test_make_lint_runs_the_ci_lint_job_clippy_lanes() -> None:
+    """`make lint` must run exactly the clippy lanes ci.yml's lint job runs, in
+    the same order and spelling, so neither gate can quietly drift."""
+    _assert_clippy_parity(
+        _make_lint_clippy_commands(),
+        _ci_lint_clippy_commands(),
+        context="make lint",
+    )
+
+
+@pytest.mark.parametrize("drift", ["missing", "reordered"])
+def test_clippy_parity_fails_when_a_ci_lane_drifts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
+) -> None:
+    """Dropping or reordering one clippy lane in the lint job must fail the
+    parity assertion, not quietly compare different gates as equal."""
+    workflow = tmp_path / "ci.yml"
+    shutil.copy2(_CI_WORKFLOW, workflow)
+    if drift == "missing":
+        _replace_once(
+            workflow,
+            "      - name: Cargo clippy (standalone fold)\n"
+            "        # The standalone folding surface: the complete folding API with only\n"
+            "        # unicode-normalization (never the redaction crates or the lean graph).\n"
+            "        run: cargo clippy --locked --all-targets --no-default-features "
+            "--features fold -- -D warnings\n"
+            "\n",
+            "",
+        )
+        expected = "cargo clippy lanes"
+    else:
+        first = (
+            "run: cargo clippy --locked --all-targets -- -D warnings"
+        )
+        second = (
+            "run: cargo clippy --locked --all-targets --no-default-features "
+            "--features full,python -- -D warnings"
+        )
+        _replace_once(workflow, first, "run: __reordered_clippy_lane__")
+        _replace_once(workflow, second, first)
+        _replace_once(workflow, "run: __reordered_clippy_lane__", second)
+        expected = "cargo clippy lane"
+    monkeypatch.setattr(f"{__name__}._CI_WORKFLOW", workflow)
+
+    with pytest.raises(AssertionError, match=expected):
+        _assert_clippy_parity(
+            _make_lint_clippy_commands(),
+            _ci_lint_clippy_commands(),
+            context="drifted make lint",
+        )
+
+
 def test_make_wasm_test_matches_the_ci_lane() -> None:
     """The documented local entry point cannot silently lose a CI gate."""
     done = subprocess.run(
