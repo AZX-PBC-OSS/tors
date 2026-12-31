@@ -1392,20 +1392,38 @@ def _heartbeat_message() -> bytes:
     return MsgBuilder().string(0x0037, "Heartbeat").binary(0x1013, HTML_PARAGRAPH * 160_000).build()
 
 
+# The walk's cost is per directory entry, and every variable-length property
+# is one value stream. At the 2,048 recipient and 2,048 attachment caps the
+# message already holds 18,435 directory entries; seven extra properties on
+# each object add 28,672, keeping the directory under the 50,000-entry cap.
+_DENSE_EXTRA_PROPERTY_COUNT = 7
+
+
+def _add_dense_metadata_properties(table: MsgBuilder) -> None:
+    """PidTag ids the structure walk never selects: each still adds a metadata
+    value stream the directory index must enumerate."""
+    for offset in range(_DENSE_EXTRA_PROPERTY_COUNT):
+        table.string8(0x5F00 + offset, b"x")
+
+
 def _dense_structure_message() -> bytes:
     """2,048 recipients and 2,048 attachments — both structure lanes' caps —
-    with long metadata values: the metadata walk holds the GIL long enough
-    for the heartbeat to judge it."""
+    each carrying extra metadata value streams (47,107 directory entries):
+    the metadata walk runs at roughly twice the 33 ms ping-ratio floor on fast
+    runners, so a 10 ms heartbeat clears the 30% ratio budget while a
+    GIL-held metadata pass still fails."""
     count = 2_048
     builder = MsgBuilder().declared_counts(count, count).string(0x0037, "Dense")
     for index in range(count):
         recipient = MsgBuilder.object()
         recipient.integer(0x0C15, 1).string(0x3001, f"Recipient {index} " + "x" * 200)
         recipient.string(0x39FE, f"recipient{index}@example.com")
+        _add_dense_metadata_properties(recipient)
         builder.recipient(index, recipient)
         attachment = MsgBuilder.object()
         attachment.integer(0x3705, 1).string(0x3707, f"file{index}.bin")
         attachment.string(0x370E, "application/octet-stream").binary(0x3701, b"x" * 32)
+        _add_dense_metadata_properties(attachment)
         builder.attachment(index, attachment)
     return builder.build()
 
@@ -1433,6 +1451,12 @@ def test_document_structure_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     from loop_harness import assert_loop_stays_responsive
 
     raw = _dense_structure_message()
+    # Pin the fixture's parsed shape outside the timed op so a silent
+    # truncation cannot shrink the walk while keeping the cell green.
+    message = document_structure(data=raw).payload
+    assert len(message.to) + len(message.cc) + len(message.bcc) == 2_048
+    assert len(message.attachments) == 2_048
+    assert message.unreadable_parts == []
 
     def op() -> None:
         document_structure(data=raw)
