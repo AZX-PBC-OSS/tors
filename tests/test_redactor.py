@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import ast
 import functools
-import hashlib
 import inspect
 import json
 import re
@@ -37,6 +36,25 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import tors
+from redactor_support import (
+    _FOLD_MODES,
+    _PRESERVED_PREFIX_SEMICOLON_LED_CASES,
+    _PRESERVED_PREFIX_SEMICOLON_LED_IDS,
+    _REDACTOR_PARITY_CASE_KEYS,
+    _REDACTOR_PARITY_FOLDED_DEPENDENT_KEYS,
+    _REDACTOR_PARITY_REFUSAL_KEYS,
+    _REDACTOR_PARITY_TOP_LEVEL_KEYS,
+    DEFAULT_SALT,
+    ESCAPED_JSON,
+    REDACTOR_RULE_PARITY,
+    WFA_KEYS,
+    _expect_report_refusals,
+    _expect_round_refusal,
+    _redactor_parity_options,
+    _rewrite,
+    digest,
+    warden_redactor,
+)
 from scrub_support import (
     API_KEY_HEADER_NAMES,
     AUTH_HEADER_NAMES,
@@ -48,17 +66,6 @@ from scrub_support import (
     assert_span_splice,
     one_round_redactor,
 )
-
-DEFAULT_SALT = "tors/compiled_redactor/v1"
-ESCAPED_JSON = json.dumps(json.dumps({"password": "secret"}))[1:-1]
-# The medical-record-number value class: alnum plus the dash.
-MRN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-"
-
-
-def digest(salt: str, matched: str) -> str:
-    """The engine's token digest: 12 lowercase hex of sha256(salt + match)."""
-    return hashlib.sha256((salt + matched).encode()).hexdigest()[:12]
-
 
 # --- the direct mapping schema: kinds --------------------------------------
 
@@ -1833,30 +1840,6 @@ def test_a_strict_auth_allowlist_judges_and_counts_each_list_element(spec: str) 
 
     with pytest.raises(ValueError, match="max_spans"):
         tors.CompiledRedactor([rule], max_spans=1).scrub(text)
-
-
-_PRESERVED_PREFIX_SEMICOLON_LED_CASES = [
-    (
-        "log:api_key_headers",
-        "x-api-key: *** ;public-a, secret-b",
-        ";public-",
-    ),
-    (
-        "log:auth_headers_strict",
-        "Authorization: *** ;public-a, secret-b",
-        ";public-",
-    ),
-    (
-        "log:api_key_headers",
-        "x-api-key: ***;public-a, secret-b",
-        "public-",
-    ),
-]
-_PRESERVED_PREFIX_SEMICOLON_LED_IDS = [
-    "preserved-prefix-semicolon-led-api-key",
-    "preserved-prefix-semicolon-led-auth-value",
-    "preserved-prefix-glued-semicolon-led-api-key",
-]
 
 
 @pytest.mark.parametrize(
@@ -6071,11 +6054,6 @@ def test_stage_outside_the_range_is_refused() -> None:
 # --- bounded multi-round convergence ---------------------------------------
 
 
-def _rewrite(name: str, stage: int, source: str, replacement: str) -> dict[str, object]:
-    """A literal rule at ``stage`` that rewrites ``source`` to ``replacement``."""
-    return tors.Rule.literals(name, [source], stage=stage, replace=replacement)
-
-
 def _two_link_cascade() -> list[dict[str, object]]:
     """Stage 1 turns ``G`` into ``XY`` and stage 0 expands ``XY``, so no
     single pass can see both links of the chain."""
@@ -6089,23 +6067,6 @@ def _three_link_cascade() -> list[dict[str, object]]:
         _rewrite("second", 1, "bbb", "aaa"),
         _rewrite("first", 0, "aaa", "***"),
     ]
-
-
-def _expect_round_refusal(call: Callable[[], object]) -> None:
-    with pytest.raises(ValueError) as refused:
-        call()
-    assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
-
-
-def _expect_report_refusals(redactor: tors.CompiledRedactor, text: str) -> None:
-    """The report and resolved-span answers that must refuse a non-converged
-    scan, whatever the overflow policy says."""
-    for call in (
-        lambda: redactor.scrub_report(text),
-        lambda: redactor.find_spans(text),
-        lambda: redactor.find_spans_folded(text, mode="ascii_printable"),
-    ):
-        _expect_round_refusal(call)
 
 
 def test_max_rounds_is_validated_at_compile_time() -> None:
@@ -7303,19 +7264,6 @@ def test_folded_scan_is_monotonic_when_folding_drops_token_boundaries() -> None:
     assert sk_redactor.scrub(combined) == "x\t*** sk-\tabc12345"
     assert sk_redactor.scrub_folded(combined, mode="renderless") == "x\t*** ***"
 
-
-# Every fold mode `scrub_folded`/`contains_folded` accept. A token split by
-# an evasion is revealed only by the modes that drop or fold that scalar, so
-# the pair of answers is the mode's whole contract.
-_FOLD_MODES = (
-    "minimal",
-    "default_ignorable",
-    "renderless",
-    "ascii_printable",
-    "nfkc_invisible",
-    "nfkc_default_ignorable",
-    "nfkc_renderless",
-)
 
 # Whether the `sk-` + six-character-tail rule fires under each mode. The
 # modes that keep the evasive scalar split the token and miss it; the modes
@@ -9181,60 +9129,6 @@ def test_builder_sequence_copy_has_the_same_unbounded_batch_backstop() -> None:
 
 # --- allowlists, kv key-matching options, and the parity matrix ------------
 
-# The shared cross-surface parity matrix for rule allowlists (`kv` and
-# `builtin` rules), `kv` key-matching options, `literals` sets, namespace
-# preset builtins, and the wider scan expectations a combined pipeline
-# carries, plus their spec refusals. One portable document, consumed unchanged
-# by the Rust core tests, the WASM Rust tests, and the built package's JS
-# tests.
-REDACTOR_RULE_PARITY = json.loads(
-    (Path(__file__).parent / "redactor_rule_parity.json").read_text(encoding="utf-8")
-)
-
-# The redactor-level options a parity case may carry. Every surface reads the
-# same spec keys, so a case that configures one exercises it everywhere.
-_REDACTOR_PARITY_OPTIONS = (
-    "max_rounds",
-    "max_spans",
-    "max_input_chars",
-    "on_limit_exceeded",
-    "overflow_replacement",
-    "default_replace",
-)
-
-_REDACTOR_PARITY_TOP_LEVEL_KEYS = frozenset({"comment", "cases", "refusals"})
-
-_REDACTOR_PARITY_CASE_KEYS = frozenset(
-    {
-        "name",
-        "rules",
-        "text",
-        *_REDACTOR_PARITY_OPTIONS,
-        "fold_mode",
-        "scrub",
-        "contains",
-        "spans",
-        "span_slices",
-        "labels",
-        "report_counts",
-        "scrub_folded",
-        "contains_folded",
-        "spans_folded",
-        "spans_folded_slices",
-        "labels_folded",
-        "runtime_error",
-        "report_error",
-    }
-)
-
-_REDACTOR_PARITY_REFUSAL_KEYS = frozenset(
-    {"name", "rules", "refusal_code", *_REDACTOR_PARITY_OPTIONS}
-)
-
-_REDACTOR_PARITY_FOLDED_DEPENDENT_KEYS = frozenset(
-    {"contains_folded", "spans_folded", "labels_folded"}
-)
-
 
 def _validate_redactor_parity_matrix(matrix: dict[str, Any]) -> None:
     top_keys = set(matrix.keys())
@@ -9337,10 +9231,6 @@ def test_cross_surface_parity_matrix_schema_is_strict() -> None:
                 "refusals": [],
             }
         )
-
-
-def _redactor_parity_options(case: dict) -> dict:
-    return {key: case[key] for key in _REDACTOR_PARITY_OPTIONS if key in case}
 
 
 def _assert_parity_scan_refusal(
@@ -9907,23 +9797,6 @@ def test_allowlists_are_charged_before_deduplication() -> None:
 
 
 # --- the key matcher -------------------------------------------------------
-
-WFA_KEYS = [
-    "authorization",
-    "cookie",
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "credential",
-    "credentials",
-    "session",
-    "api.key",
-    "api-key",
-    "api_key",
-    "apikey",
-    "email",
-]
 
 
 def test_key_matcher_matches_the_wfa_segment_contract() -> None:
@@ -10614,105 +10487,6 @@ def taskq_redactor() -> tors.CompiledRedactor:
                 sep_chars=" \t",
                 max_sep_bytes=4,
                 validator="has_digit",
-            ),
-        ]
-    )
-
-
-def warden_redactor() -> tors.CompiledRedactor:
-    """Warden: `_FS_PATH_RE` with its prefix allowlist, staged after
-    `log:uri_userinfo`, plus the supplemental query/libpq KV and the nine
-    compliance detectors."""
-    return tors.CompiledRedactor(
-        [
-            tors.Rule.builtin("userinfo", "log:uri_userinfo", stage=0),
-            tors.Rule.segment(
-                "fs_path",
-                [tors.Seg.literal("/"), tors.Seg.delimited("/", "path_seg")],
-                left_boundary={"exclude": {"chars": ":/0123456789"}},
-                right_boundary="none",
-                allow_prefixes=["/v1/", "/admin/", "/api/"],
-                replace="[removed]",
-                stage=1,
-            ),
-            tors.Rule.kv("query_creds", ["api-key", "password", "client_secret", "sharedaccesskey"],
-                         anchors=["query"]),
-            tors.Rule.kv(
-                "conninfo_creds",
-                ["pwd", "password"],
-                anchors=["conninfo"],
-                allow_spaces=True,
-                quote_modes=["libpq_single", "double"],
-            ),
-            tors.Rule.context(
-                "mrn",
-                ["mrn", "medical record no"],
-                [tors.Seg.run({"chars": MRN_CHARS}, min=6, max=10)],
-            ),
-            tors.Rule.context(
-                "npi",
-                ["npi"],
-                [tors.Seg.digits(10, 10)],
-                validator="us_npi_luhn",
-            ),
-            tors.Rule.context(
-                "bank_routing",
-                ["routing number"],
-                [tors.Seg.digits(9, 9)],
-                validator="us_aba_routing",
-            ),
-            tors.Rule.context(
-                "passport",
-                ["passport", "passport no"],
-                [tors.Seg.run("upper_alnum", min=6, max=9)],
-            ),
-            tors.Rule.context(
-                "driver_license",
-                ["driver's license", "drivers license"],
-                [tors.Seg.run("upper_alnum", min=6, max=10)],
-            ),
-            tors.Rule.context(
-                "date_of_birth",
-                ["dob", "date of birth"],
-                [tors.Seg.run({"chars": "0123456789/-"}, min=8, max=10)],
-                validator="calendar_date",
-            ),
-            tors.Rule.segment(
-                "diagnosis_code",
-                [
-                    tors.Seg.run({"chars": "ABCDEFGHIJKLMNOPQRSTVWXYZ"}, min=1, max=1),
-                    tors.Seg.run("digits", min=2, max=2, maximal=False),
-                    tors.Seg.literal("."),
-                    tors.Seg.run("upper_alnum", min=1, max=4),
-                ],
-            ),
-            tors.Rule.segment(
-                "street_address",
-                [
-                    tors.Seg.run("digits", min=1, max=6),
-                    tors.Seg.literal(" "),
-                    tors.Seg.repeat(
-                        tors.Seg.run({"chars": "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                              "abcdefghijklmnopqrstuvwxyz."}, min=1),
-                        min=1,
-                        max=4,
-                        sep=" ",
-                    ),
-                ],
-            ),
-            tors.Rule.segment(
-                "coordinates",
-                [
-                    # Bounded: a `geo_coordinates` capture may not be both
-                    # unbounded and comma-bearing (the quadratic shape
-                    # compile refuses); coordinate text is short.
-                    tors.Seg.run({"chars": "-0123456789."}, min=1, max=24),
-                    tors.Seg.literal(", "),
-                    tors.Seg.run({"chars": "-0123456789."}, min=1, max=24),
-                ],
-                left_boundary="word",
-                right_boundary="word",
-                validator="geo_coordinates",
             ),
         ]
     )

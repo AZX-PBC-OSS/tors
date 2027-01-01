@@ -183,6 +183,7 @@ known-first-party = [
     "documents",
     "docs_examples",
     "loop_harness",
+    "redactor_support",
     "scrub_support",
     "workflow_yaml",
     "truncate_corpus",

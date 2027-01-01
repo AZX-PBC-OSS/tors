@@ -206,10 +206,32 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from scrub_support import (
-    assert_fixed_point,
+    API_KEY,
+    AUTH,
+    AUTH_EXTENDED,
+    AUTH_STRICT,
+    AWS_TOKEN,
+    BARE_BEARER,
+    BARE_BEARER_STRICT,
+    COOKIE,
+    EXTENDED_RULE_NAMES,
+    JWT,
+    JWT_TOKEN,
+    LIBPQ,
+    OAUTH,
+    PG,
+    PRESIGNED,
+    SECRET_TOKENS,
+    SLACK_TOKEN,
+    URI_QUERY,
+    URI_QUERY_BARE,
+    URI_USER,
+    URI_USER_FULL,
+    URI_USER_PASSWORDLESS,
     assert_one_round_stable,
     one_round_redactor,
 )
+from scrub_support import assert_anchor_fixed_point as _assert_anchor_fixed_point
 from tors import (
     AUTH_HEADER_SCHEMES,
     LOG_RULES_ALL,
@@ -219,61 +241,7 @@ from tors import (
     scrub_log_text,
 )
 
-# The extended credential-key set's names (the uri_query_creds_extended
-# rule), one spelling for the per-name vectors and the completeness lanes
-# below (src/scrub_impl.rs carries the sources and the judicious cuts;
-# the evidenced `_token` trio — access_token, refresh_token, oauth_token —
-# and the cloud, webhook, OAuth, and signing credential names joined the
-# set in the closed-set widenings).
-EXTENDED_RULE_NAMES = (
-    "sig",
-    "api_key",
-    "apikey",
-    "key",
-    "access_key",
-    "access_token",
-    "refresh_token",
-    "oauth_token",
-    "sas_token",
-    "token",
-    "secret",
-    "passkey",
-    "auth",
-    "pw",
-    "aws_session_token",
-    "secret_access_key",
-    "client_assertion",
-    "signing_secret",
-    "webhook_secret",
-    "client_secret",
-    "session_token",
-    "bearer_token",
-    "private_key",
-    "account_key",
-    "secret_key",
-    "shared_key",
-    "auth_token",
-)
-
-PG = ["pg_detail_lines"]
-URI_USER = ["uri_userinfo"]
-URI_USER_FULL = ["uri_userinfo_full"]
-URI_USER_PASSWORDLESS = ["uri_userinfo_passwordless"]
-URI_QUERY = ["uri_query_creds"]
-URI_QUERY_BARE = ["uri_query_creds_bare"]
-LIBPQ = ["libpq_conninfo_creds"]
-AUTH = ["auth_headers"]
-AUTH_EXTENDED = ["auth_headers_extended"]
-AUTH_STRICT = ["auth_headers_strict"]
 _STRICT_ONE_SHOT = CompiledRedactor([Rule.builtin("strict", "log:auth_headers_strict")])
-BARE_BEARER = ["bare_bearer"]
-BARE_BEARER_STRICT = ["bare_bearer_strict"]
-API_KEY = ["api_key_headers"]
-COOKIE = ["cookie_headers"]
-OAUTH = ["oauth_tokens"]
-JWT = ["jwt_tokens"]
-PRESIGNED = ["presigned_url_sigs"]
-SECRET_TOKENS = ["secret_tokens"]
 
 # Owner-valid anchor families whose owning lane must be selected alongside a
 # non-strict auth lane for the anchor to survive.
@@ -314,41 +282,10 @@ _OAUTH_KEY_SPELLINGS = (
 )
 _MID_VALUE_PEM = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----"
 
-
-def _assert_anchor_fixed_point(
-    text: str,
-    rules: collections.abc.Sequence[str],
-    expected: str,
-    *,
-    anchor: str | None = None,
-    secrets: collections.abc.Sequence[str] = (),
-) -> str:
-    """Assert exact masking, model-free secret absence, anchor preservation,
-    and two-call idempotency of the public call; return the scrubbed output."""
-    if len(rules) == 1:
-        out = assert_one_round_stable(text, rules[0], expected=expected)
-    else:
-        out = assert_fixed_point(text, rules, expected)
-    if anchor is not None:
-        assert anchor in out, (text, rules, anchor)
-    for secret in secrets:
-        assert secret not in out, (text, rules, secret)
-    return out
-
-# A JWT the shape the segment grammar states: three base64url segments,
-# each opened by the base64url spelling of `{"`.
-JWT_TOKEN = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
-    ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
-    ".dozjgNryP4J3jVmNHc0FKW3YtV9"
-)
-
 # The composed correlation tokens `scrub_secrets` emits (`<head>~<12 lowercase
 # hex>`), taken from the shapes the docs pin. A composed value is already the
 # redacted form, so every value-masking rule must leave it alone.
-AWS_TOKEN = "AKIA~d46f248e6407"
 BEARER_TOKEN = "Bearer~72035ff4e252"
-SLACK_TOKEN = "xoxb~10708077e3b8"
 
 
 class TestPgDetailLines:
