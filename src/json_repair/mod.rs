@@ -716,11 +716,15 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
             Some(rep) => {
                 let root = rep.root_handle();
                 let root = root.as_ref();
-                // The date pre-pass runs before the validity shortcut: the
-                // format keyword is never asserted, so date strings would
-                // otherwise shortcut past normalization as "already valid".
-                // It is a no-op for schemas without date formats (one cheap
-                // flag check) and for values with nothing to normalize.
+                // The date pre-pass runs before the validity shortcut:
+                // where validation leaves `format` annotation-only
+                // (2019-09/2020-12 and draft-less schemas), date strings
+                // would otherwise shortcut past normalization as "already
+                // valid"; under Draft 4/6/7 the pre-pass normalizes
+                // accepted forms before validation asserts the format. It
+                // is a no-op for schemas without normalizable formats
+                // (date, date-time, time, uuid: one cheap flag check) and
+                // for values with nothing to normalize.
                 let mut loaded = loaded;
                 if rep.has_formats() {
                     rep.prenormalize_dates(&mut loaded, root, "$", 0);

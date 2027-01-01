@@ -44,8 +44,13 @@
 //!   `exclusiveMaximum`/`multipleOf` — carrying such an integer refuses
 //!   the schema outright with the position's JSON pointer, the fail-closed
 //!   gate in `schema_bigint_refusal`, since the lossy compile of a
-//!   constraint silently accepts neighboring values); `format` is never
-//!   asserted (upstream passes no `format_checker` either: parity).
+//!   constraint silently accepts neighboring values); `format` is asserted
+//!   by default for explicitly declared Draft 4/6/7 schemas (only formats
+//!   the crate recognizes for that draft; unknown names are ignored, and the
+//!   crate's `idna` feature is off, so the `idn-*` formats are unknown
+//!   here), and annotation-only for 2019-09/2020-12 and draft-less
+//!   schemas (where it matches upstream, which passes no `format_checker`
+//!   and never asserts it).
 //! - **Top-level scalars and the sentinel operand**: the repair parser's
 //!   grammar skips top-level digits outside containers (and unwinds a
 //!   scalar whose inline repair failed), so when the fast path's value
@@ -1164,9 +1169,11 @@ pub(crate) struct SchemaRepairer {
     synthesized_validators: RefCell<HashMap<usize, Option<Arc<jsonschema::Validator>>>>,
     /// Whether the schema tree declares any normalizable `format`
     /// (date/date-time/time/uuid, computed once): only then does the fast
-    /// path pay for the format pre-pass (formats are never asserted by
-    /// validation, so these strings would otherwise shortcut past the
-    /// normalization hooks as "already valid").
+    /// path pay for the format pre-pass. Validation leaves `format`
+    /// annotation-only under 2019-09/2020-12 and draft-less schemas, so
+    /// these strings would otherwise shortcut past the normalization hooks
+    /// as "already valid"; under Draft 4/6/7 the pre-pass normalizes them
+    /// before validation asserts the formats the crate recognizes there.
     has_formats: bool,
     /// The deadline clock, armed by `repair()`: the schema alignment phases —
     /// key ladder, union retries, coercion, fill-missing, validation — run
@@ -1397,11 +1404,14 @@ impl SchemaRepairer {
     }
 
     /// Date pre-pass for the strict fast path: walk the parsed value
-    /// alongside the schema and normalize date strings in place. The
-    /// format keyword is never asserted by validation, so without this
-    /// pass every date string would shortcut past the normalization hook
-    /// as "already valid". Only string+format nodes move; everything else
-    /// passes through untouched (and unrecorded when recording is off).
+    /// alongside the schema and normalize date strings in place. Where
+    /// validation leaves the format keyword annotation-only (2019-09,
+    /// 2020-12, and draft-less schemas), without this pass every date
+    /// string would shortcut past the normalization hook as "already
+    /// valid"; under Draft 4/6/7 validation asserts the formats the crate
+    /// recognizes there, so the pass normalizes accepted forms ahead of that
+    /// check. Only string+format nodes move; everything else passes
+    /// through untouched (and unrecorded when recording is off).
     pub(crate) fn prenormalize_dates(
         &self,
         value: &mut Value,
@@ -1412,8 +1422,9 @@ impl SchemaRepairer {
         if depth > MAX_SCHEMA_DEPTH {
             return;
         }
-        // Normalization is advisory (an un-normalized date string stays
-        // valid), so like suggest_scan/normalize_keys the deadline only
+        // Normalization is advisory: an un-normalized date string is left
+        // for validation (and stays valid where `format` is annotation-only),
+        // so like suggest_scan/normalize_keys the deadline only
         // stops the walk early: sample per call so the array/scalar
         // recursions (a per-item jiff parse otherwise) cannot sweep a
         // huge document past an expired budget. (Mutation note: removing
@@ -1463,8 +1474,8 @@ impl SchemaRepairer {
                             // under enum ["March 5, 2024"]; "13/05/2024"
                             // under ^[0-9]{2}/[0-9]{2}/[0-9]{4}$). The
                             // probe is the node's own constraints on the
-                            // PROPOSED spelling (validation never asserts
-                            // the format keyword itself), so a
+                            // PROPOSED spelling (including `format` where
+                            // the effective draft asserts it), so a
                             // canonicalizing rewrite that LANDS in an
                             // enum still fires (enum ["2024-03-05"]
                             // accepts the normalized spelling it names).
@@ -4338,9 +4349,9 @@ fn schema_nesting(value: &Value, depth: usize) -> usize {
     }
 }
 
-/// Whether the schema tree declares any `format: date`/`date-time`
-/// (depth-capped): the fast path only pays for the date pre-pass when one
-/// of these exists.
+/// Whether the schema tree declares any normalizable `format`
+/// (date/date-time/time/uuid, depth-capped): the fast path only pays for
+/// the date pre-pass when one of these exists.
 fn schema_has_formats(schema: &Value, depth: usize) -> bool {
     if depth > MAX_SCHEMA_DEPTH {
         return false;

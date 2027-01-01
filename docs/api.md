@@ -7433,8 +7433,14 @@ differential suite pins everything else to json-repair==0.64.2:
   are untouched); non-finite numbers under a schema raise `ValueError`
   where Python tolerates `NaN`; union branches are validated wrapped so
   `#/...` refs keep root scope (a pathological subschema-local `$defs`
-  shadowing root `$defs` diverges). `format` is unasserted on both sides:
-  upstream passes no `format_checker`, and tors matches it.
+  shadowing root `$defs` diverges); `format` is asserted under an
+  explicitly declared Draft 4, 6, or 7 `$schema` (only formats the
+  validator recognizes for that draft; unknown names are ignored, and
+  tors builds with the crate's `idna` feature off, so
+  `idn-email`/`idn-hostname` are unknown here), while 2019-09, 2020-12,
+  and draft-less schemas annotate it only: upstream passes no
+  `format_checker` and never asserts `format`, so the Draft 4/6/7
+  assertion is a divergence.
 - **Deep nesting**: `ValueError("Input nesting exceeds the supported parser
   recursion depth.")` at 200 nested containers, where upstream raises an
   uncaught `RecursionError` at roughly its own recursion limit: the same
@@ -7610,16 +7616,26 @@ date-times come out `YYYY-MM-DDTHH:MM:SS[.frac]` (seconds always
 emitted, the fractional part trimmed to its shortest exact form), and an
 input that carried an offset (Z or ±HH:MM/±HHMM) normalizes to its UTC
 instant with a `Z` rendering (`2024-03-15T14:30:00+0530` →
-`2024-03-15T09:00:00Z`); a missing offset stays missing. `format: "time"`
-gains seconds (`14:30` → `14:30:00`); `format: "uuid"` canonicalizes to
-lowercase when the shape is a UUID (non-UUID strings pass through for
-validation to judge). Numeric `X/Y/YYYY` (or `YYYY/X/Y`) forms coerce only
+`2024-03-15T09:00:00Z`). An input without an offset yields the offset-less
+form (`2024-03-15T14:30:00`), and `format: "time"` gains seconds (`14:30`
+→ `14:30:00`), but those offset-less results are returned only where
+`format` is annotation-only: under an explicitly declared Draft 4, 6, or 7
+`$schema`, asserted `time` and `date-time` require an offset, so `14:30`,
+`14:30:00`, and offset-less `2024-03-15T14:30:00` are rejected, while
+2019-09, 2020-12, and draft-less schemas annotate `format` only and return
+the normalized offset-less forms. `format: "uuid"` canonicalizes to
+lowercase when the shape is a UUID (non-UUID strings pass through
+unchanged). Numeric `X/Y/YYYY` (or `YYYY/X/Y`) forms coerce only
 when a component over 12 disambiguates month from day; when both
 candidates are 12 or under (`03/04/2024`) the date is ambiguous and gets a
 `suggest` diagnostic instead of a guess. Invalid calendar dates
-(month lengths, leap years) are left for validation. `format` is not
-otherwise enforced: upstream passes no `format_checker`, and tors matches
-it; this normalization is the one place `format` is consulted at all.
+(month lengths, leap years) are left for validation: under an explicitly
+declared Draft 4, 6, or 7 `$schema` the validator asserts `format` too, so
+an ambiguous or invalid date left unchanged is rejected there, while a
+2019-09/2020-12 or draft-less schema annotates `format` only and accepts
+it. The normalization pre-pass runs under every draft, but offset-less
+`time` and `date-time` results are returned only where `format` is
+annotation-only.
 
 **Numeric coercion ladder and `locale`.** String values under an
 `integer`/`number` property climb a four-tier ladder: (1) the whole
