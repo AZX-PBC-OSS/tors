@@ -95,9 +95,11 @@ check_lean() {
     src/scrub_impl.rs
     src/scrub_impl/anchors.rs
     src/scrub_impl/auth_frames.rs
+    src/scrub_impl/auth_legacy.rs
     src/scrub_impl/auth_params.rs
     src/scrub_impl/auth_tail.rs
     src/scrub_impl/auth_unknown.rs
+    src/scrub_impl/bearer.rs
     src/scrub_impl/framing.rs
     src/scrub_impl/jwt.rs
     src/scrub_impl/lexical.rs

@@ -5,6 +5,7 @@ use memchr::memchr2_iter;
 use crate::pii_impl::starts_with_re_ci;
 
 use super::anchors::{anchor_prefix_end, classify_anchor_at};
+use super::auth_legacy::{header_scheme_value, legacy_quoted_fail_closed_end};
 use super::auth_tail::is_auth_value_tail_boundary;
 use super::auth_unknown::{
     checked_auth_span, unknown_scheme_credential_proof, unknown_scheme_start_stateless,
@@ -27,10 +28,7 @@ use super::scan_state::{
 use super::serialized_headers::{
     ArrayEncoding, serialized_array_key_before, serialized_array_key_with_arity_before,
 };
-use super::{
-    AdjacentWrapperOwnership, adjacent_wrapper_ownership, cookie_enclosing_encoded_frame,
-    header_scheme_value, legacy_quoted_fail_closed_end,
-};
+use super::{AdjacentWrapperOwnership, adjacent_wrapper_ownership, cookie_enclosing_encoded_frame};
 
 /// The left-boundary rule a header spelling keeps.
 #[derive(Clone, Copy, PartialEq, Eq)]
