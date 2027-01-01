@@ -124,6 +124,10 @@ check_lean() {
     src/redactor_impl.rs
     src/redactor_impl/compile.rs
     src/redactor_impl/engine.rs
+    src/redactor_impl/folded_map.rs
+    src/redactor_impl/report.rs
+    src/redactor_impl/resolve.rs
+    src/redactor_impl/round_state.rs
     src/redactor_impl/rules.rs
     src/redactor_impl/schema.rs
     src/redactor_impl/segments.rs
