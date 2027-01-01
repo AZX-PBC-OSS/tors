@@ -1,10 +1,12 @@
 """Shared published vocabulary and assertion helpers for the scrub test suites.
 
-The vocabulary constants are the published credential spellings, ordered
-lexicographically so they never encode a scanner's internal regex alternation
-order. The helpers assert observable contracts through the public ``tors``
-surface and keep single-lane or preset one-shot checks distinct from
-multi-rule selections.
+The vocabulary constants are the published credential spellings. Every
+constant except ``EXTENDED_RULE_NAMES`` is ordered lexicographically so it
+never encodes a scanner's internal regex alternation order;
+``EXTENDED_RULE_NAMES`` preserves its published grouping and order. The
+helpers assert observable contracts through the public ``tors`` surface and
+keep single-lane or preset one-shot checks distinct from multi-rule
+selections.
 """
 
 from __future__ import annotations

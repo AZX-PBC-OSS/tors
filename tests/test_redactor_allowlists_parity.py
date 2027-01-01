@@ -1,23 +1,19 @@
-"""The cross-surface parity matrix, allowlists, and kv key-matching options.
+"""Rule-level parity matrix, allowlists, and kv key-matching options.
 
-Pinned by observable output: strict schema validation of the parity matrix,
-the TaskQ/Warden/Cennan/WFA matrix that the compiled rules must satisfy and
-refuse, non-vacuous one-round parity coverage for every log lane and preset,
-the published scrub-support vocabulary, allowlist options on every rule
-builder, a builtin rule exempting its own matches, ASCII-case-only
-allowlist folding, explicit-null refusals, kv key-matching options agreeing
-with the key matcher, separator equivalence, fold-equivalent unicode
-substring keys, the direct option-builder mapping, and allowlists charged
-before deduplication.
+Pinned by observable output: strict schema validation of the rule parity
+matrix in ``tests/redactor_rule_parity.json``, the matrix cases and refusals
+that compiled rules must match across the public scrub and folded surfaces,
+non-vacuous one-round parity coverage for every log lane and preset, the
+published scrub-support vocabulary and its assertion helpers, allowlist
+options on every rule builder, a builtin rule exempting its own matches,
+ASCII-case-only allowlist folding, explicit-null refusals, kv key-matching
+options agreeing with the key matcher, separator equivalence, fold-equivalent
+unicode substring keys, the direct option-builder mapping, and allowlists
+charged before deduplication.
 
-Parity with the four consumer oracles this engine exists to replace (TaskQ,
-Warden, Cennan, WFA) is transcribed from their Python ``re`` chains into
-the engine's vocabulary with no ``re`` anywhere: each golden is the
-consumer's own documented input/output shape. The fail-closed properties
-get their own cells: an allowlisted or validator-rejected high-priority
-candidate can never suppress a secret it overlaps, a partial overlap
-merges into a union that leaves no fragment in clear, and a token
-replacement digests the whole union.
+Consumer golden oracles live in ``tests/test_redactor_goldens.py``, and the
+fail-closed overlap invariants live in
+``tests/test_redactor_overlap_invariants.py``.
 """
 
 from __future__ import annotations

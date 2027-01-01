@@ -1,3 +1,9 @@
+//! Folded-redactor unit tests: folded detection and splicing, the folded
+//! fire predicate and containment, folded validator and allowlist behaviour,
+//! and multi-stage fold semantics. The scan-level folded tests live in the
+//! sibling `folded_tests` module at the `redactor_impl` root, wired under
+//! `#[cfg(test)]` with its NFKC cases gated by the `fold` feature.
+
 use super::*;
 
 // --- folded detection ---------------------------------------------------
