@@ -4,9 +4,14 @@
 use crate::char_class_impl::is_python_space;
 
 use super::auth_frames::{
-    HeaderBoundary, is_non_anchor_logfmt_field_at, known_scheme_separator,
-    legacy_auth_header_frame, legacy_header_scheme_frame, legacy_header_scheme_frame_end,
+    HeaderBoundary, is_non_anchor_logfmt_field_at, legacy_auth_header_frame,
+    legacy_header_scheme_frame, legacy_header_scheme_frame_end,
 };
+use super::auth_params::is_anchor_separator_at;
+use super::auth_tail::{
+    handoff_punctuation_tail, is_complete_following_quoted_key, is_strict_outer_quote_closer,
+};
+use super::auth_unknown::known_scheme_separator;
 use super::framing::{is_strict_nonempty_eq_field_at, strict_field_name_and_after};
 use super::lexical::{
     QuoteFrame, is_ascii_word_byte, is_cookie_name_byte, is_strict_value_boundary, quote_frame_at,
@@ -24,10 +29,9 @@ use super::scan_state::{
 };
 use super::{
     OAuthChainMode, auth_bare_query_value_end, auth_value_frame_at, cookie_value_end,
-    glued_adjacent_wrapper_opener, handoff_punctuation_tail, is_anchor_separator_at,
-    is_complete_following_quoted_key, is_strict_outer_quote_closer, is_strict_record_tail,
-    oauth_value_span, reclassify_glued_empty_wrapper_frame, redacted_auth_value_final_end,
-    strict_auth_value, strict_opaque_value, strict_preserved_prefix_end,
+    glued_adjacent_wrapper_opener, is_strict_record_tail, oauth_value_span,
+    reclassify_glued_empty_wrapper_frame, redacted_auth_value_final_end, strict_auth_value,
+    strict_opaque_value, strict_preserved_prefix_end,
 };
 
 /// Longest header/key name across [`AUTH_HEADER_NAMES`], [`COOKIE_HEADER_NAMES`],

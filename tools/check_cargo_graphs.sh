@@ -95,12 +95,16 @@ check_lean() {
     src/scrub_impl.rs
     src/scrub_impl/anchors.rs
     src/scrub_impl/auth_frames.rs
+    src/scrub_impl/auth_params.rs
+    src/scrub_impl/auth_tail.rs
+    src/scrub_impl/auth_unknown.rs
     src/scrub_impl/framing.rs
     src/scrub_impl/jwt.rs
     src/scrub_impl/lexical.rs
     src/scrub_impl/names.rs
     src/scrub_impl/pg_detail.rs
     src/scrub_impl/presigned.rs
+    src/scrub_impl/quote_frames.rs
     src/scrub_impl/rules.rs
     src/scrub_impl/scan_state.rs
     src/scrub_impl/serialized_headers.rs
