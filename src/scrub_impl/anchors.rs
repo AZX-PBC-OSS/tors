@@ -17,6 +17,7 @@ use super::auth_tail::{
     handoff_punctuation_tail, is_complete_following_quoted_key, is_strict_outer_quote_closer,
 };
 use super::auth_unknown::known_scheme_separator;
+use super::cookie::cookie_value_end;
 use super::framing::{is_strict_nonempty_eq_field_at, strict_field_name_and_after};
 use super::lexical::{
     QuoteFrame, is_ascii_word_byte, is_cookie_name_byte, is_strict_value_boundary, quote_frame_at,
@@ -26,6 +27,7 @@ use super::names::{
     header_left_boundary_ok, is_api_key_header_name, is_auth_header_name, is_cookie_header_name,
     is_oauth_key_name,
 };
+use super::oauth::{OAuthChainMode, oauth_value_span, redacted_auth_value_final_end};
 use super::rules::PreservedAnchors;
 use super::scan_state::{
     AnchorProbeMode, AnchorScanMemo, AuthValueFrame, BareFrameKind, CookieValueFrame,
@@ -33,7 +35,6 @@ use super::scan_state::{
     bare_cookie_context_key, bare_frame_kind_at,
 };
 use super::strict_tail::is_strict_record_tail;
-use super::{OAuthChainMode, cookie_value_end, oauth_value_span, redacted_auth_value_final_end};
 
 /// Longest header/key name across [`AUTH_HEADER_NAMES`], [`COOKIE_HEADER_NAMES`],
 /// [`API_KEY_HEADER_NAMES`], and [`OAUTH_KEY_NAMES`] (`proxy-authorization` /

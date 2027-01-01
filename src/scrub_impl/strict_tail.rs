@@ -34,7 +34,7 @@ use super::auth_unknown::{
     unknown_scheme_diagnostic_suffix_end, unknown_scheme_hspace_end,
     unknown_scheme_status_tail_probe, unknown_scheme_tail_has_live_token_proof,
 };
-use super::cookie_encoded_frame_content_end;
+use super::cookie::cookie_encoded_frame_content_end;
 use super::framing::wrapper_json_string_end_with_stride;
 use super::lexical::{
     QuoteFrame, is_ascii_word_byte, literal_whitespace_escape_end, quote_frame_at, skip_hspace,

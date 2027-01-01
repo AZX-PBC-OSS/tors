@@ -11,7 +11,7 @@ use super::auth_tail::is_auth_value_tail_boundary;
 use super::auth_unknown::{
     checked_auth_span, unknown_scheme_credential_proof, unknown_scheme_start_stateless,
 };
-use super::cookie_enclosing_encoded_frame;
+use super::cookie::cookie_enclosing_encoded_frame;
 use super::framing::is_strict_nonempty_eq_field_at;
 use super::lexical::{
     QuoteFrame, has_odd_preceding_backslashes, is_ascii_word_byte, is_auth_value_byte,

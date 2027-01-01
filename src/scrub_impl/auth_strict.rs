@@ -30,7 +30,7 @@ use super::auth_unknown::{
     auth_param_quote_frame, checked_auth_span, known_scheme_separator, leading_known_scheme_end,
     unknown_auth_scheme_credential_start,
 };
-use super::enclosing_wrapper_at;
+use super::cookie::enclosing_wrapper_at;
 use super::framing::{auth_frame_closer_at, starts_with_wrapper_delimiter};
 use super::lexical::{
     QuoteFrame, is_strict_value_boundary, quote_frame_at, raw_string_wrapper_quote_frame,

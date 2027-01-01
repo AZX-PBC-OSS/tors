@@ -94,17 +94,22 @@ check_lean() {
     src/secret_impl.rs
     src/scrub_impl.rs
     src/scrub_impl/anchors.rs
+    src/scrub_impl/api_key.rs
     src/scrub_impl/auth_frames.rs
+    src/scrub_impl/auth_lanes.rs
     src/scrub_impl/auth_legacy.rs
     src/scrub_impl/auth_params.rs
     src/scrub_impl/auth_strict.rs
     src/scrub_impl/auth_tail.rs
     src/scrub_impl/auth_unknown.rs
     src/scrub_impl/bearer.rs
+    src/scrub_impl/conninfo.rs
+    src/scrub_impl/cookie.rs
     src/scrub_impl/framing.rs
     src/scrub_impl/jwt.rs
     src/scrub_impl/lexical.rs
     src/scrub_impl/names.rs
+    src/scrub_impl/oauth.rs
     src/scrub_impl/pg_detail.rs
     src/scrub_impl/presigned.rs
     src/scrub_impl/quote_frames.rs

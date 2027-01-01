@@ -22,9 +22,33 @@
 //! arbitrary self-matching custom-replacement idempotence / caller replacement
 //! JSON-escaping.
 
-use super::framing::{is_serialized_array_ws_at, json_number_end, skip_serialized_array_ws};
+use crate::char_class_impl::is_python_space;
+use crate::pii_impl::starts_with_re_ci;
+use crate::secret_impl;
+
+use super::anchors::{anchor_prefix_end, is_pem_private_key_header_at};
+use super::auth_frames::encoded_deep_array_shape;
+use super::auth_unknown::{
+    opaque_auth_token, unknown_scheme_credential_proof, unknown_scheme_start_stateless,
+};
+use super::cookie::{
+    cookie_enclosing_plain_repr_before, cookie_enclosing_quote_before,
+    cookie_encoded_frame_content_end,
+};
+use super::framing::{
+    EvenQuoteSuffixMode, is_serialized_array_ws_at, json_escape_end, json_number_end,
+    skip_serialized_array_ws,
+};
+use super::lexical::{
+    except_correlation_tokens, is_ascii_word_byte, is_cookie_name_byte, is_strict_value_boundary,
+    skip_hspace, skip_hspace_back,
+};
+use super::names::{AUTH_HEADER_SCHEMES, AUTH_SCHEMES, match_name};
+use super::quote_frames::classify_even_quote_suffix_impl;
+use super::rules::PreservedAnchors;
+use super::scan_state::{AnchorScanMemo, AuthValueFrame, PlainQuoteDecision, auth_frame_quote};
+use super::spans::merge_overlapping_spans;
 use super::strict_tail::is_preserved_token_chain;
-use super::*;
 
 /// The concrete header lane a serialized array's string elements resolve
 /// under. Concrete enum dispatch keeps the tokenizer out of five LLVM

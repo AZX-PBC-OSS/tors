@@ -30,6 +30,7 @@ use super::auth_unknown::{
     is_opaque_auth_credential, known_scheme_separator, leading_known_scheme_end,
     non_strict_unknown_scheme_credential, opaque_auth_token, skip_known_scheme_credential_start,
 };
+use super::cookie::valid_plain_wrapper_opener;
 use super::framing::json_escape_end;
 use super::lexical::{
     QuoteFrame, is_ascii_word_byte, is_strict_value_boundary, literal_whitespace_escape_end,
@@ -48,7 +49,6 @@ use super::strict_tail::{
     QueryQuoteResume, StrictValueTailScan, TailMemoKind, is_strict_record_tail, query_quote_resume,
     strict_structural_empty_quote_content_start,
 };
-use super::valid_plain_wrapper_opener;
 
 impl WrapperLineIndex {
     pub(super) fn plain_wrapper_info(
