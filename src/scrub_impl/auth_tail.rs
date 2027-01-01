@@ -12,6 +12,10 @@ use super::anchors::{
 };
 use super::auth_frames::is_non_anchor_logfmt_field_at;
 use super::auth_params::{auth_fail_closed_end, is_anchor_separator_at, skip_auth_whitespace};
+use super::auth_strict::{
+    WrapperClamp, auth_bare_query_value_has_fail_closed_quote, clamp_enclosing_wrapper_end,
+    clamp_wrapper_quote_end,
+};
 use super::auth_unknown::{
     auth_param_quote_frame, checked_auth_span, leading_known_scheme_end,
     skip_known_scheme_separator, starts_with_ascii_ci,
@@ -36,10 +40,8 @@ use super::scan_state::{
     TailSuffixMode, WhitespaceTailMemo, auth_frame_closer_len, auth_frame_quote,
     bare_cookie_context_key,
 };
-use super::{
-    QueryQuoteResume, StrictValueTailScan, TailMemoKind, WrapperClamp,
-    auth_bare_query_value_has_fail_closed_quote, clamp_enclosing_wrapper_end,
-    clamp_wrapper_quote_end, is_strict_record_tail, query_quote_resume,
+use super::strict_tail::{
+    QueryQuoteResume, StrictValueTailScan, TailMemoKind, is_strict_record_tail, query_quote_resume,
 };
 
 /// The enclosing value frame and lane tail policy shared by the known-scheme

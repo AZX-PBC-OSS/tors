@@ -97,6 +97,7 @@ check_lean() {
     src/scrub_impl/auth_frames.rs
     src/scrub_impl/auth_legacy.rs
     src/scrub_impl/auth_params.rs
+    src/scrub_impl/auth_strict.rs
     src/scrub_impl/auth_tail.rs
     src/scrub_impl/auth_unknown.rs
     src/scrub_impl/bearer.rs
@@ -111,6 +112,7 @@ check_lean() {
     src/scrub_impl/scan_state.rs
     src/scrub_impl/serialized_headers.rs
     src/scrub_impl/spans.rs
+    src/scrub_impl/strict_tail.rs
     src/scrub_impl/uri_userinfo.rs
     src/utf16_impl.rs
     src/redactor_impl.rs

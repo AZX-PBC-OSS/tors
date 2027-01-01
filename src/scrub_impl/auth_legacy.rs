@@ -13,6 +13,9 @@ use super::auth_frames::{
     is_auth_candidate_start, legacy_auth_header_frame, legacy_effective_name_start,
     legacy_header_scheme_frame_parts, legacy_value_is_frame_only, serialized_auth_array_at,
 };
+use super::auth_strict::{
+    auth_bare_query_value_end_with_policy, auth_value_frame_at, glued_adjacent_wrapper_opener,
+};
 use super::auth_tail::{
     frame_run_content_start, is_auth_value_tail_boundary, is_strict_known_scheme_quote_empty,
     is_strict_known_scheme_quoted_tail_boundary,
@@ -30,10 +33,7 @@ use super::scan_state::{
     bare_frame_kind_at,
 };
 use super::serialized_headers::{ArrayLane, ProsePosition, SerializedArrayDriver};
-use super::{
-    auth_bare_query_value_end_with_policy, auth_value_frame_at, glued_adjacent_wrapper_opener,
-    strict_value_end_scan,
-};
+use super::strict_tail::strict_value_end_scan;
 
 /// Whether `pos` opens a known-scheme legacy header with no credential before
 /// its clean record or outer-frame boundary. An unclosed earlier quote must

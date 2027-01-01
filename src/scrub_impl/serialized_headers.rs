@@ -23,6 +23,7 @@
 //! JSON-escaping.
 
 use super::framing::{is_serialized_array_ws_at, json_number_end, skip_serialized_array_ws};
+use super::strict_tail::is_preserved_token_chain;
 use super::*;
 
 /// The concrete header lane a serialized array's string elements resolve

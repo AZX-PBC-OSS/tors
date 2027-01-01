@@ -17,6 +17,10 @@ use super::auth_params::{
     classify_auth_param_start, is_anchor_separator_at, known_scheme_credential,
     strict_known_scheme_bare_value,
 };
+use super::auth_strict::{
+    clamp_enclosing_wrapper_end, frame_body_start_for_clamp, normalize_strict_uri_query_site,
+    strict_preserved_prefix_end, strict_unknown_scheme_bare_span,
+};
 use super::auth_tail::clean_auth_whitespace_tail_end;
 use super::framing::{is_strict_nonempty_eq_field_at, strict_field_name_and_after};
 use super::lexical::{
@@ -31,10 +35,8 @@ use super::scan_state::{
     StatusTailMode, StrictCommaMode, StrictScanContext, StrictValueRole, TailGuardPolicy,
     auth_frame_closer_len,
 };
-use super::{
-    clamp_enclosing_wrapper_end, frame_body_start_for_clamp, is_preserved_token_chain,
-    normalize_strict_uri_query_site, strict_bare_content_end_with_mode,
-    strict_preserved_prefix_end, strict_preserved_prefix_run_end, strict_unknown_scheme_bare_span,
+use super::strict_tail::{
+    is_preserved_token_chain, strict_bare_content_end_with_mode, strict_preserved_prefix_run_end,
     strict_value_end_scan,
 };
 

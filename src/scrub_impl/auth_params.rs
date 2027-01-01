@@ -13,6 +13,11 @@ use super::anchors::{
     legacy_auth_header_anchor_value_start,
 };
 use super::auth_frames::{HeaderBoundary, OPAQUE_AUTH_MIN_BYTES, legacy_header_scheme_frame_end};
+use super::auth_strict::{
+    WrapperClamp, clamp_enclosing_wrapper_end, clamp_wrapper_quote_end,
+    is_clean_wrapper_empty_closer_tail, reclassified_empty_wrapper_anchor_span,
+    strict_value_derived_glued_tail_span, wrapper_scan_limit,
+};
 use super::auth_tail::{
     KnownSchemeTail, LandingVerdict, classify_landing_tail, immediate_empty_quote_pair_at,
     is_auth_value_tail_boundary, is_empty_outer_frame_at, is_strict_outer_quote_closer,
@@ -39,13 +44,11 @@ use super::scan_state::{
     StrictFrameContext, StrictScanContext, StrictValueRole, TailGuardPolicy, TailSuffixMode,
     WrapperLineIndex, WrapperProvenance, auth_frame_closer_len, auth_frame_quote,
 };
-use super::{
-    QueryQuoteResume, StrictValueTailScan, TailMemoKind, WrapperClamp, clamp_enclosing_wrapper_end,
-    clamp_wrapper_quote_end, is_clean_wrapper_empty_closer_tail, is_strict_record_tail,
-    query_quote_resume, reclassified_empty_wrapper_anchor_span,
-    strict_structural_empty_quote_content_start, strict_value_derived_glued_tail_span,
-    valid_plain_wrapper_opener, wrapper_scan_limit,
+use super::strict_tail::{
+    QueryQuoteResume, StrictValueTailScan, TailMemoKind, is_strict_record_tail, query_quote_resume,
+    strict_structural_empty_quote_content_start,
 };
+use super::valid_plain_wrapper_opener;
 
 impl WrapperLineIndex {
     pub(super) fn plain_wrapper_info(
