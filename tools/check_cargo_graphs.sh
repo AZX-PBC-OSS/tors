@@ -103,6 +103,7 @@ check_lean() {
     src/scrub_impl/auth_tail.rs
     src/scrub_impl/auth_unknown.rs
     src/scrub_impl/bearer.rs
+    src/scrub_impl/chain.rs
     src/scrub_impl/conninfo.rs
     src/scrub_impl/cookie.rs
     src/scrub_impl/framing.rs
