@@ -91,6 +91,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from loop_harness import min_process_cpu_per_call_ms
 from reference import content_object
 from tors import content_hash
 
@@ -809,7 +810,7 @@ class TestHypothesisDifferential:
 
     def test_1mib_object_parity(self) -> None:
         """The ``reference.content_object`` corpus (the same tree the GIL
-        and wall cells measure) at 1 MiB of canonical form."""
+        and CPU cells measure) at 1 MiB of canonical form."""
         _assert_parity(content_object(1 * _MIB))
 
 
@@ -1597,31 +1598,22 @@ class TestProtocolBoundary:
         _assert_parity(obj)
 
 
-class TestWallCeiling:
-    """The wall gate -- the measured race, asserted. At 1 MiB of
-    canonical form tors stays within 1.5x the full stdlib expression. The
-    slack is scaled (0.05s, not the old vacuous 0.5s that dwarfed the ~3ms
-    1 MiB walls): tight enough to mean something, loose enough not to flake
-    on a loaded box."""
+class TestCpuCeiling:
+    """The CPU gate -- the measured race, asserted. At 1 MiB of canonical
+    form tors stays within 1.5x the full stdlib expression in process CPU
+    seconds, which exclude ambient runner contention. The slack is scaled
+    (0.05s, not the old vacuous 0.5s that dwarfed the ~3ms 1 MiB calls):
+    tight enough to mean something, loose enough not to flake on a loaded
+    box."""
 
     @pytest.mark.timing
-    def test_1mib_wall_within_1_5x_stdlib(self) -> None:
-        import time
-
+    def test_1mib_cpu_within_1_5x_stdlib(self) -> None:
         obj = content_object(1 * _MIB)
-
-        def wall(fn):  # type: ignore[no-untyped-def]
-            best = float("inf")
-            for _ in range(3):
-                started = time.perf_counter()
-                fn()
-                best = min(best, time.perf_counter() - started)
-            return best
-
-        stdlib_wall = wall(lambda: _oracle(obj))
-        tors_wall = wall(lambda: content_hash(obj))
-        assert tors_wall <= 1.5 * stdlib_wall + 0.05, (
-            f"tors wall {tors_wall:.3f}s exceeds 1.5x stdlib {stdlib_wall:.3f}s"
+        stdlib_cpu_ms = min_process_cpu_per_call_ms(lambda: _oracle(obj))
+        tors_cpu_ms = min_process_cpu_per_call_ms(lambda: content_hash(obj))
+        assert tors_cpu_ms <= 1.5 * stdlib_cpu_ms + 50.0, (
+            f"tors CPU {tors_cpu_ms / 1000:.6f}s exceeds 1.5x stdlib "
+            f"{stdlib_cpu_ms / 1000:.6f}s"
         )
 
 

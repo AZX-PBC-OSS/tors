@@ -1,7 +1,7 @@
 """Resource-exhaustion bounds for the ``tors.documents`` surface.
 
 - Linear GFM stripping: unmatched brackets (``[``) and unclosed link
-  parentheses (``[a](``) must strip in linear time rather than O(n^2)
+  parentheses (``[a](``) must strip in linear CPU time rather than O(n^2)
   rescanning, without changing exact stripped output bytes.
 - Bounded total zip decompression on the oxide lane: multi-part OOXML zip
   bombs whose individual entries stay under per-part caps (or declare tiny
@@ -140,15 +140,25 @@ def _run_subprocess(
 
 
 def _run_subprocess_report(code: str, *args: str, timeout: float = 30.0) -> str:
-    """Run ``_run_subprocess`` and fail clearly if the child exceeds its timeout."""
+    """Run ``_run_subprocess`` and fail clearly if the child hangs or fails.
+
+    ``timeout`` is a wall-clock hang guard, not a performance assertion: the
+    child's own assertion judges its measured cost. On POSIX, stdlib
+    ``subprocess.run`` preserves captured stdout and stderr on the timeout
+    exception, so the failure message carries the child's partial report."""
     try:
         done = _run_subprocess(code, *args, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
         pytest.fail(
-            f"child process exceeded the {timeout:g}s linear-cost deadline "
-            "(quadratic rescanning regressed; child output lost on kill)"
+            f"child process did not finish within the {timeout:g}s wall-clock "
+            f"hang guard (a hang or a heavily loaded runner):\n"
+            f"stdout:\n{stdout}\nstderr:\n{stderr}"
         )
-    return f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+    report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+    assert done.returncode == 0, f"child process failed:\n{report}"
+    return report
 
 
 def _hwm_kb(report: str) -> int:
@@ -191,10 +201,14 @@ elif kind == "benign":
     expected = ("x" * n) + "\n"
 else:
     raise SystemExit(f"unknown kind {kind}")
-t0 = time.perf_counter()
+# Process CPU time excludes ambient runner contention and still counts
+# any worker-thread CPU, so the ceiling judges computational cost. A
+# single draw suffices for this 5 CPU-second absolute ceiling: a breach
+# spans hundreds of scheduler ticks even on a coarse process clock.
+t0 = time.process_time()
 _fmt, text = to_text(data=html, format="html")
-elapsed = time.perf_counter() - t0
-print(f"n={n} kind={kind} elapsed={elapsed:.3f}s outlen={len(text)}")
+cpu = time.process_time() - t0
+print(f"n={n} kind={kind} cpu={cpu:.3f}s outlen={len(text)}")
 assert text == expected, (
     f"the strip changed bytes on {kind} input: got {text[:80]!r}"
 )
@@ -203,29 +217,32 @@ assert text == expected, (
 
 @pytest.mark.timing
 class TestGfmStripIsLinear:
-    """Bracket- and paren-heavy input costs linear time and preserves output bytes."""
+    """Bracket- and paren-heavy input costs linear CPU time and preserves output bytes."""
 
     @pytest.mark.parametrize(
         ("kind", "n"),
         [("brackets", 200_000), ("parens", 200_000)],
         ids=["unmatched-brackets", "unclosed-url-parens"],
     )
-    def test_bracket_heavy_input_meets_the_linear_cost_deadline(self, kind: str, n: int) -> None:
-        report = _run_subprocess_report(_GFM_CHILD_SCRIPT, str(n), kind, timeout=5.0)
-        found = re.search(r"elapsed=(\d+(?:\.\d+)?)s", report)
-        assert found, f"child did not report elapsed time:\n{report}"
+    def test_bracket_heavy_input_stays_under_the_cpu_ceiling(self, kind: str, n: int) -> None:
+        # The timeout is only a wall-clock hang guard above the 5 CPU-second
+        # assertion, leaving headroom for a heavily loaded runner.
+        report = _run_subprocess_report(_GFM_CHILD_SCRIPT, str(n), kind, timeout=30.0)
+        found = re.search(r"cpu=(\d+(?:\.\d+)?)s", report)
+        assert found, f"child did not report CPU time:\n{report}"
         assert float(found.group(1)) < 5.0, (
-            f"GFM strip took {found.group(1)}s on {n} {kind}, exceeding the "
-            f"5s linear-cost deadline:\n{report}"
+            f"GFM strip took {found.group(1)} CPU seconds on {n} {kind}, exceeding the "
+            f"5 CPU-second linear-cost ceiling:\n{report}"
         )
 
     def test_benign_input_of_the_same_length_stays_cheap(self) -> None:
         """Parity control: same-length input without brackets converts in milliseconds."""
-        report = _run_subprocess_report(_GFM_CHILD_SCRIPT, "200000", "benign", timeout=5.0)
-        found = re.search(r"elapsed=(\d+(?:\.\d+)?)s", report)
-        assert found, f"child did not report elapsed time:\n{report}"
+        report = _run_subprocess_report(_GFM_CHILD_SCRIPT, "200000", "benign", timeout=30.0)
+        found = re.search(r"cpu=(\d+(?:\.\d+)?)s", report)
+        assert found, f"child did not report CPU time:\n{report}"
         assert float(found.group(1)) < 5.0, (
-            f"benign 200k-char input took {found.group(1)}s: linear baseline regressed:\n{report}"
+            f"benign 200k-char input took {found.group(1)} CPU seconds: linear baseline "
+            f"regressed:\n{report}"
         )
 
 

@@ -412,8 +412,9 @@ jobs:
         # -m "not timing and not sweep": two lanes are deselected here and
         # run ONCE in the `test-heavy` job below instead of on all three
         # matrix legs:
-        #   - timing: the load-sensitive measurement cells
-        #     (tests/test_gil_release.py, tests/test_performance.py).
+        #   - timing: the load-sensitive measurement cells (process CPU,
+        #     GIL release, heartbeat gaps, and remaining wall-time bands);
+        #     `pytest --collect-only -m timing` lists them.
         #   - sweep: the exhaustive structural parity battery in
         #     tests/test_json_repair_parity.py: extension-parity against
         #     the json_repair oracle, identical on every Python version.
@@ -525,8 +526,10 @@ jobs:
         run: uv run --no-sync pytest -q -m sweep
 
       - name: Pytest (timing lane)
-        # The lane the matrix legs deselect: the GIL-release and wall-time
-        # measurement cells. -rP so the print-only recorded bands (and the
+        # The lane the matrix legs deselect: the load-sensitive measurement
+        # cells (process CPU, GIL release, heartbeat gaps, and remaining
+        # wall-time bands; `pytest --collect-only -m timing` lists them).
+        # -rP so the print-only recorded bands (and the
         # b64 battery's recorded gh-145264 divergences, should this stdlib
         # predate the fix) surface in the log.
         run: uv run --no-sync pytest -q -rP -m timing

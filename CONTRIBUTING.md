@@ -66,9 +66,10 @@ The gate presupposes Setup's `--extra documents`: the payload wheel must still
 be installed (`--no-sync` never reinstalls it), or the documents gates skip at
 module level in pytest: a green run that validated nothing on the document
 side. The pytest suite has two lanes that CI
-does not run on every matrix leg: `timing` (the wall-time and GIL-heartbeat
-measurement cells; slow, load-sensitive) and `sweep` (the exhaustive parity
-batteries; Python-version-independent). Neither lane is confined to one module:
+does not run on every matrix leg: `timing` (the process-CPU, GIL-heartbeat,
+and wall-time measurement cells; slow, load-sensitive) and `sweep` (the
+exhaustive parity batteries; Python-version-independent). Neither lane is
+confined to one module:
 cells are marked where they sit, right across the suite, so this paragraph
 deliberately does not enumerate them (a hand-copied list drifts) —
 `pytest --collect-only -m timing` (or `-m sweep`) lists them. Local runs

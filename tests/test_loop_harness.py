@@ -10,6 +10,9 @@ measurement directly:
   move the thread-CPU reading while four times the on-CPU work does.
 - ``min_process_cpu_ms``: a timing cell pins worker-thread CPU capture and
   wall-clock sleep exclusion.
+- ``min_process_cpu_per_call_ms``: deterministic tests pin coarse-clock
+  zero-delta rejection with adaptive batching recovery on a 1/700-tick clock
+  and the bounded-growth batch cap.
 - ``assert_loop_stays_responsive`` / ``assert_heartbeat_clean``: a GIL-held
   whole-text C call blocks the loop for its whole duration and must fail;
   canned measurement samples in this module pin the all-samples-dirty
@@ -52,6 +55,7 @@ from loop_harness import (
     first_clean_ratio,
     gap_and_wall,
     min_process_cpu_ms,
+    min_process_cpu_per_call_ms,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
 )
@@ -831,6 +835,49 @@ def test_the_thread_cpu_measurement_stops_the_clock_before_tearing_the_result_do
     ], events
     assert state["live"] == 0
     assert state["max_live"] == 1
+
+
+def test_process_cpu_per_call_measurement_survives_a_coarse_clock(monkeypatch) -> None:
+    """Synthetic work advances a 15.625ms tick clock by 1/700 tick per call.
+
+    A single draw reads 0.0 there, so only adaptive batching recovers the
+    true per-call CPU cost."""
+    tick = 0.015625
+    calls_per_tick = 700
+    calls = 0
+
+    def work() -> None:
+        nonlocal calls
+        calls += 1
+
+    def coarse_process_time() -> float:
+        return (calls // calls_per_tick) * tick
+
+    monkeypatch.setattr(time, "process_time", coarse_process_time)
+    expected_ms = (tick / calls_per_tick) * 1000.0
+    cpu_ms = min_process_cpu_per_call_ms(work)
+    assert cpu_ms > 0, "the measurement fit inside one CPU clock tick"
+    assert cpu_ms == pytest.approx(expected_ms, rel=0.2), (
+        f"quantization distorted the per-call CPU cost: {cpu_ms}ms vs {expected_ms}ms"
+    )
+
+
+def test_process_cpu_per_call_measurement_fails_clearly_at_the_batch_cap(
+    monkeypatch,
+) -> None:
+    """A call that burns no measurable process CPU fails at the batch cap
+    instead of doubling forever: the clock never advances."""
+    monkeypatch.setattr(loop_harness, "MAX_PROCESS_CPU_BATCH", 8)
+    monkeypatch.setattr(time, "process_time", lambda: 0.0)
+    calls = 0
+
+    def work() -> None:
+        nonlocal calls
+        calls += 1
+
+    with pytest.raises(AssertionError, match="batch cap"):
+        min_process_cpu_per_call_ms(work)
+    assert calls == 1 + 1 + 2 + 4 + 8, calls
 
 
 @pytest.mark.timing
