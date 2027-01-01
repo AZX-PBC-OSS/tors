@@ -3,7 +3,7 @@
 A builtin preset invokes each namespace atomically, redacts its whole family
 as one rule, and counts once against the rule budget. The strict, API-key, and
 log lanes each carry their own allowlists: an allowlisted or validator-rejected
-high-priority candidate can never suppress a secret it overlaps — a
+high-priority candidate can never suppress a secret it overlaps: a
 prefix-exempt list splits every separator the walk crossed without exposing a
 secret the plain lane masks.
 """

@@ -4,7 +4,7 @@ The declarative mapping schema is pinned by observable output: marker and
 bounded-tail selection, segment separators, trigger/separator/value context
 frames, quote framing and escaped-quote escape parity, unquoted-value
 replacements, validators and allowlists that read the unquoted value, and
-anchors evaluated at the enclosing key token start — surviving folding and
+anchors evaluated at the enclosing key token start, surviving folding and
 reporting.
 """
 

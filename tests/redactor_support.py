@@ -5,7 +5,7 @@ digest, the medical-record-number charset, the literal-rule builder, the
 refusal assertions, the fold-mode table, the shared ``redactor_rule_parity.json``
 matrix with its key sets, the preserved-prefix semicolon-led cases, the WFA
 key list, and the Warden consumer redactor. This module is test
-support only — never a production oracle.
+support only, never a production oracle.
 """
 
 from __future__ import annotations

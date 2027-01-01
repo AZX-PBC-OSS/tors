@@ -1,9 +1,9 @@
 """The ``log:*`` builtin presets: span geometry and scan parity.
 
-Each log builtin's compiled spans are pinned by observable output — whole
+Each log builtin's compiled spans are pinned by observable output: whole
 userinfo masking, bare-bearer token shapes, punctuation-terminated credentials,
 the guarded bare scheme contract, the strict auth grammar, scheme-collapsed
-correlation — and the ``log:all`` preset matches its expanded builtin rules,
+correlation, and the ``log:all`` preset matches its expanded builtin rules,
 agrees with the scrub chain on composite text, and stays a fixed point on
 adjacent empty frames.
 """

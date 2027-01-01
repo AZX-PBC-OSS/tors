@@ -7,7 +7,7 @@ with the header frame kept across spellings, attribute lists, and JSON
 or repr framings; OAuth token parameters masked in query strings and
 bearer frames; JWT credentials masked with the token frame kept; AWS
 presigned-URL signature query parameters masked while the URL survives;
-and a truncated PEM key body spliced to ``***`` — each pinned
+and a truncated PEM key body spliced to ``***``, each pinned
 literally, as fixed points, and across rule-set compositions with
 GIL-free subprocess checks.
 
