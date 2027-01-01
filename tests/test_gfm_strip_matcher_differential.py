@@ -31,7 +31,8 @@ strip's own code-span lifting, unchanged machinery), per-line
 isolation, nesting at the depth cap (255/256/257: the degradation path
 where the ladder returns the remaining label verbatim), and a lone
 ``](``. The long-line contract (1 MiB single line, linear, no panic) is
-pinned by a subprocess probe with a deadline. The Rust fuzz target
+pinned by a subprocess probe with a deadline, measured in process CPU
+seconds. The Rust fuzz target
 (cargo fuzz gfm_strip) needs a nightly toolchain this box does not
 have; the hypothesis space below carries the fuzzing duty instead.
 """
@@ -40,6 +41,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -461,11 +463,13 @@ else:
     line = "[a](" * (n // 4)
     expected = ("[a](" * (n // 4)) + "\n"
 html = b"<html><body><p>" + line.encode() + b"</p></body></html>"
-t0 = time.perf_counter()
+# Process CPU time excludes ambient runner contention and still counts
+# any worker-thread CPU, so the ceiling judges computational cost.
+t0 = time.process_time()
 _fmt, text = to_text(data=html, format="html")
-elapsed = time.perf_counter() - t0
+cpu = time.process_time() - t0
 assert text == expected, f"the strip changed bytes: got {text[:60]!r}"
-print(f"n={n} kind={kind} elapsed={elapsed:.3f}s outlen={len(text)}")
+print(f"n={n} kind={kind} cpu={cpu:.3f}s outlen={len(text)}")
 """
 
 
@@ -490,21 +494,21 @@ class TestTheLongLineContract:
             timeout=30.0,
         )
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
-        assert "elapsed=" in done.stdout, f"the probe did not report:\n{report}"
-        elapsed = float(done.stdout.split("elapsed=")[1].split("s")[0])
-        assert elapsed < 10.0, (
-            f"the 1 MiB {kind} line took {elapsed:.3f}s (the pre-matcher scans were "
-            f"quadratic: ~12s/~21s at 200k, 4x per doubling):\n{report}"
+        assert "cpu=" in done.stdout, f"the probe did not report:\n{report}"
+        cpu = float(done.stdout.split("cpu=")[1].split("s")[0])
+        assert cpu < 10.0, (
+            f"the 1 MiB {kind} line took {cpu:.3f} CPU seconds (the pre-matcher "
+            f"scans were quadratic: ~12s/~21s wall at 200k, 4x per doubling):\n{report}"
         )
 
 
 # The code-span twin of the long-line timing test: backtick runs of
 # increasing length, every run a closer candidate for every earlier opener
 # of the same length. The pre-index lifter rescanned to end-of-line per
-# opener (the clean N²/2: measured 0.63 s at n=400 through to_text, 4x per
-# doubling, ~13 s at 700); the closer index (one pass, binary search per
-# opener) answers the same positions in near-linear time (measured 0.001 s
-# at n=400, ~2x per doubling). The bytes must not change either: the line
+# opener (the clean N²/2: measured 0.63 s wall at n=400 through to_text, 4x
+# per doubling, ~13 s wall at 700); the closer index (one pass, binary search
+# per opener) answers the same positions in near-linear time (measured 0.001
+# s wall at n=400). The bytes must not change either: the line
 # has no run of any length repeated later, so it passes through verbatim.
 # That shape at a scale the per-PR lane runs in-process (32 runs, 560 chars).
 _INCREASING_BACKTICK_RUN_LINE = "".join("`" * k + "x" for k in range(1, 33))
@@ -517,17 +521,48 @@ line = "".join(("`" * k + "x") for k in range(1, n))
 expected = line + "\n"
 html = b"<html><body><p>" + line.encode() + b"</p></body></html>"
 # Min-of-5 batches in one warm child: batching gives the smallest sizes
-# enough work per draw, while the fastest batch approximates uncontended
-# cost. Nine-decimal output keeps sub-millisecond per-call costs intact.
-best = float("inf")
-for _ in range(5):
-    t0 = time.perf_counter()
-    for _ in range(64):
+# enough work per draw, while the fastest batch approximates warm cost.
+# Process CPU clocks can be quantized (Windows advances in scheduler ticks),
+# so grow the batch adaptively until a draw spans several resolution units:
+# the first nonzero delta establishes that unit, a zero delta is never a
+# measurement, and every accepted draw clears RESOLUTION_MULTIPLE units so
+# quantization cannot dominate the per-call average. Nine-decimal output
+# keeps sub-millisecond costs intact.
+RESOLUTION_MULTIPLE = 8
+
+
+def measure(calls):
+    # Process CPU time excludes ambient contention and still counts any
+    # worker-thread CPU.
+    t0 = time.process_time()
+    for _ in range(calls):
         _fmt, text = to_text(data=html, format="html")
         assert text == expected, f"the strip changed bytes: got {text[:60]!r}"
-    elapsed = (time.perf_counter() - t0) / 64
-    best = min(best, elapsed)
-print(f"n={n} elapsed={best:.9f}s outlen={len(text)}")
+    return time.process_time() - t0, len(text)
+
+
+# One untimed warm call keeps first-call setup out of the resolution probe.
+measure(1)
+unit = None
+batch = 1
+while True:
+    elapsed, outlen = measure(batch)
+    if elapsed > 0:
+        if unit is None:
+            unit = elapsed
+        if elapsed >= RESOLUTION_MULTIPLE * unit:
+            break
+    batch *= 2
+best = float("inf")
+for _ in range(5):
+    while True:
+        elapsed, outlen = measure(batch)
+        if elapsed > 0 and elapsed >= RESOLUTION_MULTIPLE * unit:
+            break
+        # Too few ticks to trust: grow instead of admitting a tiny sample.
+        batch *= 2
+    best = min(best, elapsed / batch)
+print(f"n={n} cpu={best:.9f}s outlen={outlen} batch={batch}")
 """
 
 
@@ -536,10 +571,11 @@ class TestTheBacktickRunContract:
     byte-identity test below, on the unmatched-run shape plus matched spans)
     and its near-linearity (pinned in the timing test, in a subprocess under
     a deadline so a regression dies as a child timeout instead of eating the
-    runner). Both axes pinned: the absolute wall at 800 runs (the pre-fix
-    shape was ~13 s at 700) and the growth ratio across 100/200/400 (the
-    quadratic past doubles per step; the indexed present measured ~1.25-3.2x
-    with 3.5x the generous ceiling)."""
+    runner). Both axes pinned: the absolute process CPU time at 800 runs (the
+    pre-fix shape was ~13 s wall at 700) and the growth ratio across
+    100/200/400 (the quadratic past doubles per step; the indexed present
+    measures ~3.3-4.1x, the honest linear baseline for n² input, against the
+    8.0 ceiling)."""
 
     @pytest.mark.parametrize(
         ("line", "expected"),
@@ -565,6 +601,57 @@ class TestTheBacktickRunContract:
         assert text == expected, f"the strip changed bytes: got {text[:60]!r}"
 
     @pytest.mark.timing
+    def test_cpu_batches_cover_coarse_clock_ticks(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The probe must resolve per-call CPU cost on a tick-granular clock.
+
+        The work is synthetic: every to_text call advances a tick-quantized
+        CPU clock by a fixed sub-tick step, so the child still runs its real
+        argv parsing, byte-identity check, batch growth, measurement, and
+        report formatting without depending on host throughput. Each call is
+        1/700 of a tick, so the old fixed win32 batch of 512 calls fits inside
+        one tick and cannot produce a trustworthy positive measurement; the
+        adaptive batch must both clear several ticks and recover the true
+        per-call cost.
+        """
+        tick = 0.015625
+        calls_per_tick = 700
+        calls = 0
+        expected_per_call = tick / calls_per_tick
+
+        def fake_to_text(*, data: bytes, format: str) -> tuple[str, str]:
+            nonlocal calls
+            calls += 1
+            body = data.split(b"<p>", 1)[1].split(b"</p>", 1)[0]
+            return "text", body.decode() + "\n"
+
+        def coarse_process_time() -> float:
+            return (calls // calls_per_tick) * tick
+
+        monkeypatch.setattr("tors_documents.to_text", fake_to_text)
+        monkeypatch.setattr(time, "process_time", coarse_process_time)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(sys, "argv", ["backtick-runs", "100"])
+        exec(_BACKTICK_RUNS_CHILD, {})
+        report = capsys.readouterr().out
+        assert "cpu=" in report, report
+        cpu = float(report.split("cpu=")[1].split("s")[0])
+        assert "batch=" in report, report
+        batch = int(report.split("batch=")[1].split()[0])
+        # The old fixed win32 batch sits inside one tick on this clock.
+        assert 512 * expected_per_call < tick
+        assert cpu > 0, f"the measurement fit inside one CPU clock tick:\n{report}"
+        assert batch * cpu >= 2 * tick, (
+            f"the accepted batch did not clear the coarse clock quantum:\n{report}"
+        )
+        assert cpu == pytest.approx(expected_per_call, rel=0.2), (
+            f"quantization distorted the per-call cost:\n{report}"
+        )
+
+    @pytest.mark.timing
     def test_backtick_runs_stay_linear_and_byte_identical(self) -> None:
         times: dict[int, float] = {}
         for n in (100, 200, 400, 800):
@@ -575,17 +662,17 @@ class TestTheBacktickRunContract:
                 timeout=60.0,
             )
             report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
-            assert "elapsed=" in done.stdout, f"the probe did not report:\n{report}"
-            times[n] = float(done.stdout.split("elapsed=")[1].split("s")[0])
+            assert "cpu=" in done.stdout, f"the probe did not report:\n{report}"
+            times[n] = float(done.stdout.split("cpu=")[1].split("s")[0])
         assert times[800] < 5.0, (
-            f"800 backtick runs took {times[800]:.3f}s (the pre-index lifter "
-            f"was quadratic: 0.63s at 400, ~13s at 700):\n{times}"
+            f"800 backtick runs took {times[800]:.3f} CPU seconds (the pre-index "
+            f"lifter was quadratic: 0.63s wall at 400, ~13s wall at 700):\n{times}"
         )
         for small, big in ((100, 200), (200, 400)):
             ratio = times[big] / max(times[small], 1e-6)
             assert ratio < 8.0, (
                 f"the lift looks superlinear again: {small}→{big} runs grew "
-                f"{ratio:.1f}x for a 2x run count:\n{times}"
+                f"{ratio:.1f}x in CPU time for a 2x run count:\n{times}"
             )
 
 
