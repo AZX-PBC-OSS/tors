@@ -399,5 +399,3 @@ def test_scrub_folded_empty_capture_after_nfkc_expansion_stays_well_formed() -> 
     split = "i\u200bd:\ufdfa\u200b"
     assert redactor.contains(split) is False
     assert redactor.scrub_folded(split) == "i\u200bd:\ufdfa***\u200b"
-
-

@@ -184,5 +184,3 @@ def test_large_kv_key_list_near_miss_flood_is_identity() -> None:
     line = 'user=ok {"passwore": "v", "n": 1} ?passwore=y&z='
     flood = line * 8_000
     assert redactor.scrub(flood) == flood  # every cell is a near-miss
-
-

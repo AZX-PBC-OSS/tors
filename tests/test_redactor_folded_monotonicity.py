@@ -225,5 +225,3 @@ def test_max_spans_raises_instead_of_truncating() -> None:
         redactor.scrub_folded("sk-abc12345 sk-\u200bdef67890", mode="ascii_printable")
     # The one secret both scans find is one span, charged once.
     assert redactor.scrub_folded("sk-abc12345\u200b", mode="ascii_printable") == "***"
-
-

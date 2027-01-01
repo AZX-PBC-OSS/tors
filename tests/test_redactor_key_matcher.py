@@ -356,5 +356,3 @@ def test_key_matcher_refuses_invalid_segmentation_options() -> None:
         tors.CompiledKeyMatcher(["api"], split_camel_case=1)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         tors.CompiledKeyMatcher(["api"], separator_equivalence="yes")  # type: ignore[arg-type]
-
-

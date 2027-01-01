@@ -533,5 +533,3 @@ def test_pii_credit_card_builtin_enforces_non_alphanumeric_boundaries() -> None:
         once = redactor.scrub(text)
         assert once == expected, text
         assert redactor.scrub(once) is once, text
-
-

@@ -370,5 +370,3 @@ def test_portable_limits_spec_matches_python_observations() -> None:
             with pytest.raises(ValueError) as error:
                 report(text)
             assert getattr(error.value, "kind", None) == "input_limit_exceeded", case["name"]
-
-

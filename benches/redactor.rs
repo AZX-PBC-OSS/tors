@@ -16,7 +16,7 @@
 //!   the templates, and the report marshalling.
 //!
 //! The spec is the TaskQ/Warden-shaped set the Python battery pins
-//! (`tests/test_redactor.py`): a marker + bounded tail, a trigger + value with
+//! (`tests/test_redactor_goldens.py`): a marker + bounded tail, a trigger + value with
 //! the `has_digit` validator, a `key = value` rule, a staged built-in log
 //! rule, and a path segment rule with an allowlist. It is written here against
 //! the Rust `RuleSpec` API, the same shape the pyo3 layer builds from the

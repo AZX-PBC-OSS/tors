@@ -112,5 +112,3 @@ def test_adversarial_floods_preserve_near_misses_and_mask_matches() -> None:
     kv_rejected_large = "password=x:" * 80_000
     assert card_kv.scrub(kv_rejected_large) == kv_rejected_large
     assert card_kv.scrub_folded(kv_rejected_large) == kv_rejected_large
-
-

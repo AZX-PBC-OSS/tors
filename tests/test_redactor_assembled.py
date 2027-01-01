@@ -161,5 +161,3 @@ def test_assembled_overlap_higher_priority_builtin_masks_the_whole_union() -> No
     spans = redactor.find_spans(secret_text)
     assert len(spans) == 1
     assert spans[0]["rule"] == "oauth"
-
-

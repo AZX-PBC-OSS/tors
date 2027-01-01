@@ -716,5 +716,3 @@ def test_allowlists_are_charged_before_deduplication() -> None:
     assert redactor(40).scrub(f"{base}zz") == f"{base}zz"
     with pytest.raises(ValueError, match="budget"):
         redactor(70)
-
-

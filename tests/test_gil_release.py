@@ -2865,8 +2865,8 @@ def _redactor_corpus(size_bytes: int) -> str:
 
 
 def _consumer_redactor() -> tors.CompiledRedactor:
-    """The TaskQ/Warden-shaped spec (the test_redactor.py battery's own
-    consumer shapes, reduced to the four kinds a log pipeline stages)."""
+    """The TaskQ/Warden-shaped spec (the ``tests/test_redactor_*.py`` battery's
+    own consumer shapes, reduced to the four kinds a log pipeline stages)."""
     return tors.CompiledRedactor(
         [
             tors.Rule.builtin("userinfo", "log:uri_userinfo", stage=0),

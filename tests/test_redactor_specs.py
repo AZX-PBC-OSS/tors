@@ -318,5 +318,3 @@ def test_builder_sequence_copy_has_the_same_unbounded_batch_backstop() -> None:
     # non-terminating Sequence to make the old path hang.
     with pytest.raises(ValueError, match="prefixes sequence yielded too many items"):
         tors.Rule.prefix("p", ["sk-"] * 100_001)
-
-

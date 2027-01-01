@@ -1471,5 +1471,3 @@ def test_find_spans_folded_defaults_to_the_nfkc_invisible_mode() -> None:
         {"start": 0, "end": len(fullstop), "rule": "sk", "label": "sk"}
     ]
     assert redactor.find_spans_folded(fullstop, fold_fullstop=False) == []
-
-

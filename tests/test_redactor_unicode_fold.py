@@ -348,5 +348,3 @@ def test_redactor_budgets_and_error_kinds() -> None:
     with pytest.raises(ValueError, match="max_chars") as exc_char_limit:
         redactor.scrub_folded("sk-aaaa", max_chars=2)
     assert getattr(exc_char_limit.value, "kind", None) == "char_limit_exceeded"
-
-

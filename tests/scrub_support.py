@@ -85,7 +85,7 @@ CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
 
 # The extended credential-key set's names (the uri_query_creds_extended
 # rule), one spelling for the per-name vectors and the completeness lanes
-# below (src/scrub_impl.rs carries the sources and the judicious cuts;
+# below (src/scrub_impl/names.rs carries the sources and the judicious cuts;
 # the evidenced `_token` trio — access_token, refresh_token, oauth_token —
 # and the cloud, webhook, OAuth, and signing credential names joined the
 # set in the closed-set widenings).

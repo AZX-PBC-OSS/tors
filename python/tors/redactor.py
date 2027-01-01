@@ -6,7 +6,7 @@ config file or a database row can carry. These three namespaces are the
 typed convenience layer over that schema for code that builds rules
 inline: each builder returns exactly the mapping the constructor accepts,
 so a rule built with ``Rule.prefix(...)`` and the identical literal dict
-are interchangeable (the parity is pinned by ``tests/test_redactor.py``).
+are interchangeable (the parity is pinned by ``tests/test_redactor_builders.py``).
 
 They are pure data constructors: no rule validation happens here, and the
 engine compiles (and refuses) every spec at construction time, so a
