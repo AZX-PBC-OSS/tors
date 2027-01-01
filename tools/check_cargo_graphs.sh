@@ -93,9 +93,48 @@ check_lean() {
     src/pii_impl.rs
     src/secret_impl.rs
     src/scrub_impl.rs
+    src/scrub_impl/anchors.rs
+    src/scrub_impl/api_key.rs
+    src/scrub_impl/auth_frames.rs
+    src/scrub_impl/auth_lanes.rs
+    src/scrub_impl/auth_legacy.rs
+    src/scrub_impl/auth_params.rs
+    src/scrub_impl/auth_strict.rs
+    src/scrub_impl/auth_tail.rs
+    src/scrub_impl/auth_unknown.rs
+    src/scrub_impl/bearer.rs
+    src/scrub_impl/chain.rs
+    src/scrub_impl/conninfo.rs
+    src/scrub_impl/cookie.rs
+    src/scrub_impl/framing.rs
+    src/scrub_impl/jwt.rs
+    src/scrub_impl/lexical.rs
+    src/scrub_impl/names.rs
+    src/scrub_impl/oauth.rs
+    src/scrub_impl/pg_detail.rs
+    src/scrub_impl/presigned.rs
+    src/scrub_impl/quote_frames.rs
+    src/scrub_impl/rules.rs
+    src/scrub_impl/scan_state.rs
     src/scrub_impl/serialized_headers.rs
+    src/scrub_impl/spans.rs
+    src/scrub_impl/strict_tail.rs
+    src/scrub_impl/uri_userinfo.rs
     src/utf16_impl.rs
     src/redactor_impl.rs
+    src/redactor_impl/compile.rs
+    src/redactor_impl/engine.rs
+    src/redactor_impl/folded.rs
+    src/redactor_impl/folded_map.rs
+    src/redactor_impl/pipeline.rs
+    src/redactor_impl/report.rs
+    src/redactor_impl/resolve.rs
+    src/redactor_impl/round_state.rs
+    src/redactor_impl/rules.rs
+    src/redactor_impl/schema.rs
+    src/redactor_impl/segments.rs
+    src/redactor_impl/state.rs
+    src/redactor_impl/validators.rs
     src/redactor_error.rs
     src/limit_impl.rs
     src/key_matcher_impl.rs

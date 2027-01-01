@@ -2,7 +2,8 @@
 the shared cross-surface parity matrix, and the registration count a caller
 reads off a compiled matcher.
 
-The redactor's rules and scan behaviour live in ``tests/test_redactor.py``; a
+The redactor's rules and scan behaviour live in ``tests/test_redactor_rules.py``
+and ``tests/test_redactor_scan_methods.py``; a
 ``kv`` rule's key lookup is the same engine, so its parity cases live with the
 rules.
 """

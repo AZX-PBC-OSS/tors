@@ -13,7 +13,11 @@ import pytest
 from scrub_container_helpers import assert_serializer_sibling, serialize_container
 
 from loop_harness import min_thread_cpu_pair_ms
-from scrub_support import assert_fixed_point, assert_one_round_stable
+from scrub_support import assert_anchor_fixed_point as _assert_anchor_fixed_point
+from scrub_support import (
+    assert_fixed_point,
+    assert_one_round_stable,
+)
 from tors import (
     AUTH_HEADER_SCHEMES,
     LOG_RULES_ALL,
@@ -27,27 +31,6 @@ AUTH_EXTENDED = ["auth_headers_extended"]
 AUTH_STRICT = ["auth_headers_strict"]
 API_KEY = ["api_key_headers"]
 _STRICT_ONE_SHOT = CompiledRedactor([Rule.builtin("strict", "log:auth_headers_strict")])
-
-
-def _assert_anchor_fixed_point(
-    text: str,
-    rules: collections.abc.Sequence[str],
-    expected: str,
-    *,
-    anchor: str | None = None,
-    secrets: collections.abc.Sequence[str] = (),
-) -> str:
-    """Assert exact masking, model-free secret absence, anchor preservation,
-    and two-call idempotency of the public call."""
-    if len(rules) == 1:
-        out = assert_one_round_stable(text, rules[0], expected=expected)
-    else:
-        out = assert_fixed_point(text, rules, expected)
-    if anchor is not None:
-        assert anchor in out, (text, rules, anchor)
-    for secret in secrets:
-        assert secret not in out, (text, rules, secret)
-    return out
 
 
 class TestPunctuationLedStrictValues:

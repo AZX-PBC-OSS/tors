@@ -1,10 +1,12 @@
 """Shared published vocabulary and assertion helpers for the scrub test suites.
 
-The vocabulary constants are the published credential spellings, ordered
-lexicographically so they never encode a scanner's internal regex alternation
-order. The helpers assert observable contracts through the public ``tors``
-surface and keep single-lane or preset one-shot checks distinct from
-multi-rule selections.
+The vocabulary constants are the published credential spellings. Every
+constant except ``EXTENDED_RULE_NAMES`` is ordered lexicographically so it
+never encodes a scanner's internal regex alternation order;
+``EXTENDED_RULE_NAMES`` preserves its published grouping and order. The
+helpers assert observable contracts through the public ``tors`` surface and
+keep single-lane or preset one-shot checks distinct from multi-rule
+selections.
 """
 
 from __future__ import annotations
@@ -83,6 +85,77 @@ CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
     "webhook_secret",
 )
 
+# The extended credential-key set's names (the uri_query_creds_extended
+# rule), one spelling for the per-name vectors and the completeness lanes
+# below (src/scrub_impl/names.rs carries the sources and the judicious cuts;
+# the evidenced `_token` trio — access_token, refresh_token, oauth_token —
+# and the cloud, webhook, OAuth, and signing credential names joined the
+# set in the closed-set widenings).
+EXTENDED_RULE_NAMES: tuple[str, ...] = (
+    "sig",
+    "api_key",
+    "apikey",
+    "key",
+    "access_key",
+    "access_token",
+    "refresh_token",
+    "oauth_token",
+    "sas_token",
+    "token",
+    "secret",
+    "passkey",
+    "auth",
+    "pw",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
+    "bearer_token",
+    "private_key",
+    "account_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
+)
+
+# The named-rule selections the log-text suites share: each is the single
+# lane (or pair) whose behaviour its owning module pins.
+PG = ["pg_detail_lines"]
+URI_USER = ["uri_userinfo"]
+URI_USER_FULL = ["uri_userinfo_full"]
+URI_USER_PASSWORDLESS = ["uri_userinfo_passwordless"]
+URI_QUERY = ["uri_query_creds"]
+URI_QUERY_BARE = ["uri_query_creds_bare"]
+LIBPQ = ["libpq_conninfo_creds"]
+AUTH = ["auth_headers"]
+AUTH_EXTENDED = ["auth_headers_extended"]
+AUTH_STRICT = ["auth_headers_strict"]
+BARE_BEARER = ["bare_bearer"]
+BARE_BEARER_STRICT = ["bare_bearer_strict"]
+API_KEY = ["api_key_headers"]
+COOKIE = ["cookie_headers"]
+OAUTH = ["oauth_tokens"]
+JWT = ["jwt_tokens"]
+PRESIGNED = ["presigned_url_sigs"]
+SECRET_TOKENS = ["secret_tokens"]
+
+# A JWT the shape the segment grammar states: three base64url segments,
+# each opened by the base64url spelling of `{"`.
+JWT_TOKEN = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    ".dozjgNryP4J3jVmNHc0FKW3YtV9"
+)
+
+# The composed correlation tokens `scrub_secrets` emits (`<head>~<12 lowercase
+# hex>`), taken from the shapes the docs pin. A composed value is already the
+# redacted form, so every value-masking rule must leave it alone.
+AWS_TOKEN = "AKIA~d46f248e6407"
+SLACK_TOKEN = "xoxb~10708077e3b8"
+
 _PRESET_SELECTIONS: dict[str, tuple[str, str]] = {
     "default": ("log:default", "default"),
     "log:default": ("log:default", "default"),
@@ -157,6 +230,27 @@ def assert_one_round_stable(
         f"one-round {selection!r} changed converged output {converged!r} to {once!r}"
     )
     return converged
+
+
+def assert_anchor_fixed_point(
+    text: str,
+    rules: Sequence[str],
+    expected: str,
+    *,
+    anchor: str | None = None,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Assert exact masking, model-free secret absence, anchor preservation,
+    and two-call idempotency of the public call; return the scrubbed output."""
+    if len(rules) == 1:
+        out = assert_one_round_stable(text, rules[0], expected=expected)
+    else:
+        out = assert_fixed_point(text, rules, expected)
+    if anchor is not None:
+        assert anchor in out, (text, rules, anchor)
+    for secret in secrets:
+        assert secret not in out, (text, rules, secret)
+    return out
 
 
 def assert_span_splice(

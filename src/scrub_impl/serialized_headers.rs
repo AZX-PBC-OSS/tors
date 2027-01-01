@@ -22,7 +22,33 @@
 //! arbitrary self-matching custom-replacement idempotence / caller replacement
 //! JSON-escaping.
 
-use super::*;
+use crate::char_class_impl::is_python_space;
+use crate::pii_impl::starts_with_re_ci;
+use crate::secret_impl;
+
+use super::anchors::{anchor_prefix_end, is_pem_private_key_header_at};
+use super::auth_frames::encoded_deep_array_shape;
+use super::auth_unknown::{
+    opaque_auth_token, unknown_scheme_credential_proof, unknown_scheme_start_stateless,
+};
+use super::cookie::{
+    cookie_enclosing_plain_repr_before, cookie_enclosing_quote_before,
+    cookie_encoded_frame_content_end,
+};
+use super::framing::{
+    EvenQuoteSuffixMode, is_serialized_array_ws_at, json_escape_end, json_number_end,
+    skip_serialized_array_ws,
+};
+use super::lexical::{
+    except_correlation_tokens, is_ascii_word_byte, is_cookie_name_byte, is_strict_value_boundary,
+    skip_hspace, skip_hspace_back,
+};
+use super::names::{AUTH_HEADER_SCHEMES, AUTH_SCHEMES, match_name};
+use super::quote_frames::classify_even_quote_suffix_impl;
+use super::rules::PreservedAnchors;
+use super::scan_state::{AnchorScanMemo, AuthValueFrame, PlainQuoteDecision, auth_frame_quote};
+use super::spans::merge_overlapping_spans;
+use super::strict_tail::is_preserved_token_chain;
 
 /// The concrete header lane a serialized array's string elements resolve
 /// under. Concrete enum dispatch keeps the tokenizer out of five LLVM
@@ -315,101 +341,6 @@ pub(super) fn serialized_array_key_with_arity_before(
         return None;
     }
     Some((name_start, ArrayEncoding::deep(quote, arity, stride)?))
-}
-
-/// Skip structural whitespace at any serializer depth: real spaces, tabs,
-/// CR/LF, and literal `\n`/`\r`/`\t` escape runs.
-pub(super) fn skip_serialized_array_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'\\' => {
-                let mut run_end = i;
-                while run_end < bytes.len() && bytes[run_end] == b'\\' {
-                    run_end += 1;
-                }
-                match bytes.get(run_end) {
-                    Some(b'n' | b'r' | b't') => i = run_end + 1,
-                    _ => break,
-                }
-            }
-            _ => break,
-        }
-    }
-    i
-}
-
-fn is_serialized_array_ws_at(bytes: &[u8], pos: usize) -> bool {
-    match bytes.get(pos) {
-        None => false,
-        Some(b' ' | b'\t' | b'\r' | b'\n') => true,
-        Some(b'\\') => {
-            let mut run_end = pos;
-            while run_end < bytes.len() && bytes[run_end] == b'\\' {
-                run_end += 1;
-            }
-            matches!(bytes.get(run_end), Some(b'n' | b'r' | b't'))
-        }
-        _ => false,
-    }
-}
-
-fn is_serialized_scalar_delimiter(bytes: &[u8], pos: usize) -> bool {
-    match bytes.get(pos) {
-        None => true,
-        Some(b',' | b']' | b'}') => true,
-        Some(_) => is_serialized_array_ws_at(bytes, pos),
-    }
-}
-
-/// Classifier for a quote after an even backslash run inside a serialized
-/// array string element: closes only at a structural boundary or before a
-/// plain depth-0 quote after a comma, never accepting an escaped quote.
-pub(super) fn classify_array_element_quote_suffix(
-    text: &str,
-    quote_pos: usize,
-) -> PlainQuoteDecision {
-    let bytes = text.as_bytes();
-    let after = quote_pos + 1;
-    if matches!(bytes.get(after), None | Some(b'\r' | b'\n')) {
-        return PlainQuoteDecision::Close;
-    }
-    let ws = skip_serialized_array_ws(bytes, after);
-    match bytes.get(ws) {
-        None | Some(b']' | b'}' | b':') => PlainQuoteDecision::Close,
-        Some(b',') => {
-            let nxt = skip_serialized_array_ws(bytes, ws + 1);
-            if nxt >= bytes.len() {
-                return PlainQuoteDecision::Close;
-            }
-            match bytes[nxt] {
-                b']' | b'}' | b'{' | b'[' | b'"' | b'\'' => return PlainQuoteDecision::Close,
-                _ => {}
-            }
-            for literal in [
-                b"null".as_slice(),
-                b"true",
-                b"false",
-                b"None",
-                b"True",
-                b"False",
-            ] {
-                if bytes[nxt..].starts_with(literal) {
-                    let end = nxt + literal.len();
-                    if is_serialized_scalar_delimiter(bytes, end) {
-                        return PlainQuoteDecision::Close;
-                    }
-                }
-            }
-            if let Some(end) = json_number_end(bytes, nxt)
-                && is_serialized_scalar_delimiter(bytes, end)
-            {
-                return PlainQuoteDecision::Close;
-            }
-            PlainQuoteDecision::Content
-        }
-        _ => PlainQuoteDecision::Content,
-    }
 }
 
 #[derive(Clone, Copy)]
