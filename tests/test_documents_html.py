@@ -35,6 +35,11 @@ What this gate pins:
   positive-int validation; ``max_bytes`` binding before the read and the
   copy; the shared source-spine refusals (``path``/``data`` exclusivity,
   strict ``bytes``, non-regular files).
+- the title scanner's linear-cost ceilings: the escaped-script, plain-text
+  tag-closer, deeply nested element, and inert-title shapes each scan under a
+  5 CPU-second process CPU ceiling in a disposable child (measured in the
+  timing lane with a separate wall-clock hang guard), with the captured title
+  and exact input byte count pinned.
 - the fused pass: ``html_extract`` answers exactly the pair its two
   constituents answer separately (the scanner's title, the forced-HTML
   conversion's markdown), takes the title from the RAW input before
@@ -63,6 +68,7 @@ What this gate pins:
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 import sys
 import textwrap
@@ -711,6 +717,92 @@ FAKE_TITLE_TRAPS = {
 }
 
 
+_HTML_TITLE_CPU_CHILD = r"""
+import sys, time
+from tors_documents import html_title
+
+kind = sys.argv[1]
+n = int(sys.argv[2])
+if kind == "escaped-script":
+    page = b"<script><!--" + b"<x" * n + b"--></script><title>Real</title>"
+elif kind == "tag-closers":
+    page = b">" * n + b"<title>Real</title>"
+elif kind == "nested-elements":
+    page = b"<div>" * n + b"</div>" * n + b"<title>Real</title>"
+    assert len(page) < 2 * 1024 * 1024
+elif kind == "inert-titles":
+    page = (
+        b"<template>" + b"<span>" * n + b"<title>fake</title>" * n
+        + b"</span>" * n + b"</template><title>Real</title>"
+    )
+    assert len(page) < 4 * 1024 * 1024
+else:
+    raise SystemExit(f"unknown kind {kind}")
+# Process CPU time excludes ambient runner contention and still counts
+# any worker-thread CPU, so the ceiling judges computational cost. A
+# single draw suffices for this 5 CPU-second absolute ceiling: a breach
+# spans hundreds of scheduler ticks even on a coarse process clock.
+t0 = time.process_time()
+title = html_title(data=page)
+cpu = time.process_time() - t0
+assert title == "Real"
+print(f"cpu={cpu:.3f}s input_bytes={len(page)}")
+"""
+
+
+def _assert_html_title_cpu_ceiling(kind: str, n: int, expected_input_bytes: int) -> None:
+    """Run one ``html_title`` linear-cost shape in a disposable child and
+    assert its process CPU cost stays under the 5 CPU-second ceiling.
+
+    The 30s subprocess timeout is a wall-clock hang guard, not a performance
+    assertion: the child measures its own CPU cost, and on timeout the
+    captured stdout and stderr accompany a neutral diagnosis."""
+    timeout = 30.0
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(_HTML_TITLE_CPU_CHILD), kind, str(n)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else exc.stdout or ""
+        )
+        stderr = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else exc.stderr or ""
+        )
+        pytest.fail(
+            f"{kind} child did not finish within the {timeout:g}s wall-clock hang "
+            f"guard (a hang, a severe complexity regression, or a heavily loaded "
+            f"runner):\n"
+            f"stdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+
+    assert done.returncode == 0, (
+        f"{kind} child failed (rc={done.returncode}):\n"
+        f"stdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+    )
+    found = re.fullmatch(r"cpu=(\d+(?:\.\d+)?)s input_bytes=(\d+)", done.stdout.strip())
+    assert found, (
+        f"{kind} child did not produce the expected CPU time and input byte report:\n"
+        f"stdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+    )
+    input_bytes = int(found.group(2))
+    assert input_bytes == expected_input_bytes, (
+        f"{kind} child reported {input_bytes} input bytes, expected "
+        f"{expected_input_bytes}:\nstdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+    )
+    assert float(found.group(1)) < 5.0, (
+        f"{kind} html_title took {found.group(1)} CPU seconds on n={n}, exceeding the "
+        f"5 CPU-second linear-cost ceiling:\nstdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+    )
+
+
 class TestHtmlTitle:
     def test_the_title_comes_from_both_the_path_and_data_spellings(self, tmp_path: Path) -> None:
         page = tmp_path / "report.html"
@@ -1221,125 +1313,73 @@ class TestHtmlTitle:
         with pytest.raises(ValueError, match="path must name a regular file"):
             documents.html_title("/dev/null")
 
+    def test_cpu_ceiling_timeout_diagnostic_decodes_child_output(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def timeout_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(
+                cmd=["python"],
+                timeout=30.0,
+                output=b"partial stdout\n",
+                stderr=b"stderr \xff tail\n",
+            )
+
+        monkeypatch.setattr(subprocess, "run", timeout_run)
+
+        with pytest.raises(pytest.fail.Exception) as caught:
+            _assert_html_title_cpu_ceiling("tag-closers", 1, 20)
+
+        message = str(caught.value)
+        assert "30s wall-clock hang guard" in message
+        assert "a hang, a severe complexity regression, or a heavily loaded runner" in message
+        assert "stdout:\npartial stdout\n" in message
+        assert "stderr:\nstderr \ufffd tail\n" in message
+
+    def test_cpu_ceiling_requires_an_exact_child_report(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def noisy_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=["python"],
+                returncode=0,
+                stdout="native diagnostic\ncpu=0.010s input_bytes=20\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", noisy_run)
+
+        with pytest.raises(
+            AssertionError, match="did not produce the expected CPU time and input byte report"
+        ):
+            _assert_html_title_cpu_ceiling("tag-closers", 1, 20)
+
+    @pytest.mark.timing
     def test_escaped_script_tag_candidates_do_not_rescan_the_remaining_input(self) -> None:
         """Every ``<x`` in escaped script data is a non-match, not license
         to rescan the rest of the script for a tag-name boundary."""
-        code = r"""
-import sys
-from tors_documents import html_title
+        _assert_html_title_cpu_ceiling("escaped-script", 500_000, 1_000_043)
 
-n = int(sys.argv[1])
-page = b"<script><!--" + b"<x" * n + b"--></script><title>Real</title>"
-assert html_title(data=page) == "Real"
-print("scanned", len(page))
-"""
-        try:
-            done = subprocess.run(
-                [sys.executable, "-c", textwrap.dedent(code), "500000"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except subprocess.TimeoutExpired:
-            pytest.fail(
-                "a 1 MB escaped-script input exceeded the 5s linear-cost deadline: "
-                "each non-script tag candidate rescanned the remaining input"
-            )
-
-        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-        assert done.stdout.strip() == "scanned 1000043"
-
-    def test_plain_text_tag_closers_stay_on_a_hard_deadline(self) -> None:
+    @pytest.mark.timing
+    def test_plain_text_tag_closers_stay_under_the_cpu_ceiling(self) -> None:
         """The raw-RCDATA feed boundary must keep ordinary text with
-        millions of ``>`` characters inside the same hard time budget."""
-        code = r"""
-import sys
-from tors_documents import html_title
+        millions of ``>`` characters inside the 5 CPU-second linear-cost
+        ceiling."""
+        _assert_html_title_cpu_ceiling("tag-closers", 4_000_000, 4_000_019)
 
-n = int(sys.argv[1])
-page = b">" * n + b"<title>Real</title>"
-assert html_title(data=page) == "Real"
-print("scanned", len(page))
-"""
-        try:
-            done = subprocess.run(
-                [sys.executable, "-c", textwrap.dedent(code), "4000000"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except subprocess.TimeoutExpired:
-            pytest.fail(
-                "4 MB of ordinary > text exceeded the 5s deadline: "
-                "the title-capture boundary made feed overhead dominate the parse"
-            )
-
-        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-        assert done.stdout.strip() == "scanned 4000019"
-
-    def test_deeply_nested_elements_stay_on_a_hard_deadline(self) -> None:
+    @pytest.mark.timing
+    def test_deeply_nested_elements_stay_under_the_cpu_ceiling(self) -> None:
         """The zero-DOM ``html5ever`` tokenizer sink scans deeply nested
         ordinary elements in strictly linear time (no DOM tree construction or
-        open-element stack scan). The deadline below trips on any regression
-        back to quadratic depth scaling."""
-        code = r"""
-import sys
-from tors_documents import html_title
+        open-element stack scan). The process CPU ceiling trips on any
+        regression back to quadratic depth scaling."""
+        _assert_html_title_cpu_ceiling("nested-elements", 25_000, 275_019)
 
-n = int(sys.argv[1])
-page = b"<div>" * n + b"</div>" * n + b"<title>Real</title>"
-assert len(page) < 2 * 1024 * 1024
-assert html_title(data=page) == "Real"
-print("scanned", len(page))
-"""
-        try:
-            done = subprocess.run(
-                [sys.executable, "-c", textwrap.dedent(code), "25000"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except subprocess.TimeoutExpired:
-            pytest.fail(
-                "25k nested divs exceeded the 5s deadline: html_title regressed "
-                "from linear tokenizer scanning toward quadratic depth scaling"
-            )
-
-        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-        assert done.stdout.strip() == "scanned 275019"
-
+    @pytest.mark.timing
     def test_inert_title_classification_does_not_walk_deep_ancestry(self) -> None:
         """``<template>`` membership is tracked in O(1) on the tokenizer sink's
         context stack rather than walking deep element ancestry on every
         ``<title>`` token."""
-        code = r"""
-import sys
-from tors_documents import html_title
-
-n = int(sys.argv[1])
-page = (
-    b"<template>" + b"<span>" * n + b"<title>fake</title>" * n
-    + b"</span>" * n + b"</template><title>Real</title>"
-)
-assert len(page) < 4 * 1024 * 1024
-assert html_title(data=page) == "Real"
-print("scanned", len(page))
-"""
-        try:
-            done = subprocess.run(
-                [sys.executable, "-c", textwrap.dedent(code), "100000"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except subprocess.TimeoutExpired:
-            pytest.fail(
-                "100k inert titles below 100k nested spans exceeded the 5s "
-                "linear-cost deadline: each title rescanned fragment ancestry"
-            )
-
-        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-        assert done.stdout.strip() == "scanned 3200040"
+        _assert_html_title_cpu_ceiling("inert-titles", 100_000, 3_200_040)
 
     def test_a_path_read_under_no_budget_is_bounded_by_the_html_lane_ceiling(
         self, tmp_path: Path
