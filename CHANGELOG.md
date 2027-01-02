@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.31.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.30.1...v0.31.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **encoding:** the published Rust API changes three items. `rank_fusion_impl::rank_fuse` no longer takes the redundant `n_docs` parameter and derives its table width from the data. `near_dup_impl::fold_text` is removed; callers can use the public near-dup surfaces or normalize the same way with `forms_impl` and `segmentation_impl`. `canon_impl::canonical_bytes` is no longer public and stays test-only; `jcs_impl::canonical_bytes`, the Python API, and runtime behavior are unchanged.
+* **scrub:** The documented `Authorization: CustomSchemeSignature ***` scheme-preservation behavior is withdrawn for ambiguous opaque-shaped unknown schemes, which now fail closed as a whole value. Fused `log:all` allowlists for unknown-scheme auth parameters now fall back to the non-strict credential-only span. Malformed escaped-wrapper known-scheme frames and glued adjacent-wrapper known-scheme frames in standalone extended now mask according to the shared frame ownership, and strict punctuation outputs for the reconciled escaped and glued frame classes change as documented in SECURITY.md, docs/api.md, and docs/wasm.md. Canonical plain and key-quoted frames and strict and LOG_RULES_ALL canonical frame outputs remain unchanged.
+
+### Features
+
+* **documents:** expose declared XLSX tab order and kinds in XlsxStructure.tabs ([#575](https://github.com/AZX-PBC-OSS/tors/issues/575)) ([6589505](https://github.com/AZX-PBC-OSS/tors/commit/6589505bfeb0f00331814cc94cb2532fddd61f43))
+
+
+### Bug Fixes
+
+* **documents:** stop duplicating furniture patterns and correct probe docs ([08a436a](https://github.com/AZX-PBC-OSS/tors/commit/08a436a517a4a6f9a87f4f35b96c7ec3b5eefdbe))
+* **scrub:** close strict query-spelled and folded-header scrub regressions ([128d893](https://github.com/AZX-PBC-OSS/tors/commit/128d893f54a4b418b78896f5c28d78c15e09b1e1))
+* **scrub:** mask unknown-scheme Authorization credentials in non-strict headers ([023a45a](https://github.com/AZX-PBC-OSS/tors/commit/023a45a48a8cd69245010ebaf21fdd2ba4e7a6d1)), refs [#585](https://github.com/AZX-PBC-OSS/tors/issues/585)
+
+
+### Performance Improvements
+
+* **documents:** remove repeated document passes and deep clones from office and text extractors ([ab0e5f0](https://github.com/AZX-PBC-OSS/tors/commit/ab0e5f03df2b4f3e8e6836861b55e19af01c945a))
+* **encoding:** fix double hashing and posting-list allocation churn in encoding and index engines ([ea2a21b](https://github.com/AZX-PBC-OSS/tors/commit/ea2a21ba0769195757aa926961ce43846b5cfc48))
+* **json:** fix schema validator cache misses and hot-path copies and scans ([f603b6e](https://github.com/AZX-PBC-OSS/tors/commit/f603b6e605d7cff0af6891eb650fd50e8021bf27)), refs [#588](https://github.com/AZX-PBC-OSS/tors/issues/588)
+* **pdf:** avoid extra span extraction and high-memory image cloning in page and table analysis ([07c99b2](https://github.com/AZX-PBC-OSS/tors/commit/07c99b24dd6af8d051b11ba2bc94ebac7860deb3))
+* **redaction:** stop discarding full PII reports and remove hot-path clones and rescans ([c8399cc](https://github.com/AZX-PBC-OSS/tors/commit/c8399ccd86373419b761bf38aa4b4dfe68a4a150))
+* **text:** add ASCII fast paths and remove eager allocations in grounding, folding, chunking, and truncation ([67e9c01](https://github.com/AZX-PBC-OSS/tors/commit/67e9c013f7c6bd3118d0d516a84087240a5f6ece))
+* **wasm,python:** stop JSON round-trips and GIL-held marshalling in fold and report paths ([1c0b197](https://github.com/AZX-PBC-OSS/tors/commit/1c0b197cc7cab1d8f806751fc6aa9159e999c15f))
+* **zip:** bound zip_audit directory memo memory and deduplicate ZIP reader paths ([d70cc02](https://github.com/AZX-PBC-OSS/tors/commit/d70cc0253f5aebf66a94044afb13af8fcfe91232)), refs [#587](https://github.com/AZX-PBC-OSS/tors/issues/587)
+
+
+### Documentation
+
+* **schema:** correct format-assertion and dependency-graph prose ([6089c35](https://github.com/AZX-PBC-OSS/tors/commit/6089c3515f23aae28aeefb2439b1fd334ce5c863)), refs [#618](https://github.com/AZX-PBC-OSS/tors/issues/618)
+
+
+### Miscellaneous Chores
+
+* **ci:** gate crates.io publish on version lockstep and align local lint with CI ([209e9a3](https://github.com/AZX-PBC-OSS/tors/commit/209e9a3d9183f60605507ff08992560a42d4fb20))
+* **deps-ci:** bump the github-actions group across 1 directory with 4 updates ([6b62df3](https://github.com/AZX-PBC-OSS/tors/commit/6b62df33730209622f2e85cb5124c397ebbb59eb))
+* **deps-js:** bump typescript from 7.0.2 to 7.1.2 in tors-wasm/js ([b01f275](https://github.com/AZX-PBC-OSS/tors/commit/b01f2751aeaad556de6c8b71149fdf873961f2dd))
+* **deps-py:** bump maturin from 1.17.1 to 1.17.3 in the python-minor-patch group ([2537e95](https://github.com/AZX-PBC-OSS/tors/commit/2537e955a815d1816c3c0b4d2ba5869008c005ec))
+* **deps-py:** bump the python-minor-patch group across 1 directory with 6 updates ([8118855](https://github.com/AZX-PBC-OSS/tors/commit/81188551ba9feea92eb20e0eab8cf9663c4bc648))
+* **deps-rust:** bump jsonschema to 0.68 and refresh payload locks ([26fd29c](https://github.com/AZX-PBC-OSS/tors/commit/26fd29c10d0f1f5aca8e6254a70c1636f64f593f))
+* **deps-rust:** bump rust-stemmers to 2.0 and quick-xml to 0.43 ([f8a323a](https://github.com/AZX-PBC-OSS/tors/commit/f8a323a79a63650ea6d5935d96080794f0bad137))
+* **deps-rust:** bump the rust-minor-patch group across 1 directory with 6 updates ([dcff68b](https://github.com/AZX-PBC-OSS/tors/commit/dcff68b683ab2f51723221e23dccad15046b2006))
+* **deps-rust:** bump wasm-bindgen from 0.2.130 to 0.2.131 in /tors-wasm ([792117d](https://github.com/AZX-PBC-OSS/tors/commit/792117d1d6b66dc1fa81227ad2746b50bfc570c5))
+* **lint:** make make lint cover every CI clippy lane ([720e7ef](https://github.com/AZX-PBC-OSS/tors/commit/720e7ef7e995ae81d85e8e4a0cef1e4b1d3a9372)), refs [#611](https://github.com/AZX-PBC-OSS/tors/issues/611)
+
 ## [0.30.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.30.0...v0.30.1) (2026-12-27)
 
 
