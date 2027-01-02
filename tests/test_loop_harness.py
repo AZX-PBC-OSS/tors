@@ -21,6 +21,10 @@ measurement directly:
 - ``assert_bounded``: a deliberately slow op blows the ceiling in every
   sample and must fail, while the removed sleep passes; unexpected exceptions
   propagate immediately.
+- ``run_in_fresh_interpreter``: deterministic contract tests pin the
+  prefixed interpreter launch with argv payload, successful stdout return,
+  the neutral wall-clock hang-guard diagnostic's bytes/str/invalid-UTF-8/
+  missing stream decoding, and the non-zero-exit report.
 - ``first_clean`` / ``first_clean_ratio``: a check that never passes fails
   with every sample's detail; retry, unstable-runner warning, stable-regression
   conviction, and nested-measurement rejection are pinned here.
@@ -35,6 +39,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -58,6 +64,7 @@ from loop_harness import (
     min_process_cpu_per_call_ms,
     min_thread_cpu_ms,
     min_thread_cpu_pair_ms,
+    run_in_fresh_interpreter,
 )
 
 
@@ -161,6 +168,104 @@ def _patch_canned_measurement(
     measurement = _CannedMeasurement(strike, samples=samples, control_gap=control_gap)
     monkeypatch.setattr(loop_harness, "gap_and_wall_during", measurement)
     return measurement
+
+
+def test_fresh_interpreter_returns_stdout_and_passes_payload_as_argv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def ok_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", ok_run)
+
+    assert run_in_fresh_interpreter("print('OK')\n", "payload", timeout=12.5) == "OK\n"
+    assert seen["cmd"] == [
+        sys.executable,
+        "-c",
+        "import tors\nprint('OK')\n",
+        "payload",
+    ]
+    kwargs = seen["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["timeout"] == 12.5
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected_stdout", "expected_stderr"),
+    [
+        pytest.param(
+            b"partial stdout\n",
+            b"partial stderr\n",
+            "partial stdout\n",
+            "partial stderr\n",
+            id="bytes",
+        ),
+        pytest.param(
+            "partial stdout\n",
+            "partial stderr\n",
+            "partial stdout\n",
+            "partial stderr\n",
+            id="text",
+        ),
+        pytest.param(
+            b"stdout \xff tail\n",
+            b"\xfe stderr\n",
+            "stdout \ufffd tail\n",
+            "\ufffd stderr\n",
+            id="invalid-utf8",
+        ),
+        pytest.param(None, None, "<unavailable>", "<unavailable>", id="missing"),
+    ],
+)
+def test_fresh_interpreter_timeout_diagnostic_decodes_streams_without_claiming_a_regression(
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: bytes | str | None,
+    stderr: bytes | str | None,
+    expected_stdout: str,
+    expected_stderr: str,
+) -> None:
+    def timeout_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd=cmd, timeout=kwargs["timeout"], output=stdout, stderr=stderr
+        )
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+
+    with pytest.raises(AssertionError) as exc_info:
+        run_in_fresh_interpreter("print('partial')\n", timeout=30.0)
+
+    message = str(exc_info.value)
+    assert "did not finish within the 30s wall-clock hang guard" in message
+    assert "a hang or a heavily loaded runner" in message
+    assert f"stdout:\n{expected_stdout}" in message
+    assert f"stderr:\n{expected_stderr}" in message
+    assert "regressed" not in message
+
+
+def test_fresh_interpreter_nonzero_exit_reports_captured_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failed_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 7, stdout="out line\n", stderr="Traceback: boom\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", failed_run)
+
+    with pytest.raises(AssertionError) as exc_info:
+        run_in_fresh_interpreter("raise RuntimeError('boom')\n", timeout=30.0)
+
+    message = str(exc_info.value)
+    assert "fresh interpreter failed (rc=7)" in message
+    assert "stdout:\nout line\n" in message
+    assert "stderr:\nTraceback: boom\n" in message
+    assert "did not finish within" not in message
 
 
 @pytest.mark.timing

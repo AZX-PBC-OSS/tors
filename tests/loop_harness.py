@@ -92,6 +92,11 @@ measurement instead of restating the pattern:
   the cell. ``call`` may raise (the deadline cells' expected
   ``TimeoutError``): the timer wraps the call whatever it does, and a
   missing expected exception propagates immediately.
+- ``run_in_fresh_interpreter``: run a hostile-input snippet in a fresh
+  interpreter (prefixed with ``import tors`` and with payload args passed
+  as argv), failing with a neutral wall-clock hang-guard diagnosis and
+  captured stdout/stderr on timeout, or both streams plus the exit code on
+  a non-zero exit, instead of letting a panic or hang take the runner down.
 
 The red side is proved per helper in tests/test_loop_harness.py: a
 deliberately slow or GIL-held op fails each one.
@@ -121,22 +126,47 @@ _MIB = 1024 * 1024
 _PING_S = 0.01
 
 
-def run_in_fresh_interpreter(source: str) -> str:
+def _decode_child_stream(stream: bytes | str | None) -> str:
+    if stream is None:
+        return "<unavailable>"
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream
+
+
+def run_in_fresh_interpreter(source: str, *args: str, timeout: float = 60.0) -> str:
     """Run a hostile-input ``source`` snippet in a fresh interpreter.
 
-    The snippet is prefixed with ``import tors`` and must print ``OK`` (or its
-    own marker) on success; a non-zero exit fails this cell with the child's
-    tail instead of letting a regression (for example a Rust panic) take the
-    runner down. Shared by the LSH/MinHash/near-duplicate boundary-walk cells
-    so their timeout and error reporting cannot drift.
+    The snippet is prefixed with ``import tors``, ``args`` ride as argv, and
+    the child must print ``OK`` (or its own marker) on success. ``timeout`` is
+    a wall-clock hang guard, not a performance assertion: a healthy cold child
+    can be descheduled under ambient runner load, so the guard is generous and
+    the child's own assertion judges any measured cost. A timeout fails with
+    the captured stdout/stderr decoded from whatever bytes/str/None stdlib
+    preserved and a neutral diagnosis; a non-zero exit fails with both streams
+    and the exit code instead of letting a regression (for example a Rust
+    panic) take the runner down. Shared by the LSH/MinHash/near-duplicate
+    boundary-walk cells and the escaped-OAuth termination cell so their
+    timeout and error reporting cannot drift.
     """
-    done = subprocess.run(
-        [sys.executable, "-c", "import tors\n" + source],
-        capture_output=True,
-        text=True,
-        timeout=60.0,
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", "import tors\n" + source, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            f"fresh interpreter did not finish within the {timeout:g}s "
+            f"wall-clock hang guard (a hang or a heavily loaded runner):\n"
+            f"stdout:\n{_decode_child_stream(exc.stdout)}\n"
+            f"stderr:\n{_decode_child_stream(exc.stderr)}"
+        ) from exc
+    assert done.returncode == 0, (
+        f"fresh interpreter failed (rc={done.returncode}):\n"
+        f"stdout:\n{done.stdout}\nstderr:\n{done.stderr}"
     )
-    assert done.returncode == 0, done.stderr[-800:]
     return done.stdout
 
 
