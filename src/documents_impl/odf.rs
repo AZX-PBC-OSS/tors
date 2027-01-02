@@ -2830,11 +2830,13 @@ impl<'a> XmlSource<'a> {
                 Ok(Event::GeneralRef(reference)) => {
                     let raw = reference.as_ref();
                     ensure_xml_content_scalars(raw)?;
-                    let resolved = resolve_without_a_dtd(raw).ok_or_else(|| {
-                        XmlStepError::Xml(
-                            "references an entity that only a DTD could resolve".to_string(),
-                        )
-                    })?;
+                    let resolved = resolve_without_a_dtd(raw)
+                        .map_err(|detail| XmlStepError::Xml(format!("did not parse: {detail}")))?
+                        .ok_or_else(|| {
+                            XmlStepError::Xml(
+                                "references an entity that only a DTD could resolve".to_string(),
+                            )
+                        })?;
                     ensure_xml_content_scalars(&resolved)?;
                     return Ok(XmlToken::Text(resolved));
                 }

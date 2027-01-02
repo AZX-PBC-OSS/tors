@@ -130,7 +130,7 @@ fastcdc = { version = "5.0.0", optional = true }
 # only a direct edge to one already resolved.
 chardetng = { version = "1.0.0", optional = true }
 encoding_rs = { version = "0.8", optional = true }
-rust-stemmers = { version = "1.2.0", optional = true }
+rust-stemmers = { version = "2.0.0", optional = true }
 # `embedded_dm` embeds the commons-codec dmrules.txt rule table so
 # DaitchMokotoffSoundex::default() is usable; without it the crate only
 # builds DM encoders from caller-supplied rules.
@@ -381,14 +381,14 @@ unicode-properties = { version = "0.1.5", default-features = false, features = [
 # `document_images`'s strict OPC/OOXML placement walks (`src/documents_impl/xml.rs`):
 # `[Content_Types].xml`, relationship parts, `META-INF/manifest.xml`, and ODF
 # `content.xml` are streamed with quick-xml's event reader, which rejects a DTD
-# or an entity only a DTD could resolve instead of expanding it. Already locked
-# in every documents lockfile through office_oxide 0.1.17 and pdf_oxide (both
-# on 0.42.0), so this direct edge adds no package; `default-features = false`
-# requests only the event reader on this edge (Cargo feature unification with
-# `office_oxide` and `pdf_oxide` still enables `default`, `serialize`, and
-# `serde` in the `documents` graph). MIT OR Apache-2.0, inside `deny.toml`'s
-# allowlist unchanged.
-quick-xml = { version = "0.42", default-features = false, optional = true }
+# or an entity only a DTD could resolve instead of expanding it. The direct
+# edge resolves 0.43.0 as its own package alongside anydoc's 0.41.0 and
+# office_oxide/pdf_oxide's 0.42.0, so it adds one package to each documents
+# lockfile. `default` is empty in all three and the event reader and `memchr`
+# are unconditional; only office_oxide enables `serialize` on 0.42 (pulling
+# `serde`), and the separate 0.43.0 package version unifies no features with
+# 0.41.0/0.42.0. MIT, inside `deny.toml`'s allowlist unchanged.
+quick-xml = { version = "0.43", default-features = false, optional = true }
 # `document_images`'s WHATWG `data:` URL decoder (`src/documents_impl/html/images.rs`):
 # Servo's WPT-backed parser for Fetch Section 6 / Infra forgiving-base64. Zero
 # normal transitive dependencies, pure safe Rust (MSRV 1.51), MIT OR Apache-2.0.

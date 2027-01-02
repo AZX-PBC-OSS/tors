@@ -443,6 +443,26 @@ fn the_odf_reader_refuses_unsafe_xml() {
         "{entity}"
     );
 
+    for reference in ["&#xFFFE;", "&#xFFFF;"] {
+        let illegal = odt_error(&format!(
+            "<?xml version=\"1.0\"?>\
+             <office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
+             xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
+             <office:body><office:text><text:p>{reference}</text:p></office:text></office:body>\
+             </office:document-content>"
+        ));
+        assert!(
+            illegal
+                .to_string()
+                .contains("did not parse: invalid character reference"),
+            "{reference} should report a malformed reference: {illegal}"
+        );
+        assert!(
+            !illegal.to_string().contains("only a DTD could resolve"),
+            "{reference} was misreported as a DTD entity: {illegal}"
+        );
+    }
+
     // 257 nested inline containers: one past the depth cap.
     let mut content = String::from(
         "<?xml version=\"1.0\"?>\

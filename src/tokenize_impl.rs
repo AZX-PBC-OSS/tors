@@ -46,16 +46,28 @@
 //! and any accent-folding (the crate's own contract: `Stemmer::stem`
 //! expects already-lowercased input). `None` (the default) applies no
 //! stemming.
+//!
+//! `rust-stemmers` 2.0 declares `Algorithm` as `#[non_exhaustive]`, so
+//! downstream exhaustive `match` expressions over
+//! `tors::tokenize_impl::Algorithm` need a wildcard arm. Persisted stemmed
+//! terms or indexes must also be rebuilt on upgrade: rust-stemmers 2.0 uses
+//! Snowball 3.2.1 definitions, which changed stems for several languages
+//! (for example, Dutch now uses Kraaij-Pohlmann).
 
 use std::collections::HashMap;
 
 use crate::forms_impl;
 use crate::segmentation_impl::{is_non_whitespace_segment, real_word_segments};
+/// Re-exports `rust-stemmers` 2.0's `Algorithm` and `Stemmer`. `Algorithm`
+/// is `#[non_exhaustive]`, so downstream exhaustive matches on
+/// `tors::tokenize_impl::Algorithm` need a wildcard arm. Persisted stemmed
+/// terms or indexes must be rebuilt on upgrade because Snowball 3.2.1
+/// changed stems for several languages (see the module's `Stemming` docs).
 pub use rust_stemmers::{Algorithm, Stemmer};
 
-/// The full, sorted list of Snowball language names this crate accepts,
-/// the exact spelling of `rust-stemmers`' own `Algorithm` variants,
-/// lowercased (the caller-facing spelling; `parse_stemmer_algorithm` is
+/// The full, sorted list of Snowball language names this crate exposes:
+/// 18 of `rust-stemmers` 2.0's 38 `Algorithm` variants, spelled lowercased
+/// (the caller-facing spelling; `parse_stemmer_algorithm` is
 /// case-insensitive). Used both to build the `Literal[...]` set in the
 /// `.pyi` stub and to name the valid choices in a bad-name `ValueError`.
 pub const STEMMER_LANGUAGES: &[&str] = &[

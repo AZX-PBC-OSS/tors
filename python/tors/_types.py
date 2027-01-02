@@ -277,9 +277,10 @@ RepairAction = TypedDict(
     },
 )
 
-# The Snowball languages `rust-stemmers` ships: see tokenize_impl.rs's
-# STEMMER_LANGUAGES (this is that same list, spelled as a type). Shared by
-# tf_idf's, bm25_rank's, and apply_pipeline's stemmer= parameter.
+# The Snowball languages tors exposes from `rust-stemmers` (18 of the crate's
+# 38 algorithms): see tokenize_impl.rs's STEMMER_LANGUAGES (this is that same list,
+# spelled as a type). Shared by tf_idf's, bm25_rank's, and apply_pipeline's
+# stemmer= parameter.
 StemmerLanguage = Literal[
     "arabic",
     "danish",

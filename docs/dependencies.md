@@ -95,7 +95,7 @@ remain non-optional within the host-only test/bench dependency table.
 | fastcdc | 5.0.0 | MIT | chunk_cdc's FastCDC 2020 content-defined chunking |
 | chardetng | 1.0.0 | Apache-2.0 OR MIT | `detect_encoding`'s guesser (the engine Firefox ships), `decode_auto`'s bounded heuristic tier, and the HTML lane's bounded fallback detector for unlabeled non-UTF-8 bytes (`encoding` and `documents`) |
 | encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | one crate, four consumers: the `Encoding` type chardetng's guess returns (named directly to call `.name()` on it, since chardetng does not re-export it), `decode_auto`'s tier-3 decode, the `.msg` engine's text decoding (`src/msg_impl.rs`: UTF-16LE for `PtypString`, the Windows codepage map for `PtypString8`, windows-1252 as the unassigned-id fallback), and the HTML lane's BOM sniffing, WHATWG `<meta>` charset lookup, and byte-boundary decoding (`encoding` and `documents`); already pulled in transitively by chardetng, so no new package in the tree (the BSD-3-Clause conjunct is the WHATWG Encoding Standard data files' grant, inside the gate's BSD-3 allowance) |
-| rust-stemmers | 1.2.0 | MIT OR BSD-3-Clause | tf_idf's/bm25_rank's opt-in Snowball stemmer= knob (18 languages): pulls in serde/serde_derive as a non-optional dependency (an `Algorithm` enum derive, unused by tors's own call sites); recorded here because it is the one real transitive-weight addition in this table |
+| rust-stemmers | 2.0.0 | MIT OR BSD-3-Clause | tf_idf's/bm25_rank's/apply_pipeline's opt-in Snowball stemmer= knob (18 of the crate's 38 algorithms): Snowball 3.2.1 definitions, so public stems can change across tors upgrades (api.md's stemmer paragraph tells callers to rebuild persisted terms or indexes); Dutch now uses the Kraaij-Pohlmann algorithm (the pre-2.0 one is `DutchPorter`); `Algorithm` is `#[non_exhaustive]`, so downstream exhaustive matches on `tors::tokenize_impl::Algorithm` need a wildcard arm (see the `tokenize_impl` module docs), and persisted stemmed terms or indexes must be rebuilt on upgrade alongside api.md's guidance; serde/serde_derive are now optional behind the crate's default-on `serde` feature, still resolved because tors leaves defaults on (the `Algorithm` enum derive is unused by tors's own call sites); recorded here because it is the one real transitive-weight addition in this table |
 | rphonetic | 4.0.3 | Apache-2.0 | soundex/metaphone's phonetic-code algorithms (an Apache Commons Codec port): pulls in regex (a non-optional dependency of its Beider-Morse module, used even though tors only calls the simple encoders, so standalone `phonetic` carries `regex` transitively), enum-iterator/enum-iterator-derive (0BSD, the license-gate addition noted above), nom, serde, and thiserror; tors pre-filters every input to ASCII letters before calling into it, working around a real, verified panic in the crate's own Soundex/DoubleMetaphone encoders on ordinary accented input (see the API docs) |
 | jsonschema | 0.68.0 | MIT | json_repair's schema-guided validation engine: the mature Rust JSON Schema validator (drafts 4-2020-12), maintained by a core maintainer of Python's own jsonschema; local `#/...` refs only (default-features off: its remote-$ref resolvers would pull a TLS stack); 0.64 dropped its former `fraction`/`num` transitive dependency tree; 0.68 drops the getrandom 0.3 WASI/UEFI tail and adds the diesel subtree (via email_address 0.3.1), darling subtree, downcast-rs, dsl_auto_type, ident_case, and sqlstate to the lock |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | the JSON interchange type the validator works over; already in the tree as criterion's transitive, so the direct edge adds no new package (the aho-corasick/encoding_rs precedent) |
@@ -118,7 +118,7 @@ remain non-optional within the host-only test/bench dependency table.
 | flate2 *(optional, `documents`)* | 1.1.11 | MIT OR Apache-2.0 | FlateDecode stream inflation for the PDF depth pre-scan's compressed `/ObjStm` and `/XRef` streams (`src/pdf_impl.rs`) and `document_images`'s selected deflated ZIP parts (`src/zip_audit.rs`); `default-features = false`, `features = ["zlib-rs"]` only; already in the lock as pdf_oxide's own decoder, so the direct edge adds no new package |
 | cfb *(optional, `documents`)* | 0.14.0 | MIT | the `.msg` engine's [MS-CFB] compound-file reader (`src/msg_impl.rs`: header/FAT/MiniFAT/directory access behind the guarded open, with per-stream buffers pinned to 8 KiB); already in the lock as anydoc's own CFB reader, so the direct edge adds no new package |
 | crc32fast *(optional, `documents`)* | 1.5.6 | MIT OR Apache-2.0 | the `.msg` RTF decompressor's MS-OXRTFCP CRC-32 verification (the protocol's raw reflected polynomial, seeded and complemented through the crate's `new_with_initial`/`finalize` pair) and `document_images`'s streaming central CRC-32 verification on selected ZIP parts (`src/zip_audit.rs`); already in the lock as flate2's checksum dependency, so the direct edge adds no new package |
-| quick-xml *(optional, `documents`)* | 0.42.0 | MIT OR Apache-2.0 | the macro detector's OOXML metadata walk (`src/documents_impl/macros.rs`), the ODF structure reader's `content.xml`/manifest walk (`src/documents_impl/odf.rs`), and `document_images`'s strict OPC/OOXML placement walks (`src/documents_impl/xml.rs`): parts are streamed with the event reader, which reports a document type declaration and an entity only a DTD could resolve instead of expanding either, and the ODF walk additionally bounds element depth and event count; direct edge requests only `default-features = false` (Cargo feature unification with `office_oxide` and `pdf_oxide` still enables `default`, `serialize`, and `serde` in the `documents` graph); already in both locks as office_oxide's and pdf_oxide's own parser, so the direct edge adds no new package |
+| quick-xml *(optional, `documents`)* | 0.43.0 | MIT | the macro detector's OOXML metadata walk (`src/documents_impl/macros.rs`), the ODF structure reader's `content.xml`/manifest walk (`src/documents_impl/odf.rs`), and `document_images`'s strict OPC/OOXML placement walks (`src/documents_impl/xml.rs`): parts are streamed with the event reader, which reports a document type declaration and an entity only a DTD could resolve instead of expanding either, and the ODF walk additionally bounds element depth and event count; three versions are lock-resident alongside each other: 0.41.0 for anydoc, 0.42.0 for office_oxide and pdf_oxide, and 0.43.0 for this direct tors-core edge; `default` is empty in all three and the event reader and `memchr` are unconditional, while only office_oxide enables `serialize` on 0.42 (pulling `serde`; pdf_oxide and anydoc enable no features); 0.43.0 is a separate package version, so it shares no features with 0.41.0/0.42.0, and the direct edge adds one package to each documents lockfile |
 | unicode-properties *(optional, `documents`)* | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode `General_Category` lookup for per-page PDF word-shape mark eligibility (`src/pdf_page_analysis_impl/mod.rs`: `Mn`/`Mc` combining marks across Latin, Cyrillic, Greek, Arabic, Hebrew, and Devanagari); direct edge requests only `default-features = false`, `features = ["general-category"]` (Cargo feature unification with `stringprep` still enables `unicode-properties`'s default `emoji` feature in the `documents` graph), zero dependencies; already in `Cargo.lock` and `tors-documents/Cargo.lock` via `stringprep`, so the direct edge adds no new package to either lockfile |
 | criterion *(dev)* | 0.8.2 | Apache-2.0 OR MIT | the benchmark harness |
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
@@ -240,12 +240,12 @@ remain non-optional within the host-only test/bench dependency table.
 
 ## Transitive closure
 
-At the current lock state (382 `Cargo.lock` entries including tors-core
-itself, i.e. 381 dependency packages incl. dev and the documents engine
+At the current lock state (383 `Cargo.lock` entries including tors-core
+itself, i.e. 382 dependency packages incl. dev and the documents engine
 tree, derived with `cargo metadata --all-features --locked` over the current
 lock):
-189 `MIT OR Apache-2.0`, 72 MIT (fastcdc, strsim, anydoc, imagesize, and
-twox-hash among them), 30
+189 `MIT OR Apache-2.0`, 73 MIT (fastcdc, strsim, anydoc, imagesize,
+twox-hash, and quick-xml 0.43 among them), 30
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
 8 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
@@ -279,6 +279,12 @@ direct dependency), `CC0-1.0` (tiny-keccak, the documents-tree addition),
 `BSD-3-Clause AND MIT` (brotli), and `MIT/BSD-3-Clause`
 (rust-stemmers, a fourth spelling of the same dual-grant idea). Every one
 satisfies the allowlist.
+
+In this refresh, the quick-xml 0.43 bump adds the only new package: the direct
+tors-core edge resolves 0.43.0 as its own package alongside anydoc's 0.41.0
+and office_oxide/pdf_oxide's 0.42.0, adding one MIT entry. rust-stemmers 2.0.0
+replaces 1.2.0 in place, and serde/serde_derive stay resolved through its
+default-on `serde` feature.
 
 The count above is the current lock state: json_repair, the documents
 engine tree, and the jsonschema 0.68 bump's diesel and darling subtrees all
@@ -325,7 +331,7 @@ base features also enable, such as `memchr`, `chardetng`, `encoding_rs`, and
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 382 entries carry
+root lock's 383 entries carry
 pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/url/legible/data-url/imagesize/flate2/cfb/crc32fast
 and their transitive trees, resolution is metadata-only (nothing links), and
 the check passes over all of them.
