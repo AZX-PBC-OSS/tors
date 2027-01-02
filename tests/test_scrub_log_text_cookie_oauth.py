@@ -30,13 +30,12 @@ from __future__ import annotations
 
 import ast
 import json
-import subprocess
-import sys
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from loop_harness import run_in_fresh_interpreter
 from scrub_support import (
     API_KEY,
     AWS_TOKEN,
@@ -1209,23 +1208,25 @@ class TestOauthTokens:
         self, text: str, expected: str
     ) -> None:
         probe = (
-            "import json, tors; "
-            f"out = tors.scrub_log_text({text!r}, ['oauth_tokens']); "
-            "print(json.dumps(out))"
+            "import json, sys, time\n"
+            "text = sys.argv[1]\n"
+            "started = time.process_time()\n"
+            "out = tors.scrub_log_text(text, ['oauth_tokens'])\n"
+            "cpu = time.process_time() - started\n"
+            "print(json.dumps({'out': out, 'cpu': cpu}))\n"
         )
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", probe],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-        except subprocess.TimeoutExpired:
-            pytest.fail(
-                f"scrub_log_text hung past 2s on escaped OAuth input {text!r}"
-            )
-        assert proc.returncode == 0, proc.stderr
-        got = json.loads(proc.stdout)
+        # The wall timeout is only a hang guard: a healthy cold child can be
+        # descheduled under ambient runner load, while process CPU inside the
+        # child excludes descheduling and still counts worker-thread work. The
+        # 2 CPU-second bound keeps the old deadline's cost ceiling without
+        # gating on scheduler load.
+        report = json.loads(run_in_fresh_interpreter(probe, text, timeout=30.0))
+        got = report["out"]
+        assert report["cpu"] < 2.0, (
+            f"scrub_log_text burned {report['cpu']:.3f}s of process CPU on "
+            f"escaped OAuth input {text!r}, over the 2 CPU-second termination "
+            "bound"
+        )
         assert got == expected
         assert scrub_log_text(got, OAUTH) == got
 
