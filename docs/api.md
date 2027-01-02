@@ -10459,9 +10459,9 @@ worst heartbeat gap measured 23-32ms of 42-60ms walls (the stdlib spelling
 holds nearly the whole wall: ratio 1.00 inline vs tors's 0.45-0.60), and the
 wall race with the full stdlib expression is a measured dead heat at
 64 KiB-12 MiB: the value is the GIL release and the parity guarantees, not
-raw speed over the C encoder. At 1 MiB the wall stays within 1.5x the stdlib
-expression; the exotic-key delegated sort (`list.sort` over live objects) is
-the known slow lane versus the str/int fast paths.
+raw speed over the C encoder. At 1 MiB process CPU time stays within 1.5x the
+stdlib expression; the exotic-key delegated sort (`list.sort` over live
+objects) is the known slow lane versus the str/int fast paths.
 
 ```python
 a = {"title": "Q3 outage report", "severity": "high", "tags": ["grid", "north"]}

@@ -69,6 +69,11 @@ measurement instead of restating the pattern:
   and any scoped worker threads it spawns (such as Rust's
   ``with_depth_headroom`` stack-headroom thread) while staying independent
   of other OS processes and wall-clock sleep.
+- ``min_process_cpu_per_call_ms``: the per-call process-CPU measurement for
+  fast calls on a possibly quantized clock: calls are batched and the batch
+  doubles until a draw clears ``PROCESS_CPU_RESOLUTION_MULTIPLE`` clock
+  units, failing clearly at ``MAX_PROCESS_CPU_BATCH`` if the call burns no
+  measurable process CPU.
 - ``assert_growth_within`` and ``assert_grows_within``: the shared growth
   gate: an already-measured calling-thread CPU pair, or the same pair
   measured with ``min_thread_cpu_pair_ms``, must keep the large side under
@@ -1209,6 +1214,76 @@ def _min_process_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
         fn()
         best = min(best, time.process_time() - started)
     return best
+
+
+# Process CPU clocks can be quantized (Windows advances in scheduler ticks),
+# so a single fast call can read zero. Batching grows until a draw spans
+# several resolution units: the first nonzero delta establishes that unit, a
+# zero delta is never a measurement, and every accepted draw clears
+# PROCESS_CPU_RESOLUTION_MULTIPLE units so quantization cannot dominate the
+# per-call average. MAX_PROCESS_CPU_BATCH bounds the growth when a call burns
+# no measurable process CPU.
+PROCESS_CPU_RESOLUTION_MULTIPLE = 8
+MAX_PROCESS_CPU_BATCH = 1 << 20
+
+
+def min_process_cpu_per_call_ms(fn: Callable[[], object], *, samples: int = 3) -> float:
+    """Min-of-``samples`` per-call PROCESS CPU milliseconds for one fast call
+    on a possibly quantized clock: ``min_process_cpu_ms`` adapted for draws
+    short enough to fit inside one process-CPU clock tick.
+
+    A coarse process clock (Windows advances in scheduler ticks) can report
+    zero for a single call, so calls are batched and the batch doubles until
+    a draw spans ``PROCESS_CPU_RESOLUTION_MULTIPLE`` units of the clock's
+    first nonzero delta. A zero delta is never accepted as a measurement,
+    and batching fails with an AssertionError once the batch reaches
+    ``MAX_PROCESS_CPU_BATCH`` without clearing the threshold, so a call that
+    burns no measurable process CPU fails clearly instead of growing without
+    bound. One untimed warm call keeps first-call setup out of the timed
+    draws; each accepted sample divides its batch draw by the batch size and
+    the minimum per-call cost is returned in milliseconds."""
+
+    def measure(calls: int) -> float:
+        # Process CPU time excludes ambient runner contention and still counts
+        # any worker-thread CPU.
+        started = time.process_time()
+        for _ in range(calls):
+            fn()
+        return time.process_time() - started
+
+    def refused(batch: int, elapsed: float) -> AssertionError:
+        return AssertionError(
+            f"process CPU measurement could not clear the clock resolution "
+            f"threshold at the {batch}-call batch cap (elapsed={elapsed:.9f}s): "
+            "the call burns no measurable process CPU"
+        )
+
+    measure(1)  # One untimed warm call keeps first-call setup out.
+    unit: float | None = None
+    batch = 1
+    while True:
+        elapsed = measure(batch)
+        if elapsed > 0:
+            if unit is None:
+                unit = elapsed
+            if elapsed >= PROCESS_CPU_RESOLUTION_MULTIPLE * unit:
+                break
+        if batch >= MAX_PROCESS_CPU_BATCH:
+            raise refused(batch, elapsed)
+        batch *= 2
+    assert unit is not None
+    best = float("inf")
+    for _ in range(samples):
+        while True:
+            elapsed = measure(batch)
+            if elapsed > 0 and elapsed >= PROCESS_CPU_RESOLUTION_MULTIPLE * unit:
+                break
+            # Too few ticks to trust: grow instead of admitting a tiny sample.
+            if batch >= MAX_PROCESS_CPU_BATCH:
+                raise refused(batch, elapsed)
+            batch *= 2
+        best = min(best, elapsed / batch)
+    return best * 1000.0
 
 
 def assert_process_cpu_grows_linearly(
