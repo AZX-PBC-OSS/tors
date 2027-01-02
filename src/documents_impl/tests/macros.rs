@@ -458,12 +458,17 @@ fn an_entity_only_a_dtd_could_resolve_is_refused() {
 
 #[test]
 fn an_invalid_character_reference_is_refused() {
-    for reference in ["&#;", "&#xZZ;", "&#x110000;"] {
+    for reference in ["&#;", "&#xZZ;", "&#x110000;", "&#xFFFE;", "&#xFFFF;"] {
         let xml = format!("<Types>{reference}</Types>");
         let package = zip_of(&[("[Content_Types].xml", xml.as_bytes())]);
+        let message = refusal(&package);
         assert!(
-            has_macros(&package).is_err(),
-            "{reference} is not a valid XML character reference"
+            message.contains("invalid character reference"),
+            "{reference} should report an invalid character reference, not a DTD entity: {message}"
+        );
+        assert!(
+            !message.contains("only a DTD could resolve"),
+            "{reference} was misreported as a DTD entity: {message}"
         );
     }
 }

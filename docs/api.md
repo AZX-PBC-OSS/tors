@@ -12200,14 +12200,19 @@ regex over the raw text.
 **`stemmer`** names a Snowball algorithm (`"english"`, `"french"`,
 `"german"`, ... 18 languages via the `rust-stemmers` crate: an
 unrecognized name raises `ValueError` naming every valid choice), applied
-after lowercasing/accent-folding: `"running"`/`"runs"`/`"runner"` all stem
-toward `"run"`. Default `None`: no stemming. Full lemmatization is
-explicitly out of scope: it needs a per-language dictionary or a
-POS-tagging model, not an algorithm, which breaks tors's no-external-model
-posture (the same boundary that kept schema-aware JSON/YAML coercion out of
-this crate). Stemming is cruder: it can't distinguish "better" the
-comparative from "better" the verb, but it's correct, deterministic, and
-dependency-light.
+after lowercasing/accent-folding: `"running"` and `"runs"` both become
+`"run"`, while `"runner"` remains `"runner"`. Default `None`: no stemming.
+The stems come from `rust-stemmers` 2.0.0's Snowball 3.2.1 definitions, and
+they are not fixed across tors upgrades: a crate bump can change a stem or
+which words collide, so rebuild any persisted stemmed terms or index on every
+tors upgrade instead of comparing old stems against new output (within one
+tors build stemming is deterministic and platform-independent). Full
+lemmatization is explicitly out of scope: it needs a per-language
+dictionary or a POS-tagging model, not an algorithm, which breaks tors's
+no-external-model posture (the same boundary that kept schema-aware
+JSON/YAML coercion out of this crate). Stemming is cruder: it can't
+distinguish "better" the comparative from "better" the verb, but it's
+correct, deterministic, and dependency-light.
 
 **`lemma_dict`** is a caller-supplied `word -> lemma` map, applied last
 (after any stemming): the fully-folded token is looked up, and its mapped

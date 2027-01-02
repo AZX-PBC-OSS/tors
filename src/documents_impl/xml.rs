@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::escape::{EscapeError, resolve_predefined_entity};
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
@@ -288,20 +288,25 @@ impl std::fmt::Display for XmlError {
 /// Resolve one general entity reference without a DTD: a numeric character
 /// reference decodes through quick-xml's character-reference parser, and one
 /// of XML's five predefined entities borrows its static replacement (no
-/// intermediate `&…;` string or unescape buffer). Any other or malformed
-/// reference returns `None` so the caller reports it as DTD-only.
-pub(super) fn resolve_without_a_dtd(reference: &str) -> Option<Cow<'static, str>> {
+/// intermediate `&…;` string or unescape buffer). Any other named reference
+/// returns `Ok(None)` so the caller reports it as DTD-only. An invalid
+/// character reference keeps its distinct parser error.
+pub(super) fn resolve_without_a_dtd(reference: &str) -> Result<Option<Cow<'static, str>>, String> {
     #[cfg(test)]
     note_entity_resolution();
     let reference = BytesRef::new(reference);
     if reference.is_char_ref() {
         return reference
             .resolve_char_ref()
-            .ok()
-            .flatten()
-            .map(|resolved| Cow::Owned(resolved.to_string()));
+            .map(|resolved| resolved.map(|resolved| Cow::Owned(resolved.to_string())))
+            .map_err(|err| match err {
+                quick_xml::Error::Escape(EscapeError::InvalidCharRef(err)) => {
+                    format!("invalid character reference: {err}")
+                }
+                err => err.to_string(),
+            });
     }
-    resolve_predefined_entity(reference.as_ref()).map(Cow::Borrowed)
+    Ok(resolve_predefined_entity(reference.as_ref()).map(Cow::Borrowed))
 }
 
 #[cfg(test)]
@@ -448,6 +453,7 @@ impl<'a> CheckedXml<'a> {
                         return Err(XmlError::EntityOutsideRoot);
                     }
                     let resolved = resolve_without_a_dtd(reference.as_ref())
+                        .map_err(XmlError::Malformed)?
                         .ok_or(XmlError::UnresolvedEntity)?;
                     return Ok(Some(XmlEvent::Text(resolved)));
                 }

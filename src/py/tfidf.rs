@@ -35,9 +35,9 @@ use crate::tokenize_impl::parse_stemmer_algorithm;
 /// unconditional (a real bug in scikit-learn's own `strip_accents_unicode`,
 /// not replicated here). `stemmer` names a
 /// Snowball algorithm (`"english"`, `"french"`, ...; see
-/// `tokenize_impl::STEMMER_LANGUAGES` for the full list; an unrecognized
-/// name raises `ValueError` naming every valid choice) applied after
-/// lowercasing/accent-folding. `lemma_dict` is a caller-supplied
+/// `tokenize_impl::STEMMER_LANGUAGES` for the supported language list; an
+/// unrecognized name raises `ValueError` naming every valid choice) applied
+/// after lowercasing/accent-folding. `lemma_dict` is a caller-supplied
 /// `word -> lemma` map, applied last (after any stemming). tors doesn't
 /// bundle a lemma dictionary (that needs a per-language dataset or a pos
 /// model, out of scope, the same boundary that kept schema-aware JSON/YAML
