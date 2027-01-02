@@ -388,7 +388,7 @@ unicode-properties = { version = "0.1.5", default-features = false, features = [
 # `office_oxide` and `pdf_oxide` still enables `default`, `serialize`, and
 # `serde` in the `documents` graph). MIT OR Apache-2.0, inside `deny.toml`'s
 # allowlist unchanged.
-quick-xml = { version = "0.42", default-features = false, optional = true }
+quick-xml = { version = "0.43", default-features = false, optional = true }
 # `document_images`'s WHATWG `data:` URL decoder (`src/documents_impl/html/images.rs`):
 # Servo's WPT-backed parser for Fetch Section 6 / Infra forgiving-base64. Zero
 # normal transitive dependencies, pure safe Rust (MSRV 1.51), MIT OR Apache-2.0.
